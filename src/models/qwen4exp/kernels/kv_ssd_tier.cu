@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/kv_ssd_store.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -108,12 +109,6 @@ __global__ void ssd_copy_kernel(KvStreamMap m, QsaAttnPools slots, KvHostPools h
             for (int i = threadIdx.x; i < s_uint4; i += blockDim.x) dst_vs[i] = src_vs[i];
         }
     }
-}
-
-inline void cpu_relax() {
-#if defined(__x86_64__) || defined(_M_X64)
-    __builtin_ia32_pause();
-#endif
 }
 
 struct L2Slot {
@@ -341,7 +336,7 @@ struct KvSsdTier::Impl {
                 if (did_work) {
                     idle_spins = 0;
                 } else if (++idle_spins < 2000) {
-                    cpu_relax();
+                    basalt::platform::cpu_relax();
                 } else {
                     std::this_thread::sleep_for(std::chrono::microseconds(25));
                 }
