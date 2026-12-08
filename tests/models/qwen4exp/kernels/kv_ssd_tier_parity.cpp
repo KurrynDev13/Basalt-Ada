@@ -379,10 +379,114 @@ bool run_format(int fmt, const std::string& base_dir) {
 
     cudaGraphExecDestroy(ge2);
     cudaGraphDestroy(g2);
-    cudaStreamDestroy(cap_stream);
     const bool used_uring = cold_tier.uses_io_uring();
     const bool used_direct = cold_tier.bypasses_cache();
     cold_tier.shutdown();
+
+    // 5. Multi-slab L2 resize parity (4 MiB -> 2 MiB -> 0 -> 4 MiB) with dirty tail flushes.
+    {
+        const std::string resize_kv_path = base_dir + "/parity_resize_" + name + ".kvssd";
+        basalt::platform::remove_file(resize_kv_path);
+        if (!basalt::platform::kv_ssd_clone_file(kv_path, resize_kv_path, err)) {
+            std::printf("FAIL %s clone for resize test: %s\n", name, err.c_str());
+            return false;
+        }
+        k::KvSsdTier rtier;
+        k::KvSsdTier::Config rcfg = cfg;
+        rcfg.ram_bytes = 4ull << 20;      // 4 x 1 MiB slabs = 1,024 L2 slots
+        rcfg.l2_slab_bytes = 1ull << 20;
+        rcfg.persistent_paths = {resize_kv_path};
+        rcfg.truncate_persistent = false;
+        rcfg.initial_valid_blocks = n_blocks;
+        if (!rtier.init(rcfg, err) ||
+            !rtier.load_scales(0, n_blocks, saved_ks.data(), fmt == k::kKvHybrid ? nullptr : saved_vs.data(), err)) {
+            std::printf("FAIL %s resize tier.init: %s\n", name, err.c_str());
+            return false;
+        }
+        // Overwrite last 1,536 blocks (filling all 1,024 L2 slots dirty + spilling 512) before shrinking.
+        const k::KvHostPools rhost = rtier.layer_host_pools(0);
+        for (int64_t pos = N - 6144; pos < N; ++pos) {
+            for (auto& x : hk) x = nd(rng) * 2.f;
+            for (auto& x : hv) x = nd(rng);
+            const int32_t st[4] = {static_cast<int32_t>(pos), static_cast<int32_t>(pos + 1),
+                                   static_cast<int32_t>((pos + 1) / 4), 0};
+            ck(cudaMemcpy(kc, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice), "rkc");
+            ck(cudaMemcpy(vc, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice), "rvc");
+            if (fmt == k::kKvHybrid) k::fwht256_inplace_cuda(vc, H, nullptr);
+            ck(cudaMemcpy(step, st, sizeof(st), cudaMemcpyHostToDevice), "rstep");
+            append_cell(ref, ident, step, kc, vc, s, fmt, nullptr);
+            append_cell(slots, m.page_table, step, kc, vc, s, fmt, &rhost);
+        }
+        ck(cudaDeviceSynchronize(), "r-sync");
+        if (!rtier.ingest_written_blocks(0, n_blocks - 1536, n_blocks, false, err)) {
+            std::printf("FAIL %s resize ingest: %s\n", name, err.c_str());
+            return false;
+        }
+        if (rtier.l2_bytes() != (4ull << 20)) {
+            std::printf("FAIL %s expected initial l2_bytes=4MiB, got %llu\n", name,
+                        static_cast<unsigned long long>(rtier.l2_bytes()));
+            return false;
+        }
+        const uint64_t targets[] = {2ull << 20, 0ull, 4ull << 20};
+        for (uint64_t tgt : targets) {
+            if (!rtier.resize_l2(tgt, err) || rtier.l2_bytes() != tgt) {
+                std::printf("FAIL %s resize_l2(%llu): %s (got %llu)\n", name,
+                            static_cast<unsigned long long>(tgt), err.c_str(),
+                            static_cast<unsigned long long>(rtier.l2_bytes()));
+                return false;
+            }
+            k::kv_stream_reset(m, nullptr);
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ger = nullptr;
+            ck(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal), "rcap");
+            k::kv_ssd_resolve(m, slots.attn(m.page_table), rhost, fmt, rtier.layer_view(0), ids, steps, NQ, cap, s,
+                              cap_stream);
+            k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_ssd, NQ, cap_stream);
+            ck(cudaStreamEndCapture(cap_stream, &gr), "rendcap");
+            ck(cudaGraphInstantiate(&ger, gr, nullptr, nullptr, 0), "rinst");
+            rtier.set_active(true);
+            for (int b_i = 0; b_i < 6; ++b_i) {
+                std::vector<int32_t> hids(static_cast<size_t>(NQ * cap), 0), hst(NQ * 4, 0);
+                for (int t = 0; t < NQ; ++t) {
+                    const int64_t p = N - NQ + t;
+                    const std::vector<int32_t> sel = selection(p + 1, cap, rng);
+                    std::copy(sel.begin(), sel.end(), hids.begin() + static_cast<size_t>(t) * cap);
+                    hst[t * 4 + 0] = static_cast<int32_t>(p);
+                    hst[t * 4 + 1] = static_cast<int32_t>(p + 1);
+                    hst[t * 4 + 2] = static_cast<int32_t>((p + 1) / 4);
+                    hst[t * 4 + 3] = static_cast<int32_t>(cap);
+                }
+                for (auto& x : hq) x = nd(rng);
+                ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "rids");
+                ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "rsteps");
+                ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "rq");
+                k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, NQ, nullptr);
+                ck(cudaDeviceSynchronize(), "rref");
+                ck(cudaGraphLaunch(ger, cap_stream), "rlaunch");
+                ck(cudaStreamSynchronize(cap_stream), "rsync");
+                ck(cudaMemcpy(a.data(), out_ref, a.size() * 4, cudaMemcpyDeviceToHost), "rcpref");
+                ck(cudaMemcpy(b2.data(), out_ssd, b2.size() * 4, cudaMemcpyDeviceToHost), "rcpssd");
+                if (std::memcmp(a.data(), b2.data(), a.size() * 4) != 0) {
+                    std::printf("FAIL %s resize_l2(%llu) decode mismatch\n", name,
+                                static_cast<unsigned long long>(tgt));
+                    return false;
+                }
+            }
+            rtier.set_active(false);
+            cudaGraphExecDestroy(ger);
+            cudaGraphDestroy(gr);
+        }
+        if (rtier.stats().l2_hits == 0 || rtier.stats().ssd_reads == 0) {
+            std::printf("FAIL %s resize_l2 missing L2 hits (%llu) or SSD reads (%llu)\n", name,
+                        static_cast<unsigned long long>(rtier.stats().l2_hits),
+                        static_cast<unsigned long long>(rtier.stats().ssd_reads));
+            return false;
+        }
+        rtier.shutdown();
+        basalt::platform::remove_file(resize_kv_path);
+    }
+
+    cudaStreamDestroy(cap_stream);
     basalt::platform::remove_file(kv_path);
 
     ref.free_all();

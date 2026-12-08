@@ -52,6 +52,7 @@ public:
         int fmt = kKvInt8;   ///< kKvInt8 or kKvHybrid
         QsaShapes shapes{};
         uint64_t ram_bytes = 2048ull << 20;
+        uint64_t l2_slab_bytes = 64ull << 20;        ///< L2 slab granularity for live resize_l2()
         std::string ssd_dir;
         std::vector<std::string> persistent_paths;   ///< optional; empty => ephemeral `open_temp`
         bool truncate_persistent = true;
@@ -67,7 +68,13 @@ public:
     int n_layers() const;
     int64_t max_blocks() const;
     int64_t l2_slots() const;
+    uint64_t l2_bytes() const;
+    uint64_t max_l2_bytes() const;
     int64_t ring_blocks() const;
+
+    /// Resizes the shared L2 RAM pool between requests (`active == false`), flushing dirty blocks in dropped
+    /// tail slabs to NVMe and freeing/allocating aligned 64 MiB slabs.
+    bool resize_l2(uint64_t target_bytes, std::string& err);
 
     /// Host write-ring + pinned identity scale pointers for `layer` (passed into KV append kernels).
     KvHostPools layer_host_pools(int layer) const;

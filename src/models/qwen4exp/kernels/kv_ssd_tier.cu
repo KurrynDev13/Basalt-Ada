@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/platform/kv_ssd_store.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -159,9 +160,15 @@ struct KvSsdTier::Impl {
     uint8_t* ssd_scratch_h = nullptr;
     bool staging_cuda_reg = false;
 
-    uint8_t* l2_pool = nullptr;
+    std::vector<uint8_t*> l2_slabs;
+    int64_t l2_slab_slots = 16384;   // 64 MiB default slab (adjusted when init budget is smaller)
     std::vector<L2Slot> l2_slots;
     int64_t hand = 0;
+
+    uint8_t* l2_slot_ptr(int64_t idx) const {
+        return l2_slabs[static_cast<size_t>(idx / l2_slab_slots)] +
+               static_cast<size_t>(idx % l2_slab_slots) * kKvSsdBlockBytes;
+    }
 
     std::vector<LayerState> layers;
 
@@ -204,8 +211,8 @@ struct KvSsdTier::Impl {
             // Evict victim slot `idx`.
             if (s.dirty != 0) {
                 const uint32_t blk = static_cast<uint32_t>(s.block);
-                uint8_t* src = l2_pool + static_cast<size_t>(idx) * kKvSsdBlockBytes;
-                // Write via staging scratch (registered with io_uring if possible) or directly if l2_pool is 4096-aligned.
+                uint8_t* src = l2_slot_ptr(idx);
+                // Copy through registered staging scratch or direct aligned slab pointer.
                 if (!layers[s.layer].store->write_blocks_batch(&blk, 1, src, kKvSsdBlockBytes, err)) {
                     return -1;
                 }
@@ -228,7 +235,7 @@ struct KvSsdTier::Impl {
         LayerState& L = layers[layer];
         int32_t sl = L.block_to_l2[block];
         if (sl >= 0) {
-            std::memcpy(l2_pool + static_cast<size_t>(sl) * kKvSsdBlockBytes, data, kKvSsdBlockBytes);
+            std::memcpy(l2_slot_ptr(sl), data, kKvSsdBlockBytes);
             l2_slots[sl].ref = 1;
             if (dirty) l2_slots[sl].dirty = 1;
             else l2_slots[sl].dirty = 0;
@@ -236,7 +243,7 @@ struct KvSsdTier::Impl {
         }
         const int64_t idx = alloc_l2_slot_locked(err);
         if (idx < 0) return -1;
-        std::memcpy(l2_pool + static_cast<size_t>(idx) * kKvSsdBlockBytes, data, kKvSsdBlockBytes);
+        std::memcpy(l2_slot_ptr(idx), data, kKvSsdBlockBytes);
         l2_slots[idx] = {layer, block, 1, static_cast<uint8_t>(dirty ? 1 : 0)};
         L.block_to_l2[block] = static_cast<int32_t>(idx);
         return idx;
@@ -258,7 +265,7 @@ struct KvSsdTier::Impl {
             const int32_t l2_sl = L.block_to_l2[b];
             if (l2_sl >= 0) {
                 std::memcpy(staging_all_h + static_cast<size_t>(i) * kKvSsdBlockBytes,
-                            l2_pool + static_cast<size_t>(l2_sl) * kKvSsdBlockBytes, kKvSsdBlockBytes);
+                            l2_slot_ptr(l2_sl), kKvSsdBlockBytes);
                 l2_slots[l2_sl].ref = 1;
                 l2_hits.fetch_add(1, std::memory_order_relaxed);
             } else if (L.block_on_disk[b] != 0) {
@@ -383,11 +390,12 @@ struct KvSsdTier::Impl {
         }
         layers.clear();
 
-        if (l2_pool) {
-            kv_ssd_free_aligned(l2_pool);
-            l2_pool = nullptr;
+        for (uint8_t* slab : l2_slabs) {
+            if (slab != nullptr) kv_ssd_free_aligned(slab);
         }
+        l2_slabs.clear();
         l2_slots.clear();
+        l2_slots_n = 0;
 
         if (staging_cuda_reg && staging_all_h) {
             (void) cudaHostUnregister(staging_all_h);
@@ -432,7 +440,12 @@ bool KvSsdTier::init(const Config& cfg, std::string& err) {
     impl_->stop = false;
     impl_->active = false;
     impl_->ring_blocks = kKvSsdWriteRingBlocks;
-    impl_->l2_slots_n = static_cast<int64_t>(cfg.ram_bytes / kKvSsdBlockBytes);
+    const int64_t init_slots = static_cast<int64_t>(cfg.ram_bytes / kKvSsdBlockBytes);
+    const int64_t req_slab_slots = std::max<int64_t>(
+        1, static_cast<int64_t>((cfg.l2_slab_bytes > 0 ? cfg.l2_slab_bytes : (64ull << 20)) / kKvSsdBlockBytes));
+    impl_->l2_slab_slots = init_slots > 0 ? std::min(init_slots, req_slab_slots) : req_slab_slots;
+    const int64_t n_slabs = init_slots > 0 ? (init_slots / impl_->l2_slab_slots) : 0;
+    impl_->l2_slots_n = n_slabs * impl_->l2_slab_slots;
     impl_->hand = 0;
 
     // 2x staging buffer: [0..kKvSsdMaxMisses) mapped to CUDA, [kKvSsdMaxMisses..2*kKvSsdMaxMisses) SSD batch read buf.
@@ -461,13 +474,17 @@ bool KvSsdTier::init(const Config& cfg, std::string& err) {
     impl_->staging_dev = static_cast<uint8_t*>(dev_p);
     impl_->ssd_scratch_h = impl_->staging_all_h + static_cast<size_t>(kKvSsdMaxMisses) * kKvSsdBlockBytes;
 
-    if (impl_->l2_slots_n > 0) {
-        impl_->l2_pool = static_cast<uint8_t*>(
-            kv_ssd_alloc_aligned(static_cast<size_t>(impl_->l2_slots_n) * kKvSsdBlockBytes));
-        if (impl_->l2_pool == nullptr) {
-            err = "KvSsdTier: failed to allocate L2 pool (" + std::to_string(cfg.ram_bytes >> 20) + " MiB)";
-            shutdown();
-            return false;
+    if (n_slabs > 0) {
+        const size_t slab_bytes = static_cast<size_t>(impl_->l2_slab_slots) * kKvSsdBlockBytes;
+        impl_->l2_slabs.reserve(static_cast<size_t>(n_slabs));
+        for (int64_t s_i = 0; s_i < n_slabs; ++s_i) {
+            uint8_t* slab = static_cast<uint8_t*>(kv_ssd_alloc_aligned(slab_bytes));
+            if (slab == nullptr) {
+                err = "KvSsdTier: failed to allocate L2 slab (" + std::to_string(slab_bytes >> 20) + " MiB)";
+                shutdown();
+                return false;
+            }
+            impl_->l2_slabs.push_back(slab);
         }
         impl_->l2_slots.assign(static_cast<size_t>(impl_->l2_slots_n), L2Slot{});
     }
@@ -535,7 +552,88 @@ int KvSsdTier::fmt() const { return impl_->cfg.fmt; }
 int KvSsdTier::n_layers() const { return impl_->cfg.n_layers; }
 int64_t KvSsdTier::max_blocks() const { return impl_->cfg.max_blocks; }
 int64_t KvSsdTier::l2_slots() const { return impl_->l2_slots_n; }
+uint64_t KvSsdTier::l2_bytes() const { return static_cast<uint64_t>(impl_->l2_slots_n) * kKvSsdBlockBytes; }
+uint64_t KvSsdTier::max_l2_bytes() const { return impl_->cfg.ram_bytes; }
 int64_t KvSsdTier::ring_blocks() const { return impl_->ring_blocks; }
+
+bool KvSsdTier::resize_l2(uint64_t target_bytes, std::string& err) {
+    if (!impl_->ok) { err = "KvSsdTier: not initialized"; return false; }
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->active) {
+        err = "KvSsdTier::resize_l2 cannot run while active";
+        return false;
+    }
+    const uint64_t slab_bytes = static_cast<uint64_t>(impl_->l2_slab_slots) * kKvSsdBlockBytes;
+    const int64_t max_slots = impl_->cfg.max_blocks * static_cast<int64_t>(impl_->cfg.n_layers);
+    const int64_t max_slabs = std::max<int64_t>(
+        1, (max_slots + impl_->l2_slab_slots - 1) / impl_->l2_slab_slots);
+    const int64_t want_slabs = std::min<int64_t>(
+        max_slabs, static_cast<int64_t>(target_bytes / slab_bytes));
+    const int64_t have_slabs = static_cast<int64_t>(impl_->l2_slabs.size());
+    if (want_slabs == have_slabs) return true;
+
+    if (want_slabs < have_slabs) {
+        const int64_t new_slots = want_slabs * impl_->l2_slab_slots;
+        std::vector<std::vector<uint32_t>> dirty_blks(static_cast<size_t>(impl_->cfg.n_layers));
+        std::vector<std::vector<int64_t>> dirty_slots(static_cast<size_t>(impl_->cfg.n_layers));
+        for (int64_t sl = new_slots; sl < impl_->l2_slots_n; ++sl) {
+            const L2Slot& s = impl_->l2_slots[sl];
+            if (s.layer < 0) continue;
+            if (s.dirty != 0) {
+                dirty_blks[s.layer].push_back(static_cast<uint32_t>(s.block));
+                dirty_slots[s.layer].push_back(sl);
+            }
+        }
+        for (int l = 0; l < impl_->cfg.n_layers; ++l) {
+            const auto& blks = dirty_blks[l];
+            const auto& slots = dirty_slots[l];
+            size_t done = 0;
+            while (done < blks.size()) {
+                const size_t n = std::min<size_t>(blks.size() - done, kKvSsdMaxMisses);
+                for (size_t i = 0; i < n; ++i) {
+                    std::memcpy(impl_->ssd_scratch_h + i * kKvSsdBlockBytes,
+                                impl_->l2_slot_ptr(slots[done + i]), kKvSsdBlockBytes);
+                }
+                if (!impl_->layers[l].store->write_blocks_batch(blks.data() + done, static_cast<uint32_t>(n),
+                                                                impl_->ssd_scratch_h, kKvSsdBlockBytes, err)) {
+                    return false;
+                }
+                impl_->ssd_writes.fetch_add(n, std::memory_order_relaxed);
+                impl_->dirty_evictions.fetch_add(n, std::memory_order_relaxed);
+                for (size_t i = 0; i < n; ++i) {
+                    impl_->l2_slots[slots[done + i]].dirty = 0;
+                    impl_->layers[l].block_on_disk[blks[done + i]] = 1;
+                }
+                done += n;
+            }
+        }
+        for (int64_t sl = new_slots; sl < impl_->l2_slots_n; ++sl) {
+            const L2Slot& s = impl_->l2_slots[sl];
+            if (s.layer >= 0 && impl_->layers[s.layer].block_to_l2[s.block] == sl) {
+                impl_->layers[s.layer].block_to_l2[s.block] = -1;
+            }
+        }
+        for (int64_t s_i = have_slabs - 1; s_i >= want_slabs; --s_i) {
+            kv_ssd_free_aligned(impl_->l2_slabs[static_cast<size_t>(s_i)]);
+            impl_->l2_slabs.pop_back();
+        }
+        impl_->l2_slots.resize(static_cast<size_t>(new_slots));
+        impl_->l2_slots_n = new_slots;
+        impl_->hand = new_slots > 0 ? (impl_->hand % new_slots) : 0;
+        basalt::platform::release_free_heap();
+        return true;
+    }
+
+    for (int64_t s_i = have_slabs; s_i < want_slabs; ++s_i) {
+        uint8_t* slab = static_cast<uint8_t*>(kv_ssd_alloc_aligned(static_cast<size_t>(slab_bytes)));
+        if (slab == nullptr) break;
+        impl_->l2_slabs.push_back(slab);
+        impl_->l2_slots.resize(static_cast<size_t>(impl_->l2_slabs.size()) * static_cast<size_t>(impl_->l2_slab_slots),
+                               L2Slot{});
+        impl_->l2_slots_n = static_cast<int64_t>(impl_->l2_slots.size());
+    }
+    return true;
+}
 
 KvHostPools KvSsdTier::layer_host_pools(int layer) const {
     const LayerState& L = impl_->layers[layer];
@@ -583,7 +681,7 @@ bool KvSsdTier::ingest_written_blocks(int layer, int64_t b0, int64_t b1, bool fl
                 // Keep existing L2 entry coherent if a trailing partial block was already in L2.
                 const int32_t sl = L.block_to_l2[cur + i];
                 if (sl >= 0) {
-                    std::memcpy(impl_->l2_pool + static_cast<size_t>(sl) * kKvSsdBlockBytes, dst, kKvSsdBlockBytes);
+                    std::memcpy(impl_->l2_slot_ptr(sl), dst, kKvSsdBlockBytes);
                     impl_->l2_slots[sl].dirty = 0;
                     impl_->l2_slots[sl].ref = 1;
                 }
@@ -656,7 +754,7 @@ bool KvSsdTier::stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_
             const int64_t b = b0 + i;
             const int32_t sl = L.block_to_l2[b];
             if (sl >= 0) {
-                const uint8_t* p = impl_->l2_pool + static_cast<size_t>(sl) * kKvSsdBlockBytes;
+                const uint8_t* p = impl_->l2_slot_ptr(sl);
                 std::memcpy(k_buf.data() + static_cast<size_t>(i) * kKBytesPerBlock, p, kKBytesPerBlock);
                 std::memcpy(v_buf.data() + static_cast<size_t>(i) * v_bpb, p + kKBytesPerBlock, v_bpb);
                 impl_->l2_slots[sl].ref = 1;
@@ -725,7 +823,7 @@ bool KvSsdTier::flush_all_dirty(std::string& err) {
             const size_t n = std::min<size_t>(blks.size() - done, kKvSsdMaxMisses);
             for (size_t i = 0; i < n; ++i) {
                 std::memcpy(impl_->ssd_scratch_h + i * kKvSsdBlockBytes,
-                            impl_->l2_pool + static_cast<size_t>(slots[done + i]) * kKvSsdBlockBytes, kKvSsdBlockBytes);
+                            impl_->l2_slot_ptr(slots[done + i]), kKvSsdBlockBytes);
             }
             if (!impl_->layers[l].store->write_blocks_batch(blks.data() + done, static_cast<uint32_t>(n),
                                                             impl_->ssd_scratch_h, kKvSsdBlockBytes, err)) {
@@ -823,7 +921,7 @@ bool KvSsdTier::prepare_append(int layer, int64_t pos, std::string& err) {
         const uint8_t* src = nullptr;
         const int32_t sl = L.block_to_l2[blk];
         if (sl >= 0) {
-            src = impl_->l2_pool + static_cast<size_t>(sl) * kKvSsdBlockBytes;
+            src = impl_->l2_slot_ptr(sl);
         } else if (L.block_on_disk[blk] != 0) {
             const uint32_t b = static_cast<uint32_t>(blk);
             if (!L.store->read_blocks_batch(&b, 1, impl_->ssd_scratch_h, kKvSsdBlockBytes, err)) return false;
