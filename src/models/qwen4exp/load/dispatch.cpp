@@ -74,6 +74,8 @@ int dispatch(Context& context) {
     auto& split_layers_text = context.split_layers_text;
     auto& split_cuts = *context.split_cuts;
     auto& split_stages = *context.split_stages;
+    auto* kv_ssd_ptr = context.kv_ssd;
+    auto* kv_ssd_paths_ptr = context.kv_ssd_active_paths;
 
     // Where the routed experts live, fastest tier first, and a warning when any of them is only in the file (decode
     // reads those from the SSD).  Called once the tiers are final.
@@ -216,6 +218,8 @@ int dispatch(Context& context) {
             .split_stages = split_stages,
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,
+            .kv_ssd = kv_ssd_ptr,
+            .kv_ssd_active_paths = kv_ssd_paths_ptr,
         };
         return basalt::models::qwen4exp::serve::run(context);
     }

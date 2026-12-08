@@ -5,6 +5,9 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "context.hpp"
 #include "../cli/kv_batch.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/process.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -178,6 +181,50 @@ int sessions(Context& context) {
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
     const int64_t kv_floor = o.serve && !multi_gpu && !o.vram_elastic && o.max_context > kv_base ? kv_base : 0;
     basalt::core::qsa_set_kv_elastic(kv_floor);
+    std::unique_ptr<basalt::kernels::KvSsdTier> kv_ssd;
+    std::vector<std::string> kv_ssd_active_paths;
+    struct KvSsdSessionCleanup {
+        std::unique_ptr<basalt::kernels::KvSsdTier>& tier;
+        std::vector<std::string>& paths;
+        ~KvSsdSessionCleanup() {
+            basalt::core::qsa_set_kv_ssd(nullptr);
+            if (tier) tier->shutdown();
+            for (const std::string& p : paths) {
+                if (!p.empty()) basalt::platform::remove_file(p);
+            }
+        }
+    } kv_ssd_cleanup{kv_ssd, kv_ssd_active_paths};
+    if (o.kv_ssd && g.n_qsa_layers() > 0 &&
+        o.max_context > std::max(o.kv_resident, basalt::core::qsa_kv_resident_min())) {
+        const basalt::kernels::QsaShapes qs = basalt::kernels::qsa_real_shapes();
+        const int n_qsa = (int) g.n_qsa_layers();
+        basalt::kernels::KvSsdTier::Config cfg;
+        cfg.n_layers = n_qsa;
+        cfg.max_blocks = (o.max_context + qs.page_size - 1) / qs.page_size;
+        cfg.fmt = o.kv == "k8v4" ? basalt::kernels::kKvHybrid : basalt::kernels::kKvInt8;
+        cfg.shapes = qs;
+        cfg.ram_bytes = (uint64_t) o.kv_ram_mib << 20;
+        cfg.ssd_dir = o.kv_ssd_dir;
+        if (o.serve && o.conversation_cache_disk_mib > 0) {
+            const long long pid = (long long) basalt::platform::current_pid();
+            kv_ssd_active_paths.reserve((size_t) n_qsa);
+            for (int q = 0; q < n_qsa; ++q) {
+                kv_ssd_active_paths.push_back(o.kv_ssd_dir + "/.active-" + std::to_string(pid) + "-L" +
+                                                std::to_string(q) + ".kvssd");
+            }
+            cfg.persistent_paths = kv_ssd_active_paths;
+            cfg.truncate_persistent = true;
+            cfg.initial_valid_blocks = 0;
+        }
+        kv_ssd = std::make_unique<basalt::kernels::KvSsdTier>();
+        std::string kerr;
+        if (!kv_ssd->init(cfg, kerr)) {
+            basalt::log::error("basalt generate", "KV-SSD init failed: %s", kerr.c_str());
+            return 1;
+        }
+    }
+    context.kv_ssd = kv_ssd.get();
+    context.kv_ssd_active_paths = &kv_ssd_active_paths;
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
@@ -190,15 +237,27 @@ int sessions(Context& context) {
             return 1;
         }
         solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
-        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        basalt::core::qsa_set_kv_ssd(kv_ssd.get());
+        const uint64_t sinit = basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0);
+        basalt::core::qsa_set_kv_ssd(nullptr);
+        if (sinit == 0) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_ssd != nullptr) {
+            basalt::log::info("basalt generate",
+                              "KV streaming (SSD): %lld of %lld cells/layer in VRAM L1, %lld MiB RAM L2 (%lld slots), "
+                              "L3 dir %s (io_uring=%d, O_DIRECT=%d)",
+                              (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                              (long long) o.max_context, (long long) o.kv_ram_mib,
+                              (long long) kv_ssd->l2_slots(), o.kv_ssd_dir.c_str(),
+                              kv_ssd->uses_io_uring() ? 1 : 0, kv_ssd->bypasses_cache() ? 1 : 0);
+        } else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
             basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or

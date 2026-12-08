@@ -214,7 +214,13 @@ Flow Request::restore() {
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
+    int64_t cold_tokens = 0, cold_need_cells = 0;
+    const bool from_cold_ssd = try_cold_ssd_match(std::max({resume, slot_tokens, parked.tokens, on_disk.tokens}),
+                                                  cold_tokens, cold_need_cells);
+    if (from_cold_ssd) from_disk = false;
+    cold_ssd_need_cells = from_cold_ssd ? cold_need_cells : 0;
+    if (!from_disk && !from_cold_ssd && parked.tokens > std::max(resume, slot_tokens))
+        incoming.emplace(runtime_.conversations->take(parked.index));
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
@@ -305,7 +311,7 @@ Flow Request::restore() {
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
-    if ((!from_live || incoming || slot_source >= 0) &&
+    if ((!from_live || incoming || from_cold_ssd || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
@@ -369,6 +375,15 @@ Flow Request::restore() {
                      (long long) resume, from_live ? "live" : "checkpoint", restore_ms,
                      runtime_.conversations->size(), runtime_.conversations->bytes());
         runtime_.report_conversations((long long) resume, restore_ms);
+    } else if (from_cold_ssd) {
+        bool cold_ok = false;
+        int64_t cold_res = 0;
+        bool cold_live = false;
+        if (const Flow flow = restore_cold_ssd(cold_ok, cold_res, cold_live); flow != Flow::proceed) return flow;
+        if (cold_ok) {
+            resume = cold_res;
+            from_live = cold_live;
+        }
     }
     runtime_.ckd_finish();
     if (want_cvec != runtime_.cvec_cached) {

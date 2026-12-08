@@ -102,4 +102,7 @@ int spawn_and_wait(const std::vector<std::string>& argv);
 /// what the child's did.
 int exec_replacing(const std::vector<std::string>& argv);
 
+/// Current OS process ID.
+int64_t current_pid();
+
 }  // namespace basalt::platform

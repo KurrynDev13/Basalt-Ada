@@ -559,4 +559,12 @@ int exec_replacing(const std::vector<std::string>& argv) {
 #endif
 }
 
+int64_t current_pid() {
+#if defined(_WIN32)
+    return static_cast<int64_t>(GetCurrentProcessId());
+#else
+    return static_cast<int64_t>(getpid());
+#endif
+}
+
 }  // namespace basalt::platform

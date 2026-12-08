@@ -53,6 +53,9 @@ struct CommonOptions {
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = 0;
+    bool kv_ssd = false;          ///< --kv-ssd: tier streamed KV code blocks beyond --kv-ram-mib onto per-layer SSD files (int8 or k8v4)
+    std::string kv_ssd_dir;       ///< --kv-ssd-dir DIR: directory for KV SSD files (defaults to $XDG_CACHE_HOME/basalt/kv-ssd)
+    int64_t kv_ram_mib = 1024;    ///< --kv-ram-mib N: pinned L2 RAM pool size in MiB shared across QSA layers in --kv-ssd mode
     bool zha = false;             ///< --zha: opt-in sparse far-KV attention during decode (requires --kv int8 and --kv-resident > 0)
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table

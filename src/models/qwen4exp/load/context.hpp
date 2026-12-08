@@ -2,6 +2,7 @@
 
 #include "basalt/core/loader.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
@@ -148,6 +149,8 @@ struct Context {
     const std::vector<int>* split_cuts = nullptr;
     int* split_stages = nullptr;
     int64_t* spec_pos = nullptr;
+    basalt::kernels::KvSsdTier* kv_ssd = nullptr;
+    std::vector<std::string>* kv_ssd_active_paths = nullptr;
 };
 
 int model(Context& context);

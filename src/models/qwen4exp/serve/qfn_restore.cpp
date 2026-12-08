@@ -22,6 +22,9 @@ bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
         const basalt::core::OnDevice on(runtime_.stages[i]->dev);
         if (!checkpoint_restore(c.stage_parts[i], runtime_.stages[i]->ss, runtime_.g)) return false;
     }
+    if (runtime_.kv_ssd != nullptr && !basalt::core::kv_ssd_prime_tail(*runtime_.rsp, (int64_t) c.ids.size(), runtime_.err)) {
+        return false;
+    }
     return true;
 }
 
@@ -89,7 +92,7 @@ Flow QfnRequest::make_room() {
     // the elastic KV: every cell this request writes is backed before anything (a restore, a slot's copy, the
     // read) writes it
     // (a restore writes the snapshot's whole live K/V, which can be longer than this prompt)
-    kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
+    kv_need = std::max<int64_t>({n, incoming ? (int64_t) incoming->live.ids.size() : 0, cold_ssd_need_cells});
     runtime_.park_keep = slot_source;   // the conversation this request continues stays where it is
     keep_routed.emplace(runtime_.kv_keep_routed);
     runtime_.kv_keep_routed = runtime_.batch_on();
@@ -209,6 +212,69 @@ void QfnRequest::retain_image() {
         runtime_.conversations->retain(std::move(incoming->kv), int64_t(runtime_.live.size()), std::move(stage_kv), runtime_.rsp);
 }
 
+bool QfnRequest::try_cold_ssd_match(int64_t best_so_far, int64_t& matched_tokens, int64_t& need_cells) {
+    cold_ssd_match = {};
+    if (!runtime_.kv_ssd_disk.enabled() || runtime_.kv_ssd == nullptr) return false;
+    const KvSsdSessionStore::Match m = runtime_.kv_ssd_disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec);
+    if (m.tokens <= best_so_far) return false;
+    cold_ssd_match = m;
+    matched_tokens = m.tokens;
+    need_cells = m.live_tokens;
+    return true;
+}
+
+Flow QfnRequest::restore_cold_ssd(bool& restored_out, int64_t& restored_tokens, bool& restored_live) {
+    restored_out = false;
+    restored_tokens = 0;
+    restored_live = false;
+    if (cold_ssd_match.tokens <= 0 || runtime_.kv_ssd == nullptr || runtime_.kv_ssd_active_paths == nullptr) {
+        return Flow::proceed;
+    }
+    if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) {
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
+    const auto t0 = Clock::now();
+    std::vector<int32_t> live_ids;
+    std::vector<ImgKey> live_imgs;
+    std::vector<ConvCheckpoint> checks;
+    bool cvec = true;
+    std::string cerr;
+    if (!runtime_.kv_ssd_disk.restore(cold_ssd_match, *runtime_.rsp, runtime_.g, *runtime_.kv_ssd,
+                                        *runtime_.kv_ssd_active_paths, runtime_.mtp_kv, live_ids, live_imgs,
+                                        checks, cvec, cerr)) {
+        basalt::log::warn("basalt serve", "KV-SSD cold restore failed (%s); reading prompt from start", cerr.c_str());
+        (void) cudaGetLastError();
+        if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {
+            std::printf("ERR cold restore sync (%s)\n", cudaGetErrorString(se));
+            return Flow::error;
+        }
+        runtime_.live.clear();
+        runtime_.live_imgs.clear();
+        runtime_.checks.clear();
+        return Flow::proceed;
+    }
+    if (runtime_.mtp_on) runtime_.mtp.wrote(0, (int64_t) live_ids.size());
+    runtime_.live = std::move(live_ids);
+    runtime_.live_imgs = std::move(live_imgs);
+    runtime_.checks = std::move(checks);
+    runtime_.cvec_cached = cvec;
+    restored_tokens = cold_ssd_match.tokens;
+    restored_live = cold_ssd_match.is_live;
+    if (restored_live && !basalt::core::kv_ssd_prime_tail(*runtime_.rsp, restored_tokens, cerr)) {
+        std::printf("ERR %s\n", cerr.c_str());
+        return Flow::error;
+    }
+    restored_out = true;
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    basalt::log::info("basalt serve",
+                      "KV-SSD cold restore: %lld tokens (%s, %.2f MiB meta + %.2f MiB kvssd) in %.1f ms",
+                      (long long) restored_tokens, restored_live ? "live" : "checkpoint",
+                      (double) runtime_.kv_ssd_disk.meta_bytes_last() / 1048576.0,
+                      (double) runtime_.kv_ssd_disk.ssd_bytes_last() / 1048576.0, ms);
+    return Flow::proceed;
+}
+
 bool QfnRequest::session_reset() {
         basalt::core::session_zero(*runtime_.rsp, runtime_.g, nullptr, runtime_.main_cs);
         cudaStreamSynchronize(runtime_.main_stream);
@@ -216,6 +282,18 @@ bool QfnRequest::session_reset() {
             const basalt::core::OnDevice on(st->dev);
             basalt::core::session_zero(st->ss, runtime_.g, nullptr, (void*) st->stream);
             cudaStreamSynchronize(st->stream);
+        }
+        if (runtime_.kv_ssd != nullptr) {
+            if (runtime_.kv_ssd_active_paths != nullptr && !runtime_.kv_ssd_active_paths->empty()) {
+                for (int q = 0; q < (int) runtime_.kv_ssd_active_paths->size(); ++q) {
+                    if (!runtime_.kv_ssd->rebind_layer_file(q, (*runtime_.kv_ssd_active_paths)[(size_t) q], true, 0,
+                                                            runtime_.err)) {
+                        return false;
+                    }
+                }
+            } else {
+                runtime_.kv_ssd->reset_all();
+            }
         }
     return true;
 }

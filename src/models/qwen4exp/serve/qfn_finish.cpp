@@ -135,6 +135,13 @@ void QfnRequest::report_request(const DoneCounts& dc) {
                              "from RAM%s", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
                      (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
                      over ? " - OVERFLOW (too few resident cells)" : "");
+        if (runtime_.kv_ssd != nullptr) {
+            const basalt::kernels::KvSsdStats st = runtime_.kv_ssd->stats();
+            basalt::log::info("basalt serve",
+                              "KV SSD: l2_hits=%llu ssd_reads=%llu ssd_writes=%llu dirty_evictions=%llu",
+                              (unsigned long long) st.l2_hits, (unsigned long long) st.ssd_reads,
+                              (unsigned long long) st.ssd_writes, (unsigned long long) st.dirty_evictions);
+        }
     }
     if (sfx_windows > 0)
         basalt::log::info("basalt serve", "suffix drafts: %lld windows, %lld of %lld drafts accepted",

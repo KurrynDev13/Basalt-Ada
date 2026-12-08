@@ -45,6 +45,8 @@
 #include <string>
 #include "basalt/log.hpp"
 
+namespace basalt::kernels { class KvSsdTier; }
+
 namespace basalt::core {
 
 class KvArena;
@@ -230,6 +232,8 @@ struct QsaState {
     int64_t n_slots = 0;
     basalt::kernels::KvHostPools host;
     basalt::kernels::KvStreamMap map;
+    basalt::kernels::KvSsdTier* kv_ssd = nullptr;
+    int kv_ssd_layer = -1;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
@@ -278,6 +282,8 @@ uint64_t qsa_kv_host_bytes();
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the
 /// session; default off.
 void qsa_set_kv_int8(bool enabled);
+/// Attaches a 3-tier KvSsdTier to streamed (kv_mode == 1) QSA states initialized during its lifetime.
+void qsa_set_kv_ssd(basalt::kernels::KvSsdTier* tier);
 /// The elastic KV: states initialized while `floor_cells` > 0 (not a ring) back their K/V pools (mode 0) or
 /// `idx_pooled` + RoPE tables (streamed mode 1) in a KvArena with the first `floor_cells` cells backed; 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);
@@ -297,7 +303,7 @@ inline int qsa_kv_format(const QsaState& st) {
                                                                          : basalt::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0, int kv_ssd_layer = -1);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

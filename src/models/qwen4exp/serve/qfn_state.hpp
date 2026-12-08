@@ -18,6 +18,7 @@
 #include "basalt/core/draft_cum.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/serve/kv_ssd_session_store.hpp"
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/expert_source.hpp"
@@ -500,7 +501,10 @@ private:
     bool hold_slot(int b, const ConvCheckpoint* at, std::string& e);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     void solo_draft_back(bool keep) override;
+    bool cold_disk_enabled() const override { return disk.enabled() || kv_ssd_disk.enabled(); }
     size_t spill_to_disk(bool at_exit, size_t limit) override;
+    bool spill_cold_ssd(bool at_exit);
+    KvSsdSessionStore kv_ssd_disk{};
     int64_t disk_min_tokens() const override { return 8192; }
     bool probe_adapt(const std::string& cmd, std::string& e);
     int init_prompt();

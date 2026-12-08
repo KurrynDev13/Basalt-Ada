@@ -90,9 +90,17 @@ public:
     /// Closes `layer`'s store, opens persistent `path`, clears `layer` L2 entries, and marks `[0, valid_blocks)` on disk.
     bool rebind_layer_file(int layer, const std::string& path, bool truncate, int64_t valid_blocks, std::string& err);
 
+    /// Discards all cached L2 and on-disk block state across every layer for a fresh sequence reset.
+    void reset_all();
+
     /// Copies the host identity scale arrays of `layer` for blocks `[0, n_blocks)` into caller host buffers.
     bool save_scales(int layer, int64_t n_blocks, void* dst_k_scale, void* dst_v_scale, std::string& err) const;
     bool load_scales(int layer, int64_t n_blocks, const void* src_k_scale, const void* src_v_scale, std::string& err);
+
+    /// Prepares `layer` for appending/overwriting starting at cell `pos`: if `pos` is mid-block, unpacks the leading
+    /// cells of `pos / page_size` into the write-ring slot, then invalidates L2/SSD entries at or past that block so
+    /// in-flight window reads see the write ring until committed blocks are re-ingested.
+    bool prepare_append(int layer, int64_t pos, std::string& err);
 
     KvSsdStats stats() const;
     bool uses_io_uring() const;

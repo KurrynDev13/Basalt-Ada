@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
@@ -411,6 +412,7 @@ namespace {
 // KV streaming: 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
 uint64_t g_kv_host_bytes = 0;
+basalt::kernels::KvSsdTier* g_kv_ssd = nullptr;
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
 
@@ -457,6 +459,7 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool hybrid, bool int8
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
+void qsa_set_kv_ssd(basalt::kernels::KvSsdTier* tier) { g_kv_ssd = tier; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
@@ -482,7 +485,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, int kv_ssd_layer) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -628,7 +631,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = basalt::kernels::KvHostPools{};
-    if (p.mode != 0) {
+    st.kv_ssd = nullptr;
+    st.kv_ssd_layer = -1;
+    if (p.mode == 1 && g_kv_ssd != nullptr && kv_ssd_layer >= 0) {
+        st.kv_ssd = g_kv_ssd;
+        st.kv_ssd_layer = kv_ssd_layer;
+        st.host = g_kv_ssd->layer_host_pools(kv_ssd_layer);
+    } else if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
@@ -866,6 +875,12 @@ basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream) {
     if (st.kv_mode != 1) return;
+    if (st.kv_ssd != nullptr) {
+        basalt::kernels::kv_ssd_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st),
+                                        st.kv_ssd->layer_view(st.kv_ssd_layer), ids, steps, n_q, cap,
+                                        qsa_shapes(g), stream);
+        return;
+    }
     basalt::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
                                        qsa_shapes(g), stream);
 }

@@ -82,6 +82,7 @@ protected:
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    int64_t cold_ssd_need_cells{};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -185,6 +186,12 @@ protected:
     virtual Flow restore_image() { return Flow::proceed; }
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
+    virtual bool try_cold_ssd_match(int64_t best_so_far, int64_t& matched_tokens, int64_t& need_cells) {
+        (void) best_so_far; matched_tokens = 0; need_cells = 0; return false;
+    }
+    virtual Flow restore_cold_ssd(bool& restored_out, int64_t& restored_tokens, bool& restored_live) {
+        restored_out = false; restored_tokens = 0; restored_live = false; return Flow::proceed;
+    }
     virtual bool session_reset() { return true; }
     virtual void draft_begin() {}
     virtual void prompt_parts_reset() {}

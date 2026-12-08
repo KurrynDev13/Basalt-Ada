@@ -235,6 +235,15 @@ int QfnRuntime::init_after_input() {
 }
 
 void QfnRuntime::at_exit() {
+    if (kv_ssd_disk.enabled()) {
+        const auto st = kv_ssd_disk.stats();
+        basalt::log::info("basalt serve",
+                          "KV-SSD cold cache: entries=%zu (%.2f GiB), written=%zu (%.2f GiB), restored=%zu "
+                          "(%.2f GiB), evicted=%zu, dropped=%zu",
+                          st.entries, (double) st.bytes / 1073741824.0, st.written,
+                          (double) st.written_bytes / 1073741824.0, st.restored,
+                          (double) st.restored_bytes / 1073741824.0, st.evicted, st.dropped);
+    }
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
     save_profile("exit");   // QUIT, or the server closed stdin

@@ -27,6 +27,8 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
         explicit NoHeadSampling(basalt::core::Verifier& x) : v(x) { v.set_head_sampling(false); }
         ~NoHeadSampling() { v.set_head_sampling(true); }
     } no_head_sampling(runtime_.ver);
+    if (runtime_.kv_ssd != nullptr && !basalt::core::kv_ssd_prime_tail(*runtime_.rsp, a, e)) return false;
+    basalt::core::KvSsdActiveGuard ssd_active(runtime_.kv_ssd);
     std::vector<int32_t> win((size_t) runtime_.S), outw((size_t) runtime_.S), nxt((size_t) runtime_.S);
     for (int64_t q = a; q < b;) {
         if (runtime_.halted()) { e = "cancelled"; return false; }
@@ -43,6 +45,7 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
             return false;
         }
         if (!runtime_.ver.commit(T, e) ||
+            (runtime_.kv_ssd != nullptr && !basalt::core::kv_ssd_ingest_cells(*runtime_.rsp, q, q + T, false, e)) ||
             (runtime_.mtp_on && !runtime_.mtp.prefill(runtime_.ver.final_R_all(), nxt.data(), T, q, e)) ||
             (runtime_.dflash2_on && !runtime_.dflash2.commit_verify(T, q, runtime_.main_stream, e))) return false;
         q += T;

@@ -56,6 +56,23 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
 // own chain), 0 when another conversation takes the session
 bool QfnRuntime::park_current(size_t held, int64_t kept) {
     ckd_finish();
+    if (o.kv_ssd) {
+        if (!kv_ssd_disk.enabled() || !live_ok || live.empty()) return true;
+        if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) {
+            basalt::log::info("basalt serve", "KV-SSD cache: %zu tokens below minimum %d, not saved",
+                              live.size(), o.conversation_cache_min_tokens);
+            return true;
+        }
+        int64_t deepest = 0;
+        for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
+        if (!(kept > 0 && kept >= deepest) &&
+            !kv_ssd_disk.has_fresh(live, live_imgs, checks, cvec_cached,
+                                   std::max<int64_t>(disk_min_tokens(), o.conversation_cache_min_tokens),
+                                   kDiskStaleTokens)) {
+            (void) spill_cold_ssd(false);
+        }
+        return true;
+    }
     if ((!conversations->enabled() && !disk.enabled()) || !live_ok || live.empty()) return true;
     // below the token minimum: store nothing, evict nothing
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) {
@@ -254,7 +271,35 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
 // requests (no slot decoding) this bounds what a crash or a kill loses; a slot's draft K/V is copied into the main
 // store for the capture, which every request refills from its own store first, so between requests that runs only
 // when the solo session holds no conversation of its own there.  At most `limit` images; returns those queued.
+bool QfnRuntime::spill_cold_ssd(bool at_exit) {
+    ckd_finish();
+    if (!kv_ssd_disk.enabled() || kv_ssd == nullptr || kv_ssd_active_paths == nullptr || !live_ok || live.empty()) {
+        return false;
+    }
+    if (kv_ssd_disk.has_fresh(live, live_imgs, checks, cvec_cached,
+                              std::max<int64_t>(disk_min_tokens(), o.conversation_cache_min_tokens),
+                              kDiskStaleTokens)) {
+        return false;
+    }
+    std::string se;
+    if (mtp_on && !mtp.use_main(se)) se.clear();
+    const auto t0 = Clock::now();
+    if (!kv_ssd_disk.put(ss, g, *kv_ssd, *kv_ssd_active_paths, mtp_kv, live, live_imgs, checks, cvec_cached, se)) {
+        basalt::log::warn("basalt serve", "KV-SSD cold save failed (%s)", se.c_str());
+        return false;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    basalt::log::info("basalt serve",
+                      "KV-SSD cold save: %zu tokens (%.2f MiB meta + %.2f MiB kvssd%s) in %.1f ms",
+                      live.size(), (double) kv_ssd_disk.meta_bytes_last() / 1048576.0,
+                      (double) kv_ssd_disk.ssd_bytes_last() / 1048576.0, at_exit ? ", at exit" : "", ms);
+    return true;
+}
+
 size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
+    if (o.kv_ssd) {
+        return spill_cold_ssd(at_exit) ? 1 : 0;
+    }
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     size_t written = 0;
     const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
@@ -501,28 +546,49 @@ int QfnRuntime::init_conversations() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     rsp = &ss;
     conversations.emplace(
-        o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
-        (size_t) o.conversation_cache_slots);
+        (!o.kv_ssd && o.prompt_cache > 0) ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
+        o.kv_ssd ? 0 : (size_t) o.conversation_cache_slots);
 
     disk_floor = 0;                              // the RAM a capture or a read leaves free (set below)
 
     if (o.conversation_cache_disk_mib > 0) {
         std::string de;
         const auto t0 = Clock::now();
-        disk.set_row_cells(basalt::kernels::qsa_real_shapes().idx_block);
-        if (o.prompt_cache <= 0 || !stages.empty()) {
-            basalt::log::warn("basalt serve", "conversation cache on disk off: %s",
-                              o.prompt_cache <= 0 ? "--prompt-cache 0" : "a layer split");
-        } else if (!disk.open(o.conversation_cache_dir, conversation_identity(o, g),
-                              (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
-            basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
+        if (o.kv_ssd) {
+            if (o.prompt_cache <= 0 || !stages.empty() || kv_ssd == nullptr || kv_ssd_active_paths == nullptr ||
+                kv_ssd_active_paths->empty()) {
+                basalt::log::warn("basalt serve", "KV-SSD cold cache off: %s",
+                                  o.prompt_cache <= 0 ? "--prompt-cache 0"
+                                                      : (!stages.empty() ? "a layer split" : "missing active tier"));
+            } else if (!kv_ssd_disk.open(o.kv_ssd_dir + "/sessions", conversation_identity(o, g),
+                                         o.kv == "k8v4" ? basalt::kernels::kKvHybrid : basalt::kernels::kKvInt8,
+                                         (int) g.n_qsa_layers(), (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
+                basalt::log::warn("basalt serve", "KV-SSD cold cache off: %s", de.c_str());
+            } else {
+                const auto st = kv_ssd_disk.stats();
+                basalt::log::info("basalt serve",
+                                  "KV-SSD cold cache: %s/sessions, %zu sessions of this model (%.2f GiB), "
+                                  "budget %lld MiB, indexed in %.0f ms",
+                                  o.kv_ssd_dir.c_str(), st.entries, (double) st.bytes / 1073741824.0,
+                                  (long long) o.conversation_cache_disk_mib,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            }
         } else {
-            conversations->set_spill(true);
-            const auto st = disk.stats();
-            basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
-                              "(%.2f GiB), budget %lld MiB, indexed in %.0f ms", o.conversation_cache_dir.c_str(),
-                              st.files, (double) st.bytes / 1073741824.0, (long long) o.conversation_cache_disk_mib,
-                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            disk.set_row_cells(basalt::kernels::qsa_real_shapes().idx_block);
+            if (o.prompt_cache <= 0 || !stages.empty()) {
+                basalt::log::warn("basalt serve", "conversation cache on disk off: %s",
+                                  o.prompt_cache <= 0 ? "--prompt-cache 0" : "a layer split");
+            } else if (!disk.open(o.conversation_cache_dir, conversation_identity(o, g),
+                                  (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
+                basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
+            } else {
+                conversations->set_spill(true);
+                const auto st = disk.stats();
+                basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
+                                  "(%.2f GiB), budget %lld MiB, indexed in %.0f ms", o.conversation_cache_dir.c_str(),
+                                  st.files, (double) st.bytes / 1073741824.0, (long long) o.conversation_cache_disk_mib,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            }
         }
     }
 

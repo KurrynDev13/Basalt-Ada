@@ -94,6 +94,10 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         return false;
     }
     if (st.kv_mode == 1) {
+        if (st.kv_ssd != nullptr) {
+            error = "conversation snapshot: --kv-ssd uses KvSsdSessionStore instead of RAM snapshots";
+            return false;
+        }
         const auto& m = st.map;
         if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !m.page_table || !m.slot_block ||
             !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot) {

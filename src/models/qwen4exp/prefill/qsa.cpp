@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
@@ -44,9 +45,19 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
     const bool staged = st.kv_mode == 1;
     if (staged) {
-        basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                            core::qsa_kv_format(st),
-                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+        if (st.kv_ssd != nullptr) {
+            if (p0 > 0 && !st.kv_ssd->stage_to_device(st.kv_ssd_layer, pools_of(m.stage, m.ident_table),
+                                                       (p0 + s.page_size - 1) / s.page_size, s, m.cs, err)) {
+                return false;
+            }
+            if (!st.kv_ssd->prepare_append(st.kv_ssd_layer, p0, err)) {
+                return false;
+            }
+        } else {
+            basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                core::qsa_kv_format(st),
+                                                (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+        }
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;
     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
@@ -74,6 +85,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr);
+    }
+    if (staged && st.kv_ssd != nullptr) {
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            err = std::string("prefill: kv_ssd sync failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        if (!st.kv_ssd->ingest_written_blocks(st.kv_ssd_layer, p0 / s.page_size,
+                                              (p0 + T + s.page_size - 1) / s.page_size, true, err)) {
+            return false;
+        }
     }
     split_q(m.Qf, m.q, T, m.cs);
     rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);

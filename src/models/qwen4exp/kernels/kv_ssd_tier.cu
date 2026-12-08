@@ -769,6 +769,17 @@ bool KvSsdTier::rebind_layer_file(int layer, const std::string& path, bool trunc
     return true;
 }
 
+void KvSsdTier::reset_all() {
+    if (!impl_->ok) return;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    std::fill(impl_->l2_slots.begin(), impl_->l2_slots.end(), L2Slot{});
+    impl_->hand = 0;
+    for (LayerState& L : impl_->layers) {
+        std::fill(L.block_to_l2.begin(), L.block_to_l2.end(), -1);
+        std::fill(L.block_on_disk.begin(), L.block_on_disk.end(), uint8_t{0});
+    }
+}
+
 bool KvSsdTier::save_scales(int layer, int64_t n_blocks, void* dst_k_scale, void* dst_v_scale, std::string& err) const {
     if (!impl_->ok || layer < 0 || layer >= impl_->cfg.n_layers || n_blocks < 0 || n_blocks > impl_->cfg.max_blocks) {
         err = "KvSsdTier::save_scales: invalid arguments";
@@ -793,6 +804,49 @@ bool KvSsdTier::load_scales(int layer, int64_t n_blocks, const void* src_k_scale
     const size_t bytes = static_cast<size_t>(n_blocks) * kScaleBytesPerBlock;
     if (src_k_scale != nullptr) std::memcpy(L.k_scale_h, src_k_scale, bytes);
     if (src_v_scale != nullptr && L.v_scale_h != nullptr) std::memcpy(L.v_scale_h, src_v_scale, bytes);
+    return true;
+}
+
+bool KvSsdTier::prepare_append(int layer, int64_t pos, std::string& err) {
+    if (!impl_->ok) { err = "KvSsdTier: not initialized"; return false; }
+    if (layer < 0 || layer >= impl_->cfg.n_layers || pos < 0) {
+        err = "KvSsdTier::prepare_append: invalid arguments";
+        return false;
+    }
+    const int64_t page = impl_->cfg.shapes.page_size;
+    const int64_t blk = pos / page;
+    if (blk >= impl_->cfg.max_blocks) return true;
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    LayerState& L = impl_->layers[layer];
+    if (pos % page != 0) {
+        const uint8_t* src = nullptr;
+        const int32_t sl = L.block_to_l2[blk];
+        if (sl >= 0) {
+            src = impl_->l2_pool + static_cast<size_t>(sl) * kKvSsdBlockBytes;
+        } else if (L.block_on_disk[blk] != 0) {
+            const uint32_t b = static_cast<uint32_t>(blk);
+            if (!L.store->read_blocks_batch(&b, 1, impl_->ssd_scratch_h, kKvSsdBlockBytes, err)) return false;
+            impl_->ssd_reads.fetch_add(1, std::memory_order_relaxed);
+            src = impl_->ssd_scratch_h;
+        }
+        if (src != nullptr) {
+            const int64_t rb = blk % impl_->ring_blocks;
+            std::memcpy(L.k_q_ring_h + rb * kKBytesPerBlock, src, kKBytesPerBlock);
+            if (impl_->cfg.fmt == kKvHybrid) {
+                std::memcpy(L.v_q4_ring_h + rb * kVK4BytesPerBlock, src + kKBytesPerBlock, kVK4BytesPerBlock);
+            } else {
+                std::memcpy(L.v_q_ring_h + rb * kVInt8BytesPerBlock, src + kKBytesPerBlock, kVInt8BytesPerBlock);
+            }
+        }
+    }
+    for (int64_t sl = 0; sl < impl_->l2_slots_n; ++sl) {
+        if (impl_->l2_slots[sl].layer == layer && impl_->l2_slots[sl].block >= blk) {
+            L.block_to_l2[impl_->l2_slots[sl].block] = -1;
+            impl_->l2_slots[sl] = L2Slot{};
+        }
+    }
+    std::fill(L.block_on_disk.begin() + blk, L.block_on_disk.end(), uint8_t{0});
     return true;
 }
 

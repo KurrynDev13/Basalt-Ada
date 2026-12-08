@@ -207,17 +207,19 @@ int Runtime::shutdown() {
         std::_Exit(1);
     }
     // the conversations this process holds go to the disk tier before it ends
-    if (disk.enabled()) {
+    if (cold_disk_enabled()) {
         const auto t0 = Clock::now();
         const size_t written = spill_to_disk(true, SIZE_MAX);
-        const auto st = disk.stats();
-        basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
-                          "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "
-                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", written,
-                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), st.files,
-                          (double) st.bytes / 1073741824.0, st.written, (double) st.written_bytes / 1073741824.0,
-                          (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,
-                          st.evicted, st.dropped);
+        if (disk.enabled()) {
+            const auto st = disk.stats();
+            basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
+                              "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "
+                              "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", written,
+                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), st.files,
+                              (double) st.bytes / 1073741824.0, st.written, (double) st.written_bytes / 1073741824.0,
+                              (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,
+                              st.evicted, st.dropped);
+        }
     }
     at_exit();
     return 0;

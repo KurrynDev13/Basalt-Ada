@@ -212,6 +212,10 @@ int decode(Context& context) {
         }
         const double pool_ms0 = drive.cpu_ms;
         const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
+        if (context.kv_ssd != nullptr && !basalt::core::kv_ssd_prime_tail(ss, p, err)) {
+            return fatal_start_error(err);
+        }
+        basalt::core::KvSsdActiveGuard ssd_active(context.kv_ssd);
         while ((int64_t) produced.size() < o.max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
@@ -261,6 +265,9 @@ int decode(Context& context) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            if (context.kv_ssd != nullptr && !basalt::core::kv_ssd_ingest_cells(ss, p, p + a + 1, false, err)) {
+                return fatal_start_error(err);
+            }
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();

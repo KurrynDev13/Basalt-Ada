@@ -7,6 +7,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/platform/kv_ssd_store.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -133,10 +134,36 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
     return std::nullopt;
 }
 
-std::optional<int> validate_kv_streaming(const Options& o) {
+std::optional<int> validate_kv_streaming(Options& o, bool multi_gpu) {
     if (o.kv_resident < 0) {
         basalt::log::error("basalt generate", "--kv-resident must be >= 0");
         return 2;
+    }
+    if (o.kv_ram_mib < 0) {
+        basalt::log::error("basalt generate", "--kv-ram-mib must be >= 0");
+        return 2;
+    }
+    if (o.kv_ssd) {
+        if (multi_gpu) {
+            basalt::log::error("basalt generate", "--kv-ssd requires a single GPU (--gpu 0)");
+            return 2;
+        }
+        if (o.batch > 0) {
+            basalt::log::error("basalt generate", "--kv-ssd does not support --batch");
+            return 2;
+        }
+        if (o.kv != "int8" && o.kv != "k8v4") {
+            basalt::log::error("basalt generate", "--kv-ssd requires --kv int8 or --kv k8v4");
+            return 2;
+        }
+        if (o.kv_resident == 0) o.kv_resident = 20480;
+        if (o.kv_ssd_dir.empty()) o.kv_ssd_dir = basalt::platform::kv_ssd_default_dir();
+        if (o.prefill_auto_max > 8192) o.prefill_auto_max = 8192;
+        if (o.prefill_chunk > 8192) {
+            basalt::log::info("basalt generate", "KV-SSD: clamping --prefill %lld to 8192 to fit write ring",
+                              (long long) o.prefill_chunk);
+            o.prefill_chunk = 8192;
+        }
     }
     return std::nullopt;
 }

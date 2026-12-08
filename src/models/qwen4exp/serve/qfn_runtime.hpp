@@ -16,7 +16,10 @@ class ModelFile;
 class MtpDrafter;
 class QfnDflash2;
 }  // namespace basalt::core
-namespace basalt::kernels { class PleTable; }
+namespace basalt::kernels {
+class KvSsdTier;
+class PleTable;
+}
 namespace basalt::kernels::cpu { class ExpertPool; }
 namespace basalt::vision { class CudaEncoder; }
 
@@ -96,6 +99,8 @@ struct Context {
     int& split_stages;
     basalt::program::ExpertSpill& tier_spill;
     std::function<void()> report_expert_tiers;
+    basalt::kernels::KvSsdTier* kv_ssd = nullptr;
+    std::vector<std::string>* kv_ssd_active_paths = nullptr;
 };
 
 // Serves until QUIT or stdin closes; returns the process exit code.

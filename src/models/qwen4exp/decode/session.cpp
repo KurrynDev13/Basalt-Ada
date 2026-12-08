@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_ssd_tier.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -108,7 +109,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0,
+                           (int) (s.qsa_ord0 + j)) == 0)
             return 0;
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
@@ -183,6 +185,39 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
     for (KvArena* a : s.kv_extra)
         if (!a->unmap(cells, err)) return false;
     return true;
+}
+
+bool kv_ssd_ingest_cells(SessionState& s, int64_t pos0, int64_t pos1, bool flush_to_ssd, std::string& err) {
+    if (pos1 <= pos0 || s.qsa_states == nullptr || s.qsa_alloc <= 0) return true;
+    basalt::kernels::KvSsdTier* tier = s.qsa_states[s.qsa_ord0].kv_ssd;
+    if (tier == nullptr) return true;
+    const int64_t page = basalt::kernels::qsa_real_shapes().page_size;
+    const int64_t b0 = pos0 / page;
+    const int64_t b1 = (pos1 + page - 1) / page;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.kv_ssd == nullptr) continue;
+        if (!st.kv_ssd->ingest_written_blocks(st.kv_ssd_layer, b0, b1, flush_to_ssd, err)) return false;
+    }
+    return true;
+}
+
+bool kv_ssd_prime_tail(SessionState& s, int64_t pos, std::string& err) {
+    if (pos < 0 || s.qsa_states == nullptr || s.qsa_alloc <= 0) return true;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.kv_ssd == nullptr) continue;
+        if (!st.kv_ssd->prepare_append(st.kv_ssd_layer, pos, err)) return false;
+    }
+    return true;
+}
+
+KvSsdActiveGuard::KvSsdActiveGuard(basalt::kernels::KvSsdTier* tier) : tier_(tier) {
+    if (tier_ != nullptr) tier_->set_active(true);
+}
+
+KvSsdActiveGuard::~KvSsdActiveGuard() {
+    if (tier_ != nullptr) tier_->set_active(false);
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {

@@ -499,6 +499,13 @@ void QfnRequest::decode_end() {
     copy_live = false;
 }
 
-Flow QfnRequest::decode() { return decode_loop(*this); }
+Flow QfnRequest::decode() {
+    if (runtime_.kv_ssd != nullptr && !basalt::core::kv_ssd_prime_tail(*runtime_.rsp, fold_p0, runtime_.err)) {
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
+    basalt::core::KvSsdActiveGuard ssd_active(runtime_.kv_ssd);
+    return decode_loop(*this);
+}
 
 }  // namespace basalt::models::qwen4exp::serve

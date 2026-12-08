@@ -435,4 +435,20 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err);
 void token_graph_free(TokenGraph& tg);
 
+/// Ingests newly committed/decoded cells `[pos0, pos1)` from every QSA layer's write ring into L2/SSD (no-op without KvSsdTier).
+bool kv_ssd_ingest_cells(SessionState& s, int64_t pos0, int64_t pos1, bool flush_to_ssd, std::string& err);
+/// Ensures the write ring slot for `pos / page_size` holds any existing leading cells when `pos` is not page-aligned.
+bool kv_ssd_prime_tail(SessionState& s, int64_t pos, std::string& err);
+
+/// RAII toggle enabling low-latency worker polling while decode/verify graphs execute.
+class KvSsdActiveGuard {
+public:
+    explicit KvSsdActiveGuard(basalt::kernels::KvSsdTier* tier);
+    ~KvSsdActiveGuard();
+    KvSsdActiveGuard(const KvSsdActiveGuard&) = delete;
+    KvSsdActiveGuard& operator=(const KvSsdActiveGuard&) = delete;
+private:
+    basalt::kernels::KvSsdTier* tier_ = nullptr;
+};
+
 }  // namespace basalt::core

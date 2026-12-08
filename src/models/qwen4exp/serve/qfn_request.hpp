@@ -69,7 +69,14 @@ public:
     bool after_accept(int T, int& a, int e0, bool from_sfx, bool held_run, bool paired, bool& hold);
     void note_draft_probs(bool from_sfx);
     void stamp_before_commit() { basalt::core::decode_events().stamp(9); }
-    bool commit(int keep, std::string& e, int phase) { return cv->commit(keep, e, phase); }
+    bool commit(int keep, std::string& e, int phase) {
+        if (!cv->commit(keep, e, phase)) return false;
+        if ((phase & 2) && runtime_.kv_ssd != nullptr &&
+            !basalt::core::kv_ssd_ingest_cells(*runtime_.rsp, p, p + keep, false, e)) {
+            return false;
+        }
+        return true;
+    }
     void on_token(int32_t tok) { if (runtime_.o.suffix_draft > 0) runtime_.sfx->append(tok); }
     void count_round() { ++runtime_.rounds; }
     template <class After>
@@ -105,6 +112,7 @@ private:
     void* user_o{};
     FILE* draft_log{};
     FILE* tk_log{};
+    KvSsdSessionStore::Match cold_ssd_match{};
     float wprob[16]{};
     float dprob_prev_[16]{};
     int wprob_n{};
@@ -233,6 +241,8 @@ private:
     Flow restore_image() override;
     void adopt_checkpoints() override;
     void retain_image() override;
+    bool try_cold_ssd_match(int64_t best_so_far, int64_t& matched_tokens, int64_t& need_cells) override;
+    Flow restore_cold_ssd(bool& restored_out, int64_t& restored_tokens, bool& restored_live) override;
     bool session_reset() override;
     void draft_begin() override;
     void prompt_parts_reset() override;
