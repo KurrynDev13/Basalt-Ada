@@ -232,7 +232,13 @@ void usage() {
                  "  --resident-budget-gib N  the resident mode with at most N GiB of experts in RAM (hottest first;\n"
                  "                       auto when not set: what fits);\n"
                  "                       a budget that would leave less than the RAM floor free is refused, naming\n"
-                 "                       the largest safe value.\n", (long long) basalt::program::kDefaultContext);
+                 "                       the largest safe value.\n"
+                 "  --ram-elastic        enable live slab-elastic RAM for experts and --kv-ssd L2 (--serve): sheds\n"
+                 "                       pinned slabs to NVMe under desktop pressure and regrows when RAM frees up\n"
+                 "  --ram-soft-free-gib N  target free system RAM GiB for --ram-elastic shedding (default 12)\n"
+                 "  --ram-min-experts-gib N  minimum expert RAM GiB kept pinned while shedding (default 2)\n"
+                 "  --ram-grow-delay-s N   seconds free RAM must exceed hysteresis before regrowing (default 30)\n",
+                 (long long) basalt::program::kDefaultContext);
 }
 
 }  // namespace basalt::program::cli

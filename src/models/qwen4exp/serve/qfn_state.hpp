@@ -478,6 +478,13 @@ private:
     void relend();
     bool home_given_up(int64_t live, std::string& e);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) override;
+    bool ram_elastic_enabled() const override { return o.ram_elastic && srcp == &src && src.elastic_ram(); }
+    bool ram_barrier(std::string& e);
+    bool ram_command(const std::string& cmd, std::string& e) override;
+    void ram_elastic_tick(bool allow_grow) override;
+    uint64_t ram_expert_max_bytes = 0;
+    bool ram_manual_override = false;
+    Clock::time_point ram_ok_since{};
     int64_t cache_floor_slots();
     int64_t kv_ceiling();
     void kv_ceiling_note() override;

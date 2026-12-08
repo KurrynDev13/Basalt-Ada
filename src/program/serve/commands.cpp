@@ -79,7 +79,7 @@ Flow Runtime::dispatch() {
         // waits
         bool got = false, parking = true;
         std::string pe;
-        while (!got && (cold_disk_enabled() || parking)) {
+        while (!got && (cold_disk_enabled() || parking || ram_elastic_enabled())) {
             const int r = next_line_within(line, 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
@@ -87,7 +87,9 @@ Flow Runtime::dispatch() {
             if (got) break;
             parking = parking && park_idle_engine(pe);
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
-            if (!parking) break;
+            if (ram_elastic_enabled() && !(got = try_next_line(line))) ram_elastic_tick(/*allow_grow=*/true);
+            if (got) break;
+            if (!parking && !cold_disk_enabled() && !ram_elastic_enabled()) break;
         }
         if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
@@ -118,6 +120,15 @@ Flow Runtime::dispatch() {
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
         stats_tick(true);   // the cards' expert slots moved
+        return Flow::next;
+    }
+    if (line == "RAM" || line.rfind("RAM ", 0) == 0) {   // between requests, not a request
+        std::string rerr;
+        if (batch_on()) rerr = "RAM: not while batch slots are decoding";
+        else ram_command(line, rerr);
+        if (!rerr.empty()) std::printf("ERR %s\n", rerr.c_str());
+        std::fflush(stdout);
+        stats_tick(true);
         return Flow::next;
     }
     // SLEEP / WAKE, between requests: the expert cache gives its VRAM back down to its smallest size (every
@@ -190,6 +201,7 @@ Flow Runtime::dispatch() {
     }
     between_requests(line);
     if (line == "QUIT") return Flow::quit;
+    if (ram_elastic_enabled()) ram_elastic_tick(/*allow_grow=*/false);
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
     struct BusyScope {
         BusyScope() { basalt::core::progress().busy.store(true); basalt::core::progress_at("request"); }

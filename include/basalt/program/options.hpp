@@ -80,6 +80,11 @@ struct CommonOptions {
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
     int batch = 0;
     bool resident_budget_given = false;  // --resident-budget-gib on the command line
+    bool ram_elastic = false;            // --ram-elastic: between-request slab shrink/grow on experts + KV-SSD L2
+    double ram_soft_free_gib = 12.0;     // --ram-soft-free-gib N: soft free-RAM target below which elastic slabs shed
+    bool ram_soft_free_given = false;
+    double ram_min_experts_gib = 2.0;    // --ram-min-experts-gib N: minimum expert RAM retained while shedding
+    int ram_grow_delay_s = 30;           // --ram-grow-delay-s N: stability window before regrowing slabs
     bool pool_affinity_given = false;    // --pool-affinity on the command line
     bool pool_workers_given = false;     // --pool-workers on the command line
     /// Stop when the model emits an end-of-turn token (the pack's own, or --eos-ids).

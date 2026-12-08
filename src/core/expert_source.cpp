@@ -2157,7 +2157,6 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!pinned(layer, expert)) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t off = complement_offsets_[index];
-    if (off < complement_bytes_ && complement_device_ == nullptr) return nullptr;
     if (off >= homes_start()) {
         const int r = detail::home_region_find(homes_, off, layer_blob_bytes_[(size_t) layer]);
         return r >= 0 ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base) : nullptr;
@@ -2167,6 +2166,7 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
         const ElasticSlab* s = find_elastic_slab(off, layer_blob_bytes_[(size_t) layer]);
         return (s != nullptr && s->pinned && s->device != nullptr) ? s->device + (size_t) (off - s->base) : nullptr;
     }
+    if (complement_device_ == nullptr) return nullptr;
     return complement_slice_at_.empty() ? complement_device_ + (size_t) off :
         ram_pin_alias(complement_slice_at_, complement_slice_dev_, off);
 }
@@ -2329,12 +2329,16 @@ bool FileExpertSource::grow_resident_to(uint64_t target_bytes, const std::vector
     const uint64_t slab_target = std::max<uint64_t>(page_sz, elastic_slab_target_);
     auto align_up = [](uint64_t v, uint64_t a) { return (v + a - 1) / a * a; };
 
+    struct Pick { size_t idx; int32_t layer; int32_t expert; uint64_t local_off; uint64_t bytes; };
+    struct PendingSlab { ElasticSlab slab; std::vector<Pick> picks; };
+    std::vector<PendingSlab> pending;
+    uint64_t planned_resident = elastic_resident_bytes_;
+    uint64_t planned_base = elastic_next_base_;
     size_t cursor = 0;
     int added = 0;
-    while (added < max_slabs && cursor < cands.size() && elastic_resident_bytes_ < target_bytes) {
-        const uint64_t room_left = target_bytes - elastic_resident_bytes_;
+    while (added < max_slabs && cursor < cands.size() && planned_resident < target_bytes) {
+        const uint64_t room_left = target_bytes - planned_resident;
         const uint64_t budget = std::min(slab_target, room_left);
-        struct Pick { size_t idx; int32_t layer; int32_t expert; uint64_t local_off; uint64_t bytes; };
         std::vector<Pick> picks;
         uint64_t local_off = 0;
         while (cursor < cands.size()) {
@@ -2348,47 +2352,61 @@ bool FileExpertSource::grow_resident_to(uint64_t target_bytes, const std::vector
         }
         if (picks.empty()) break;
         const uint64_t sb = align_up(local_off, page_sz);
-        if (sb > complement_bytes_ || elastic_next_base_ > complement_bytes_ - sb) break;
+        if (sb > complement_bytes_ || planned_base > complement_bytes_ - sb) break;
 
         ElasticSlab slab;
         if (!slab.allocation.allocate(sb, elastic_pin_)) break;
         slab.host = slab.allocation.data();
-        slab.base = elastic_next_base_;
+        slab.base = planned_base;
         slab.bytes = sb;
+        planned_base += sb;
+        planned_resident += sb;
+        pending.push_back({std::move(slab), std::move(picks)});
+        ++added;
+    }
+    if (pending.empty()) return true;
 
-        LoadPlan plan;
-        const int lf = fd_ >= 0 ? plan.file_fd(fd_) : plan.file(path_);
-        for (const Pick& pk : picks) {
+    // Issue one batched, offset-sorted LoadPlan across all newly grown slabs so the multi-thread
+    // Loader keeps NVMe queue depth high instead of spawning a fresh Loader per 256 MiB slab.
+    LoadPlan plan;
+    const int lf = fd_ >= 0 ? plan.file_fd(fd_) : plan.file(path_);
+    std::vector<LoadItem> batch_items;
+    for (const PendingSlab& ps : pending) {
+        for (const Pick& pk : ps.picks) {
             LoadItem li;
             li.file = lf;
             li.off = file_off_ + layer_offsets_[(size_t) pk.layer] + (uint64_t) pk.expert * pk.bytes;
             li.bytes = pk.bytes;
-            li.host = slab.host + (size_t) pk.local_off;
+            li.host = ps.slab.host + (size_t) pk.local_off;
             li.count = pk.bytes;
-            plan.add(li);
+            batch_items.push_back(li);
         }
-        Loader loader;
-        if (!loader.run(plan, err)) {
-            slab.allocation.reset();
-            return false;
-        }
-        if (elastic_pin_) {
-            slab.pin = pin_ram(slab.allocation, {}, /*mapped=*/true, &slab.device);
-            slab.pinned = (slab.device != nullptr || slab.pin.registered_bytes > 0);
-        } else {
-            const basalt::platform::LockResult lr = basalt::platform::lock_resident(slab.host, slab.bytes);
-            slab.pin.locked_bytes = lr.locked_bytes;
-        }
-        for (const Pick& pk : picks) complement_offsets_[pk.idx] = slab.base + pk.local_off;
-        elastic_next_base_ += slab.bytes;
-        elastic_resident_bytes_ += slab.bytes;
-        if (slab.pinned) elastic_pinned_bytes_ += slab.bytes;
-        elastic_slabs_.push_back(std::move(slab));
-        complement_pinned_ = elastic_pinned_bytes_ > 0;
-        complement_pin_limit_ = elastic_pinned_bytes_;
-        ++places_gen_;
-        ++added;
     }
+    std::sort(batch_items.begin(), batch_items.end(), [](const LoadItem& a, const LoadItem& b) {
+        return a.off < b.off;
+    });
+    for (const LoadItem& li : batch_items) plan.add(li);
+
+    Loader loader;
+    if (!loader.run(plan, err)) return false;
+
+    for (PendingSlab& ps : pending) {
+        if (elastic_pin_) {
+            ps.slab.pin = pin_ram(ps.slab.allocation, {}, /*mapped=*/true, &ps.slab.device);
+            ps.slab.pinned = (ps.slab.device != nullptr || ps.slab.pin.registered_bytes > 0);
+        } else {
+            const basalt::platform::LockResult lr = basalt::platform::lock_resident(ps.slab.host, ps.slab.bytes);
+            ps.slab.pin.locked_bytes = lr.locked_bytes;
+        }
+        for (const Pick& pk : ps.picks) complement_offsets_[pk.idx] = ps.slab.base + pk.local_off;
+        elastic_next_base_ = std::max(elastic_next_base_, ps.slab.base + ps.slab.bytes);
+        elastic_resident_bytes_ += ps.slab.bytes;
+        if (ps.slab.pinned) elastic_pinned_bytes_ += ps.slab.bytes;
+        elastic_slabs_.push_back(std::move(ps.slab));
+    }
+    complement_pinned_ = elastic_pinned_bytes_ > 0;
+    complement_pin_limit_ = elastic_pinned_bytes_;
+    ++places_gen_;
     return true;
 }
 

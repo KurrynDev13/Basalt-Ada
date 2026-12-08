@@ -21,6 +21,7 @@ void Runtime::shed_if_low() {
     const uint64_t drop = basalt::platform::ram_guard_drops();
     if (drop == shed_drop) return;
     shed_drop = drop;
+    if (ram_elastic_enabled()) ram_elastic_tick(/*allow_grow=*/false);
     if (conversations) {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();

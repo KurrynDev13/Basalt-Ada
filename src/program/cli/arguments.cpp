@@ -137,6 +137,32 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             o.resident_budget = (uint64_t) (gib * 1073741824.0);
             o.resident_budget_given = true;
         }
+        else if (a == "--ram-elastic") o.ram_elastic = true;
+        else if (a == "--ram-soft-free-gib") {
+            const double gib = std::atof(next("--ram-soft-free-gib"));
+            if (!std::isfinite(gib) || gib < 0.0) {
+                basalt::log::error("basalt generate", "--ram-soft-free-gib needs N >= 0");
+                return 2;
+            }
+            o.ram_soft_free_gib = gib;
+            o.ram_soft_free_given = true;
+        }
+        else if (a == "--ram-min-experts-gib") {
+            const double gib = std::atof(next("--ram-min-experts-gib"));
+            if (!std::isfinite(gib) || gib < 0.0) {
+                basalt::log::error("basalt generate", "--ram-min-experts-gib needs N >= 0");
+                return 2;
+            }
+            o.ram_min_experts_gib = gib;
+        }
+        else if (a == "--ram-grow-delay-s") {
+            const int sec = std::atoi(next("--ram-grow-delay-s"));
+            if (sec < 0) {
+                basalt::log::error("basalt generate", "--ram-grow-delay-s needs N >= 0");
+                return 2;
+            }
+            o.ram_grow_delay_s = sec;
+        }
         else {
             // An unknown flag is an ERROR and not a warning: a typo'd `--max-neww` that silently generated 16
             // tokens would look like a working run.  A flag another model takes is unknown to this one.

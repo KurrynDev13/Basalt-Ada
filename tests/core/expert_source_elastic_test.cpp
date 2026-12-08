@@ -109,6 +109,7 @@ int run() {
             require(src.has_resident(l, e), "expected initially resident");
             const uint8_t* rb = src.resident_blob(l, e);
             require(rb != nullptr && src.equals_file(l, e, rb), "initial resident equals_file");
+            if (src.pinned(l, e)) require(src.device_alias(l, e) != nullptr, "initial pinned has non-null device_alias");
         }
     }
 
@@ -174,6 +175,7 @@ int run() {
                 ++final_resident;
                 const uint8_t* rb = src.resident_blob(l, e);
                 require(rb != nullptr && src.equals_file(l, e, rb), "regrown resident equals_file");
+                if (src.pinned(l, e)) require(src.device_alias(l, e) != nullptr, "regrown pinned has non-null device_alias");
             }
         }
     }

@@ -222,7 +222,208 @@ bool QfnRuntime::vram_command(const std::string& cmd, std::string& e, bool for_s
     return true;
 }
 
+bool QfnRuntime::ram_barrier(std::string& e) {
+    for (const PfPart& p : pf_parts)
+        if (!p.lent.empty()) { e = "RAM: a prompt's loan is still out"; return false; }
+    if (!ver.wait_commit(e)) return false;
+    apply_pending(true);
+    if (!xq_drain()) { e = "RAM: an adaptive swap failed"; return false; }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string("RAM: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    (void) src.commit_exchanges();
+    return true;
+}
+
+bool QfnRuntime::ram_command(const std::string& cmd, std::string& e) {
+    e.clear();
+    const char* rest = cmd.c_str() + 3;
+    while (*rest == ' ') ++rest;
+
+    auto print_status = [&]() {
+        const uint64_t avail = basalt::platform::available_memory();
+        const int64_t exp_mib = (int64_t) (src.complement_ready() ? (src.resident_bytes() >> 20) : 0);
+        const int64_t kv_mib = kv_ssd != nullptr ? (int64_t) (kv_ssd->l2_bytes() >> 20) : -1;
+        const int64_t avail_mib = (int64_t) (avail >> 20);
+        const int64_t soft_mib = (int64_t) ((uint64_t) (o.ram_soft_free_gib * 1024.0));
+        std::printf("RAM experts=%lld kv_l2=%lld avail=%lld soft_free=%lld elastic=%d mode=%s\n",
+                    (long long) exp_mib, (long long) kv_mib, (long long) avail_mib, (long long) soft_mib,
+                    ram_elastic_enabled() ? 1 : 0, ram_manual_override ? "manual" : "auto");
+    };
+
+    if (*rest == '\0') {
+        print_status();
+        return true;
+    }
+    if (std::strcmp(rest, "auto") == 0) {
+        ram_manual_override = false;
+        ram_ok_since = Clock::now();
+        print_status();
+        return true;
+    }
+    if (!ram_elastic_enabled()) {
+        e = "RAM: engine not started with --ram-elastic";
+        return false;
+    }
+
+    char* e1 = nullptr;
+    const long long exp_mib = std::strtoll(rest, &e1, 10);
+    if (e1 == rest || exp_mib < 0) {
+        e = "expected: RAM [auto | <experts_mib> [kv_l2_mib]]";
+        return false;
+    }
+    bool have_kv = false;
+    long long kv_mib = 0;
+    while (*e1 == ' ') ++e1;
+    if (*e1 != '\0') {
+        char* e2 = nullptr;
+        kv_mib = std::strtoll(e1, &e2, 10);
+        if (e2 == e1 || kv_mib < 0 || *e2 != '\0') {
+            e = "expected: RAM [auto | <experts_mib> [kv_l2_mib]]";
+            return false;
+        }
+        have_kv = true;
+    }
+
+    if (!ram_barrier(e)) return false;
+    ram_manual_override = true;
+
+    const auto t0 = Clock::now();
+    const uint64_t exp_before = src.resident_bytes();
+    const uint64_t target_exp = (uint64_t) exp_mib << 20;
+    const std::vector<float>* usage_ptr = drive.d.usage.empty() ? nullptr : &drive.d.usage;
+    const auto& rank = stages.empty() ? profile : profile_all;
+    bool ok = true;
+    if (target_exp < exp_before) {
+        ok = src.shrink_resident_to(target_exp, usage_ptr, e);
+    } else if (target_exp > exp_before) {
+        ok = src.grow_resident_to(target_exp, host_res, usage_ptr, &rank, 1024, e);
+    }
+    if (!ok) return false;
+    basalt::platform::watch_resident_ram(true, src.resident_bytes());
+
+    if (have_kv && kv_ssd != nullptr) {
+        if (!kv_ssd->resize_l2((uint64_t) kv_mib << 20, e)) return false;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    basalt::log::info("basalt serve", "RAM manual: experts %.2f -> %.2f GiB, kv_l2 %lld MiB in %.0f ms",
+                      (double) exp_before / 1073741824.0, (double) src.resident_bytes() / 1073741824.0,
+                      kv_ssd != nullptr ? (long long) (kv_ssd->l2_bytes() >> 20) : -1LL, ms);
+    print_status();
+    return true;
+}
+
+void QfnRuntime::ram_elastic_tick(bool allow_grow) {
+    if (!ram_elastic_enabled() || ram_manual_override || batch_on()) return;
+    const uint64_t avail = basalt::platform::available_memory();
+    if (avail == 0) return;
+    const basalt::platform::MemoryStalls stalls = basalt::platform::memory_stalls();
+
+    const uint64_t soft_free = (uint64_t) (o.ram_soft_free_gib * 1073741824.0);
+    const uint64_t hysteresis = std::min<uint64_t>(6ull << 30, std::max<uint64_t>(1ull << 30, soft_free / 2));
+    const uint64_t min_exp = std::max(src.elastic_floor_bytes(), (uint64_t) (o.ram_min_experts_gib * 1073741824.0));
+    constexpr uint64_t kMinKvBytes = 64ull << 20;
+    constexpr uint64_t kKvSlabStep = 64ull << 20;
+    constexpr uint64_t kExpertSlabStep = 256ull << 20;
+
+    const bool psi_high = avail < soft_free + hysteresis && stalls.known && stalls.full >= 5.0;
+    if (avail < soft_free || psi_high) {
+        ram_ok_since = Clock::now();
+        uint64_t deficit = avail < soft_free ? (soft_free - avail) : (512ull << 20);
+        deficit = std::max<uint64_t>(deficit, 256ull << 20);
+
+        const uint64_t exp_before = src.resident_bytes();
+        const uint64_t kv_before = kv_ssd != nullptr ? kv_ssd->l2_bytes() : 0;
+        const bool can_shrink_exp = exp_before > min_exp;
+        const bool can_shrink_kv = kv_ssd != nullptr && kv_before > kMinKvBytes;
+        if (!can_shrink_exp && !can_shrink_kv) return;
+
+        std::string e;
+        if (!ram_barrier(e)) {
+            basalt::log::warn("basalt serve", "RAM elastic shrink skipped: %s", e.c_str());
+            return;
+        }
+        const auto t0 = Clock::now();
+        const std::vector<float>* usage_ptr = drive.d.usage.empty() ? nullptr : &drive.d.usage;
+
+        if (can_shrink_exp) {
+            const uint64_t target = exp_before > min_exp + deficit ? exp_before - deficit : min_exp;
+            if (!src.shrink_resident_to(target, usage_ptr, e)) {
+                basalt::log::warn("basalt serve", "RAM elastic expert shrink failed: %s", e.c_str());
+            } else {
+                basalt::platform::watch_resident_ram(true, src.resident_bytes());
+            }
+        }
+        const uint64_t shed_exp = exp_before > src.resident_bytes() ? exp_before - src.resident_bytes() : 0;
+        if (deficit > shed_exp && can_shrink_kv) {
+            const uint64_t rem = deficit - shed_exp;
+            const uint64_t target_kv = kv_before > kMinKvBytes + rem ? kv_before - rem : kMinKvBytes;
+            if (!kv_ssd->resize_l2(target_kv, e)) {
+                basalt::log::warn("basalt serve", "RAM elastic KV-L2 shrink failed: %s", e.c_str());
+            }
+        }
+        const uint64_t kv_after = kv_ssd != nullptr ? kv_ssd->l2_bytes() : 0;
+        if (src.resident_bytes() != exp_before || kv_after != kv_before) {
+            basalt::log::info("basalt serve",
+                              "RAM elastic: MemAvailable %.2f GiB (soft_free %.2f GiB, PSI some=%.1f%% full=%.1f%%) -> "
+                              "experts %.2f -> %.2f GiB, kv_l2 %lld -> %lld MiB in %.0f ms",
+                              (double) avail / 1073741824.0, (double) soft_free / 1073741824.0,
+                              stalls.known ? stalls.some : 0.0, stalls.known ? stalls.full : 0.0,
+                              (double) exp_before / 1073741824.0, (double) src.resident_bytes() / 1073741824.0,
+                              (long long) (kv_before >> 20), (long long) (kv_after >> 20),
+                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            stats_tick(true);
+        }
+        return;
+    }
+
+    if (!allow_grow || avail <= soft_free + hysteresis) {
+        if (avail <= soft_free + hysteresis) ram_ok_since = Clock::now();
+        return;
+    }
+    if (Clock::now() - ram_ok_since < std::chrono::seconds(o.ram_grow_delay_s)) return;
+
+    const uint64_t spare = avail - (soft_free + hysteresis);
+    const std::vector<float>* usage_ptr = drive.d.usage.empty() ? nullptr : &drive.d.usage;
+    const auto& rank = stages.empty() ? profile : profile_all;
+
+    if (kv_ssd != nullptr && kv_ssd->l2_bytes() < kv_ssd->max_l2_bytes() && spare >= (128ull << 20)) {
+        std::string e;
+        if (!ram_barrier(e)) return;
+        const uint64_t before = kv_ssd->l2_bytes();
+        const uint64_t target = std::min(kv_ssd->max_l2_bytes(), before + kKvSlabStep);
+        if (kv_ssd->resize_l2(target, e) && kv_ssd->l2_bytes() > before) {
+            basalt::log::info("basalt serve",
+                              "RAM elastic: MemAvailable %.2f GiB -> KV-L2 regrown %lld -> %lld MiB",
+                              (double) avail / 1073741824.0, (long long) (before >> 20),
+                              (long long) (kv_ssd->l2_bytes() >> 20));
+            stats_tick(true);
+        }
+        return;
+    }
+
+    if (src.resident_bytes() < ram_expert_max_bytes && spare >= (512ull << 20)) {
+        std::string e;
+        if (!ram_barrier(e)) return;
+        const uint64_t before = src.resident_bytes();
+        const uint64_t target = std::min(ram_expert_max_bytes, before + kExpertSlabStep);
+        if (src.grow_resident_to(target, host_res, usage_ptr, &rank, /*max_slabs=*/1, e) &&
+            src.resident_bytes() > before) {
+            basalt::platform::watch_resident_ram(true, src.resident_bytes());
+            basalt::log::info("basalt serve",
+                              "RAM elastic: MemAvailable %.2f GiB -> experts regrown %.2f -> %.2f GiB",
+                              (double) avail / 1073741824.0, (double) before / 1073741824.0,
+                              (double) src.resident_bytes() / 1073741824.0);
+            stats_tick(true);
+        }
+    }
+}
+
 int QfnRuntime::init_memory() {
+    if (o.resident_budget > 0) ram_expert_max_bytes = o.resident_budget;
+    else ram_expert_max_bytes = src.expert_bytes();
+    ram_ok_since = Clock::now();
     // the load's own buffers and the RAM held for buffers nothing made are gone: RAM still free keeps the next-hottest
     // experts the copy left out
     if (const uint64_t held = basalt::core::host_plan_release(); held > 0)

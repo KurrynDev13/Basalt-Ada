@@ -147,6 +147,13 @@ public:
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
+    virtual bool ram_elastic_enabled() const { return false; }
+    virtual bool ram_command(const std::string& cmd, std::string& e) {
+        (void) cmd;
+        e = "RAM: not supported by this model";
+        return false;
+    }
+    virtual void ram_elastic_tick(bool allow_grow) { (void) allow_grow; }
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).

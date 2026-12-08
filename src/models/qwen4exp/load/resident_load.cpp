@@ -92,6 +92,14 @@ int resident_load(Context& context) {
                                             : (src.direct_decode_active() ? room : auto_resident_bytes);
             if (o.resident_budget == 0 && src.direct_decode_active() && room > 0 && room < complement)
                 plan_budget = room;
+            if (o.ram_elastic && o.resident_budget == 0 && avail > 0) {
+                const uint64_t soft_free_bytes = (uint64_t) (o.ram_soft_free_gib * 1073741824.0);
+                const uint64_t soft_headroom = std::max(resident_headroom, soft_free_bytes + basalt::core::kPostPlanHostBytes);
+                const uint64_t soft_room = basalt::core::ram_tier_room(avail, soft_headroom, o.resident_pin);
+                const uint64_t elastic_floor = (uint64_t) (o.ram_min_experts_gib * 1073741824.0);
+                const uint64_t soft_target = std::max<uint64_t>(soft_room, std::min<uint64_t>(elastic_floor, room));
+                if (soft_target > 0) plan_budget = std::min(plan_budget > 0 ? plan_budget : complement, soft_target);
+            }
             const uint64_t copy = std::min({budget_eff, complement, room});
             const uint64_t file_bytes = complement - copy;
             if (avail > 0 && file_bytes > 0) {
@@ -107,7 +115,7 @@ int resident_load(Context& context) {
                                      "experts on SSD, RAM copy <= %.1f GiB", (double) (avail - room) / kGiB,
                                   (double) cache_keep / kGiB, (double) avail / kGiB, (double) file_bytes / kGiB,
                                   (double) (o.resident_budget > 0 ? std::min(o.resident_budget, room) : room) / kGiB);
-            } else if (avail > 0 && file_bytes == 0 && src.direct_decode_active()) {
+            } else if (avail > 0 && file_bytes == 0 && src.direct_decode_active() && !o.ram_elastic) {
                 src.release_direct_decode();
             }
         }
@@ -115,7 +123,7 @@ int resident_load(Context& context) {
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, plan_budget, &rank);
+                                                     resident_headroom, plan_budget, &rank, o.ram_elastic);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             // the whole complement does not fit - keep what does, the hottest by the profile, through the budget
@@ -125,7 +133,7 @@ int resident_load(Context& context) {
             const uint64_t soft_budget =
                 plan_budget > 0 ? plan_budget : basalt::core::FileExpertSource::kResidentWhatFits;
             resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, -1, resident_headroom,
-                                                    soft_budget, &rank);
+                                                    soft_budget, &rank, o.ram_elastic);
             if (resident_ok) {
                 basalt::log::warn("basalt generate", "the whole complement does not fit in RAM (%s); the hottest %.2f GiB "
                                      "are kept in RAM", whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);
