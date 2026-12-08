@@ -253,24 +253,13 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
     check("reset");
 }
 
-void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
-                       const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
-                       void* stream) {
+void kv_stream_resolve_map(const KvStreamMap& m, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
+                           const QsaShapes& s, void* stream) {
     if (n_q <= 0) return;
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         basalt::log::error("basalt", "kv_stream: a block's scale run must be a multiple of 16 bytes");
         std::exit(1);
     }
-    const Runs r = runs_of(slots, host, fmt, s);
-    for (int a = 0; a < r.n; ++a) {
-        if (r.len[a] % 16 != 0) {
-            basalt::log::error("basalt", "kv_stream: a block's run (%d B) must be a multiple of 16 bytes", r.len[a]);
-            std::exit(1);
-        }
-    }
-    // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
-    // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
-    // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
     if (m.n_slots < kKvStreamMinSlots) {
         basalt::log::error("basalt", "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
                              "slot twice", (long long) m.n_slots, RT);
@@ -278,6 +267,20 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
+}
+
+void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                       const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                       void* stream) {
+    if (n_q <= 0) return;
+    const Runs r = runs_of(slots, host, fmt, s);
+    for (int a = 0; a < r.n; ++a) {
+        if (r.len[a] % 16 != 0) {
+            basalt::log::error("basalt", "kv_stream: a block's run (%d B) must be a multiple of 16 bytes", r.len[a]);
+            std::exit(1);
+        }
+    }
+    kv_stream_resolve_map(m, ids, steps, n_q, cap, s, stream);
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, r);
     check("copy");
 }

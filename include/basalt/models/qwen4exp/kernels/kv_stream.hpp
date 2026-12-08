@@ -38,6 +38,7 @@ struct KvHostPools {
     uint16_t* v_scale = nullptr;
     uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
     uint8_t* v_q4 = nullptr;
+    int64_t ring_blocks = 0;      ///< 0: identity block indexing; >0: code pools wrap modulo ring_blocks (scales stay identity)
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
@@ -52,12 +53,14 @@ inline KvHostPools kv_hybrid_k_host(const KvHostPools& h) {
     o.v_q = h.k_q;
     o.k_scale = h.k_scale;
     o.v_scale = h.k_scale;
+    o.ring_blocks = h.ring_blocks;
     return o;
 }
 inline KvHostPools kv_hybrid_v_host(const KvHostPools& h) {
     KvHostPools o{};
     o.k_q4 = h.v_q4;
     o.v_q4 = h.v_q4;
+    o.ring_blocks = h.ring_blocks;
     return o;
 }
 
@@ -82,6 +85,10 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
+
+/// CLOCK residency map resolve only (fills `m.miss_block`, `m.miss_slot`, `m.ctl[2]`), leaving copying to the caller.
+void kv_stream_resolve_map(const KvStreamMap& m, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
+                           const QsaShapes& s, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
