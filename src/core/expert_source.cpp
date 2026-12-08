@@ -429,9 +429,30 @@ void FileExpertSource::release_direct_decode() {
     direct_decode_.reset();
 }
 
+bool FileExpertSource::ensure_direct_decode() {
+    if (direct_decode_) return true;
+    uint64_t max_blob = 0;
+    for (uint64_t b : layer_blob_bytes_) max_blob = std::max(max_blob, b);
+    if (path_.empty() || max_blob == 0) return false;
+    auto dd = std::make_unique<DirectDecode>();
+    if (!dd->init(path_, max_blob)) return false;
+    direct_decode_ = std::move(dd);
+    return true;
+}
+
 void FileExpertSource::close() {
     direct_decode_.reset();
     repin_join();
+    for (ElasticSlab& s : elastic_slabs_) {
+        if (s.pin.registered_bytes > 0 || s.pin.locked_bytes > 0) unpin_ram(s.allocation.data(), s.pin);
+        s.allocation.reset();
+    }
+    elastic_slabs_.clear();
+    elastic_ram_ = false;
+    elastic_pin_ = false;
+    elastic_resident_bytes_ = 0;
+    elastic_pinned_bytes_ = 0;
+    elastic_next_base_ = 0;
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
         else if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
@@ -840,9 +861,11 @@ const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) cons
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
-    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    bool elastic_slabs) {
     LoadPlan reads;
-    if (!plan_cache_complement(reads, cache, err, pin, additional_gpu_pairs, lend_from_slot, headroom_bytes, budget_bytes, rank))
+    if (!plan_cache_complement(reads, cache, err, pin, additional_gpu_pairs, lend_from_slot, headroom_bytes, budget_bytes,
+                               rank, elastic_slabs))
         return false;
     Loader loader;
     if (!loader.run(reads, err)) {
@@ -855,7 +878,8 @@ bool FileExpertSource::pin_cache_complement(
 bool FileExpertSource::plan_cache_complement(
     LoadPlan& load_plan, const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
-    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    bool elastic_slabs) {
     err.clear();
     headroom_bytes = std::max(headroom_bytes, platform::ram_reserve());   // never lock into the reserve
     const auto pin_t0 = std::chrono::steady_clock::now();
@@ -999,7 +1023,167 @@ bool FileExpertSource::plan_cache_complement(
         lend_from_slot = -1;
     }
 
-    const bool lend = lend_from_slot >= 0 && lend_from_slot < n_slots;
+    const bool lend = !elastic_slabs && lend_from_slot >= 0 && lend_from_slot < n_slots;
+    if (elastic_slabs) {
+        std::vector<uint8_t> packed((size_t) blobs_, 0);
+        std::vector<std::pair<int32_t, int32_t>> ordered;
+        ordered.reserve((size_t) blobs_);
+        if (rank != nullptr) {
+            for (const auto& pr : *rank) {
+                if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
+                const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                if (offsets[i] == kNoComplement || packed[i] != 0) continue;
+                packed[i] = 1;
+                ordered.push_back(pr);
+            }
+        }
+        for (int32_t e = 0; e < n_expert_; ++e) {
+            for (int32_t l = 0; l < n_layers_; ++l) {
+                const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                if (offsets[i] == kNoComplement || packed[i] != 0) continue;
+                packed[i] = 1;
+                ordered.emplace_back(l, e);
+            }
+        }
+        uint64_t full_bytes = 0;
+        for (int64_t l = 0; l < n_layers_; ++l) full_bytes += (uint64_t) n_expert_ * layer_strides[(size_t) l];
+        uint64_t pack_limit = full_bytes;
+        if (budget_bytes > 0) {
+            uint64_t physical = budget_physical;
+            if (physical == 0 && !available_memory_bytes(physical)) physical = budget_bytes;
+            const uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
+            uint64_t max_spare_blob = 0;
+            for (const auto& [b, n] : spare_sizes) max_spare_blob = std::max(max_spare_blob, stride(b));
+            pack_limit = ram_tier_pack_bytes(budget_bytes, room, spare_bytes, max_spare_blob);
+        }
+
+        const uint64_t page_sz = std::max<uint64_t>(4096, platform::system_page_size());
+        auto align_up = [](uint64_t v, uint64_t a) { return (v + a - 1) / a * a; };
+        const uint64_t slab_target = std::max<uint64_t>(page_sz, elastic_slab_target_);
+
+        // Build slab offset plan: Slab 0 holds spare slots + hottest experts; tail slabs hold ~256 MiB chunks.
+        std::vector<uint64_t> elastic_offsets((size_t) blobs_, kNoComplement);
+        struct PlacedItem { int32_t layer; int32_t expert; size_t slab_idx; uint64_t local_off; };
+        std::vector<PlacedItem> items;
+        std::vector<uint64_t> slab_sizes;
+
+        uint64_t spare_at_off = 0;
+        uint64_t cur_off = spare_bytes;
+        uint64_t placed_expert_bytes = 0;
+        const uint64_t slab0_limit = spare_bytes + slab_target;
+        size_t ord_cursor = 0;
+        while (ord_cursor < ordered.size()) {
+            const auto [l, e] = ordered[ord_cursor];
+            const uint64_t st = layer_strides[(size_t) l];
+            if (placed_expert_bytes + st > pack_limit) break;
+            if (cur_off > spare_bytes && cur_off + st > slab0_limit) break;
+            items.push_back({l, e, 0, cur_off});
+            elastic_offsets[(size_t) l * (size_t) n_expert_ + (size_t) e] = cur_off;
+            cur_off += st;
+            placed_expert_bytes += st;
+            ++ord_cursor;
+        }
+        slab_sizes.push_back(align_up(std::max<uint64_t>(cur_off, page_sz), page_sz));
+
+        while (ord_cursor < ordered.size()) {
+            const auto [l0, e0] = ordered[ord_cursor];
+            if (placed_expert_bytes + layer_strides[(size_t) l0] > pack_limit) break;
+            uint64_t s_off = 0;
+            const size_t s_idx = slab_sizes.size();
+            while (ord_cursor < ordered.size()) {
+                const auto [l, e] = ordered[ord_cursor];
+                const uint64_t st = layer_strides[(size_t) l];
+                if (placed_expert_bytes + st > pack_limit) break;
+                if (s_off > 0 && s_off + st > slab_target) break;
+                items.push_back({l, e, s_idx, s_off});
+                s_off += st;
+                placed_expert_bytes += st;
+                ++ord_cursor;
+            }
+            if (s_off == 0) break;
+            slab_sizes.push_back(align_up(s_off, page_sz));
+        }
+
+        // Compute deterministic logical offset bases and ceiling below homes_start().
+        const uint64_t max_logical = align_up(full_bytes + spare_bytes + (slab_sizes.size() + 64) * page_sz, 2ull << 20);
+        std::vector<ElasticSlab> built;
+        built.reserve(slab_sizes.size());
+        uint64_t base_cursor = 0;
+        for (uint64_t sb : slab_sizes) {
+            ElasticSlab es;
+            if (!es.allocation.allocate(sb, pin)) {
+                if (built.empty()) {
+                    err = "FileExpertSource: elastic slab allocation failed";
+                    return false;
+                }
+                break;
+            }
+            es.host = es.allocation.data();
+            es.base = base_cursor;
+            es.bytes = sb;
+            base_cursor += sb;
+            built.push_back(std::move(es));
+        }
+        std::fill(elastic_offsets.begin(), elastic_offsets.end(), kNoComplement);
+        const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);
+        uint64_t read_bytes = 0;
+        for (const PlacedItem& it_p : items) {
+            if (it_p.slab_idx >= built.size()) continue;
+            const size_t index = (size_t) it_p.layer * (size_t) n_expert_ + (size_t) it_p.expert;
+            const ElasticSlab& es = built[it_p.slab_idx];
+            elastic_offsets[index] = es.base + it_p.local_off;
+            LoadItem li;
+            li.file = load_file;
+            li.off = file_off_ + layer_offsets_[(size_t) it_p.layer] +
+                     (uint64_t) it_p.expert * layer_blob_bytes_[(size_t) it_p.layer];
+            li.bytes = layer_blob_bytes_[(size_t) it_p.layer];
+            li.host = es.host + (size_t) it_p.local_off;
+            li.count = on_gpu[index] ? 0 : li.bytes;
+            read_bytes += li.bytes;
+            load_plan.add(li);
+        }
+
+        if (read_bytes > 0) {
+            (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
+            basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+        }
+        const double alloc_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_t0).count();
+        pending_complement_ = PendingComplement{0, false, {}, pin, pin_t0, alloc_s, read_bytes, false, n_slots,
+                                                -1, additional_gpu_pairs.size(), pin, pin, {}};
+        load_plan.after_reads([this](std::string&) { pin_landed_complement(); return true; });
+
+        elastic_slabs_ = std::move(built);
+        elastic_ram_ = true;
+        elastic_pin_ = pin;
+        elastic_resident_bytes_ = base_cursor;
+        elastic_pinned_bytes_ = 0;
+        elastic_next_base_ = base_cursor;
+        elastic_alignment_ = alignment;
+        complement_arena_ = nullptr;
+        complement_host_ = nullptr;
+        complement_device_ = nullptr;
+        complement_bytes_ = max_logical;
+        complement_offsets_ = std::move(elastic_offsets);
+        ++places_gen_;
+        complement_pinned_ = false;
+        complement_pin_limit_ = 0;
+        complement_partial_ = false;
+        complement_locked_ = 0;
+        complement_lock_off_ = 0;
+        complement_lent_slots_ = 0;
+        spare_free_.clear();
+        {
+            uint64_t at_s = spare_at_off;
+            for (const auto& [b, n] : spare_sizes)
+                for (int64_t i = 0; i < n; ++i, at_s += stride(b)) spare_free_.emplace_back(at_s, b);
+        }
+        complement_ready_ = true;
+        (void) ensure_direct_decode();
+        basalt::log::info("basalt", "FileExpertSource: elastic RAM %zu slabs (%.2f GiB held, max %.2f GiB)",
+                          elastic_slabs_.size(), (double) elastic_resident_bytes_ / 1073741824.0,
+                          (double) full_bytes / 1073741824.0);
+        return true;
+    }
     uint64_t budget = std::numeric_limits<uint64_t>::max();
     if (bytes > 0 || lend) {
         // with a budget, the reading it was sized from - a second reading a few MB lower (the engine's own allocations,
@@ -1169,6 +1353,31 @@ void FileExpertSource::pin_landed_complement() {
     PendingComplement& pc = pending_complement_;
     if (!pc.pin_after_reads) return;
     pc.pin_after_reads = false;
+    const auto reg_t0 = std::chrono::steady_clock::now();
+    if (elastic_ram_) {
+        uint64_t total_pinned = 0;
+        std::string last_refused;
+        for (ElasticSlab& s : elastic_slabs_) {
+            if (pc.register_arena) {
+                s.pin = pin_ram(s.allocation, {}, /*mapped=*/true, &s.device);
+                s.pinned = (s.device != nullptr || s.pin.registered_bytes > 0);
+                if (!s.pinned && !s.pin.refused.empty()) last_refused = s.pin.refused;
+                if (s.pinned) total_pinned += s.bytes;
+            } else {
+                const basalt::platform::LockResult lr = basalt::platform::lock_resident(s.host, s.bytes);
+                s.pin.locked_bytes = lr.locked_bytes;
+                s.pinned = false;
+            }
+        }
+        pc.register_arena = false;
+        pc.reg_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - reg_t0).count();
+        elastic_pinned_bytes_ = total_pinned;
+        complement_pinned_ = total_pinned > 0;
+        complement_pin_limit_ = total_pinned;
+        if (total_pinned > 0) pc.note = std::to_string(elastic_slabs_.size()) + " elastic slabs pinned";
+        else if (!last_refused.empty()) pc.note = "elastic slab pinning refused (" + last_refused + ")";
+        return;
+    }
     void* arena = complement_arena_;
     const uint64_t bytes = complement_bytes_;
     const uint8_t* device = nullptr;
@@ -1176,7 +1385,6 @@ void FileExpertSource::pin_landed_complement() {
     std::vector<uint64_t> slice_at;
     std::vector<const uint8_t*> slice_dev;
     std::string& note = pc.note;
-    const auto reg_t0 = std::chrono::steady_clock::now();
     if (pc.register_arena) {
         RamPin rp = pin_ram(complement_allocation_, pc.bounds, /*mapped=*/true, &device);
         if (rp.allocation_backed) {
@@ -1220,11 +1428,31 @@ void FileExpertSource::pin_landed_complement() {
 
 uint64_t FileExpertSource::pin_pending() const {
     const PendingComplement& pc = pending_complement_;
+    if (elastic_ram_) {
+        if (!pc.pin_after_reads || !pc.register_arena) return 0;
+        uint64_t sum = 0;
+        for (const ElasticSlab& s : elastic_slabs_)
+            if (!s.allocation.allocation_pinned()) sum += s.allocation.capacity();
+        return sum;
+    }
     return pc.pin_after_reads && pc.register_arena && !complement_allocation_.allocation_pinned()
                ? complement_allocation_.capacity() : 0;
 }
 
 void FileExpertSource::release_complement() {
+    if (elastic_ram_) {
+        for (ElasticSlab& s : elastic_slabs_) {
+            if (s.pin.registered_bytes > 0 || s.pin.locked_bytes > 0) unpin_ram(s.allocation.data(), s.pin);
+            s.allocation.reset();
+        }
+        elastic_slabs_.clear();
+        elastic_ram_ = false;
+        elastic_resident_bytes_ = 0;
+        elastic_pinned_bytes_ = 0;
+        elastic_next_base_ = 0;
+        complement_ready_ = false;
+        return;
+    }
     if (complement_arena_ == nullptr) return;
     if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
     else if (pending_complement_.pinned_ok) (void) cudaFreeHost(complement_arena_);
@@ -1272,9 +1500,24 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     return true;
 }
 
+const FileExpertSource::ElasticSlab* FileExpertSource::find_elastic_slab(uint64_t off, uint64_t bytes) const {
+    if (elastic_slabs_.empty()) return nullptr;
+    const auto next = std::upper_bound(elastic_slabs_.begin(), elastic_slabs_.end(), off,
+                                       [](uint64_t v, const ElasticSlab& s) { return v < s.base; });
+    if (next == elastic_slabs_.begin()) return nullptr;
+    const ElasticSlab& s = *std::prev(next);
+    if (off < s.base || off - s.base > s.bytes || bytes > s.bytes - (off - s.base)) return nullptr;
+    return &s;
+}
+
 const uint8_t* FileExpertSource::host_at(uint64_t off, uint64_t bytes) const {
-    if (off < complement_bytes_)
+    if (off < complement_bytes_) {
+        if (elastic_ram_) {
+            const ElasticSlab* s = find_elastic_slab(off, bytes);
+            return s != nullptr ? s->host + (size_t) (off - s->base) : nullptr;
+        }
         return complement_host_ != nullptr && bytes <= complement_bytes_ - off ? complement_host_ + (size_t) off : nullptr;
+    }
     const uint64_t o2 = off - complement_bytes_;
     if (off >= homes_start() && !homes_.empty()) {
         const int r = detail::home_region_find(homes_, off, bytes);
@@ -1447,7 +1690,7 @@ uint64_t FileExpertSource::homes_bytes() const {
 uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>& rank,
                                   const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count) {
     count = 0;
-    if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
+    if (!complement_ready_ || elastic_ram_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
     basalt::platform::HostMemory hm;
     const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
     if (avail == 0) return 0;
@@ -1597,11 +1840,15 @@ uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off) {
     if (!complement_ready_ || layer < 0 || layer >= n_layers_) return nullptr;
     const uint64_t need = layer_blob_bytes_[(size_t) layer];
     size_t pick = spare_free_.size();
-    for (size_t i = spare_free_.size(); i-- > 0;)   // a place outside the homes first: those regions can then be freed
-        if (spare_free_[i].second == need && (pick == spare_free_.size() || spare_free_[i].first < homes_start())) {
+    for (size_t i = spare_free_.size(); i-- > 0;) {   // a place outside the homes first (and lowest slab under elastic RAM)
+        if (spare_free_[i].second != need) continue;
+        const bool in_comp = spare_free_[i].first < homes_start();
+        if (pick == spare_free_.size() || (in_comp && (spare_free_[pick].first >= homes_start() ||
+            (elastic_ram_ && spare_free_[i].first < spare_free_[pick].first)))) {
             pick = i;
-            if (spare_free_[i].first < homes_start()) break;
+            if (!elastic_ram_ && in_comp) break;
         }
+    }
     if (pick == spare_free_.size()) return nullptr;
     off = spare_free_[pick].first;
     spare_free_[pick] = spare_free_.back();
@@ -1785,6 +2032,10 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
         return r >= 0 && homes_[(size_t) r].pinned;
     }
     if (complement_offsets_[index] >= complement_bytes_) return top_pinned_;
+    if (elastic_ram_) {
+        const ElasticSlab* s = find_elastic_slab(complement_offsets_[index], layer_blob_bytes_[(size_t) layer]);
+        return s != nullptr && s->pinned;
+    }
     if (!complement_pinned_ || complement_host_ == nullptr) return false;
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
@@ -1812,6 +2063,10 @@ void FileExpertSource::unregister_complement() {
 }
 
 bool FileExpertSource::unpin_complement(std::string& err) {
+    if (elastic_ram_) {
+        err = "elastic slabs unpin only on shrink";
+        return false;
+    }
     if (complement_allocation_.allocation_pinned()) {
         err = "host VMM keeps the expert RAM pinned";
         return false;
@@ -1908,14 +2163,233 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
         return r >= 0 ? homes_[(size_t) r].device + (size_t) (off - homes_[(size_t) r].base) : nullptr;
     }
     if (off >= complement_bytes_) return top_device_ + (size_t) (off - complement_bytes_);
+    if (elastic_ram_) {
+        const ElasticSlab* s = find_elastic_slab(off, layer_blob_bytes_[(size_t) layer]);
+        return (s != nullptr && s->pinned && s->device != nullptr) ? s->device + (size_t) (off - s->base) : nullptr;
+    }
     return complement_slice_at_.empty() ? complement_device_ + (size_t) off :
         ram_pin_alias(complement_slice_at_, complement_slice_dev_, off);
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {
+    if (elastic_ram_) return complement_pinned_ && layer >= 0 && layer < n_layers_;
     if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
         return layer >= 0 && layer < n_layers_;
     return device_alias(layer, 0) != nullptr;
+}
+
+bool FileExpertSource::shrink_resident_to(uint64_t target_bytes, const std::vector<float>* usage, std::string& err) {
+    err.clear();
+    if (!complement_ready_ || !elastic_ram_ || elastic_slabs_.empty()) return true;
+    if (!staged_.empty() || exchange_live()) {
+        err = "FileExpertSource::shrink_resident_to: exchange is in flight";
+        return false;
+    }
+    (void) ensure_direct_decode();
+
+    size_t keep = 1;   // Slab 0 always stays as the permanent floor + spare holder.
+    uint64_t kept_bytes = elastic_slabs_[0].bytes;
+    while (keep < elastic_slabs_.size() && kept_bytes + elastic_slabs_[keep].bytes <= target_bytes) {
+        kept_bytes += elastic_slabs_[keep].bytes;
+        ++keep;
+    }
+    if (keep >= elastic_slabs_.size()) return true;
+
+    const uint64_t drop_lo = elastic_slabs_[keep].base;
+    const uint64_t drop_hi = elastic_slabs_.back().base + elastic_slabs_.back().bytes;
+
+    // Count free swap places inside dropped slabs per blob size and remove them from spare_free_.
+    std::vector<std::pair<uint64_t, size_t>> lost_spares;
+    auto add_lost = [&](uint64_t sz) {
+        for (auto& p : lost_spares) if (p.first == sz) { ++p.second; return; }
+        lost_spares.emplace_back(sz, 1);
+    };
+    spare_free_.erase(std::remove_if(spare_free_.begin(), spare_free_.end(),
+                                     [&](const std::pair<uint64_t, uint64_t>& f) {
+                                         if (f.first >= drop_lo && f.first < drop_hi) {
+                                             add_lost(f.second);
+                                             return true;
+                                         }
+                                         return false;
+                                     }),
+                      spare_free_.end());
+
+    // Group kept and dropped resident experts by blob byte size so heat swap-in keeps the hottest experts in RAM.
+    struct Item { size_t idx; uint64_t off; float score; };
+    std::vector<uint64_t> size_keys;
+    std::vector<std::vector<Item>> kept_by_sz, drop_by_sz;
+    auto size_bucket = [&](uint64_t b) -> size_t {
+        for (size_t i = 0; i < size_keys.size(); ++i) if (size_keys[i] == b) return i;
+        size_keys.push_back(b);
+        kept_by_sz.emplace_back();
+        drop_by_sz.emplace_back();
+        return size_keys.size() - 1;
+    };
+    for (size_t idx = 0; idx < complement_offsets_.size(); ++idx) {
+        const uint64_t off = complement_offsets_[idx];
+        if (off == kNoComplement) continue;
+        const uint64_t b = layer_blob_bytes_[idx / (size_t) n_expert_];
+        const float sc = (usage != nullptr && idx < usage->size()) ? (*usage)[idx] : 0.0f;
+        if (off < drop_lo) kept_by_sz[size_bucket(b)].push_back({idx, off, sc});
+        else if (off >= drop_lo && off < drop_hi) drop_by_sz[size_bucket(b)].push_back({idx, off, sc});
+    }
+
+    for (size_t bk = 0; bk < size_keys.size(); ++bk) {
+        const uint64_t b = size_keys[bk];
+        auto& kept = kept_by_sz[bk];
+        auto& drop = drop_by_sz[bk];
+        std::sort(kept.begin(), kept.end(), [](const Item& a, const Item& c) { return a.score < c.score; });
+        std::sort(drop.begin(), drop.end(), [](const Item& a, const Item& c) { return a.score > c.score; });
+
+        size_t ki = 0, di = 0;
+        while (ki < kept.size() && di < drop.size() && drop[di].score > kept[ki].score) {
+            uint8_t* dst = const_cast<uint8_t*>(host_at(kept[ki].off, b));
+            const uint8_t* src_p = host_at(drop[di].off, b);
+            if (dst != nullptr && src_p != nullptr) {
+                std::memcpy(dst, src_p, (size_t) b);
+                complement_offsets_[drop[di].idx] = kept[ki].off;
+                complement_offsets_[kept[ki].idx] = kNoComplement;
+            }
+            ++ki;
+            ++di;
+        }
+        for (; di < drop.size(); ++di) complement_offsets_[drop[di].idx] = kNoComplement;
+
+        size_t need_sp = 0;
+        for (const auto& p : lost_spares) if (p.first == b) need_sp = p.second;
+        for (; need_sp > 0 && ki < kept.size(); --need_sp, ++ki) {
+            complement_offsets_[kept[ki].idx] = kNoComplement;
+            spare_free_.emplace_back(kept[ki].off, b);
+        }
+    }
+
+    for (size_t k = keep; k < elastic_slabs_.size(); ++k) {
+        ElasticSlab& s = elastic_slabs_[k];
+        if (s.pin.registered_bytes > 0 || s.pin.locked_bytes > 0) unpin_ram(s.allocation.data(), s.pin);
+        s.allocation.reset();
+    }
+    elastic_slabs_.resize(keep);
+
+    elastic_resident_bytes_ = 0;
+    elastic_pinned_bytes_ = 0;
+    for (const ElasticSlab& s : elastic_slabs_) {
+        elastic_resident_bytes_ += s.bytes;
+        if (s.pinned) elastic_pinned_bytes_ += s.bytes;
+    }
+    elastic_next_base_ = elastic_slabs_.back().base + elastic_slabs_.back().bytes;
+    complement_pinned_ = elastic_pinned_bytes_ > 0;
+    complement_pin_limit_ = elastic_pinned_bytes_;
+    ++places_gen_;
+    basalt::platform::release_free_heap();
+    return true;
+}
+
+bool FileExpertSource::grow_resident_to(uint64_t target_bytes, const std::vector<int32_t>& host_res,
+                                        const std::vector<float>* usage,
+                                        const std::vector<std::pair<int32_t, int32_t>>* profile_rank,
+                                        int max_slabs, std::string& err) {
+    err.clear();
+    if (!complement_ready_ || !elastic_ram_ || elastic_slabs_.empty()) return true;
+    if (!staged_.empty() || exchange_live()) {
+        err = "FileExpertSource::grow_resident_to: exchange is in flight";
+        return false;
+    }
+    if (elastic_resident_bytes_ >= target_bytes || max_slabs <= 0) return true;
+
+    std::vector<uint32_t> rank_pos((size_t) blobs_, UINT32_MAX);
+    if (profile_rank != nullptr) {
+        uint32_t r = 0;
+        for (const auto& pr : *profile_rank) {
+            if (pr.first >= 0 && pr.second >= 0 && pr.first < n_layers_ && pr.second < n_expert_) {
+                const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                if (rank_pos[i] == UINT32_MAX) rank_pos[i] = r++;
+            }
+        }
+    }
+
+    struct Cand { size_t idx; int32_t layer; int32_t expert; float score; uint32_t rpos; };
+    std::vector<Cand> cands;
+    cands.reserve((size_t) blobs_);
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (!host_res.empty() && idx < host_res.size() && host_res[idx] >= 0) continue;
+            if (complement_offsets_[idx] != kNoComplement) continue;
+            const float sc = (usage != nullptr && idx < usage->size()) ? (*usage)[idx] : 0.0f;
+            cands.push_back({idx, (int32_t) l, (int32_t) e, sc, rank_pos[idx]});
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.rpos != b.rpos) return a.rpos < b.rpos;
+        return a.idx < b.idx;
+    });
+
+    const uint64_t page_sz = std::max<uint64_t>(4096, platform::system_page_size());
+    const uint64_t slab_target = std::max<uint64_t>(page_sz, elastic_slab_target_);
+    auto align_up = [](uint64_t v, uint64_t a) { return (v + a - 1) / a * a; };
+
+    size_t cursor = 0;
+    int added = 0;
+    while (added < max_slabs && cursor < cands.size() && elastic_resident_bytes_ < target_bytes) {
+        const uint64_t room_left = target_bytes - elastic_resident_bytes_;
+        const uint64_t budget = std::min(slab_target, room_left);
+        struct Pick { size_t idx; int32_t layer; int32_t expert; uint64_t local_off; uint64_t bytes; };
+        std::vector<Pick> picks;
+        uint64_t local_off = 0;
+        while (cursor < cands.size()) {
+            const Cand& c = cands[cursor];
+            const uint64_t b = layer_blob_bytes_[(size_t) c.layer];
+            const uint64_t st = detail::cache_complement_stride(b, elastic_alignment_);
+            if (local_off + st > budget) break;
+            picks.push_back({c.idx, c.layer, c.expert, local_off, b});
+            local_off += st;
+            ++cursor;
+        }
+        if (picks.empty()) break;
+        const uint64_t sb = align_up(local_off, page_sz);
+        if (sb > complement_bytes_ || elastic_next_base_ > complement_bytes_ - sb) break;
+
+        ElasticSlab slab;
+        if (!slab.allocation.allocate(sb, elastic_pin_)) break;
+        slab.host = slab.allocation.data();
+        slab.base = elastic_next_base_;
+        slab.bytes = sb;
+
+        LoadPlan plan;
+        const int lf = fd_ >= 0 ? plan.file_fd(fd_) : plan.file(path_);
+        for (const Pick& pk : picks) {
+            LoadItem li;
+            li.file = lf;
+            li.off = file_off_ + layer_offsets_[(size_t) pk.layer] + (uint64_t) pk.expert * pk.bytes;
+            li.bytes = pk.bytes;
+            li.host = slab.host + (size_t) pk.local_off;
+            li.count = pk.bytes;
+            plan.add(li);
+        }
+        Loader loader;
+        if (!loader.run(plan, err)) {
+            slab.allocation.reset();
+            return false;
+        }
+        if (elastic_pin_) {
+            slab.pin = pin_ram(slab.allocation, {}, /*mapped=*/true, &slab.device);
+            slab.pinned = (slab.device != nullptr || slab.pin.registered_bytes > 0);
+        } else {
+            const basalt::platform::LockResult lr = basalt::platform::lock_resident(slab.host, slab.bytes);
+            slab.pin.locked_bytes = lr.locked_bytes;
+        }
+        for (const Pick& pk : picks) complement_offsets_[pk.idx] = slab.base + pk.local_off;
+        elastic_next_base_ += slab.bytes;
+        elastic_resident_bytes_ += slab.bytes;
+        if (slab.pinned) elastic_pinned_bytes_ += slab.bytes;
+        elastic_slabs_.push_back(std::move(slab));
+        complement_pinned_ = elastic_pinned_bytes_ > 0;
+        complement_pin_limit_ = elastic_pinned_bytes_;
+        ++places_gen_;
+        ++added;
+    }
+    return true;
 }
 
 namespace {

@@ -299,7 +299,7 @@ public:
         const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool elastic_slabs = false);
     /// pin_cache_complement in two steps, for a start's one pass: the copy is allocated and laid out and its reads are
     /// queued in `reads` (complement_ready() is true, blob() points at where each expert lands); a step of `reads` pins
     /// it once they have landed, before the pass copies from it, and finish_complement() reports it (`unbuffered`: the
@@ -308,8 +308,17 @@ public:
         LoadPlan& reads, const ExpertCache& cache, std::string& err, bool pin = true,
         const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs = {}, int64_t lend_from_slot = -1,
         uint64_t headroom_bytes = 8ull << 30, uint64_t budget_bytes = 0,
-        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr);
+        const std::vector<std::pair<int32_t, int32_t>>* rank = nullptr, bool elastic_slabs = false);
     bool finish_complement(bool unbuffered, std::string& err);
+    /// Live slab-elastic RAM support: shrink drops tail slabs and falls back to DirectDecode NVMe; grow reloads hottest
+    /// off-RAM experts into new pinned slabs via unbuffered reads. Call only between requests with no staged swaps.
+    bool elastic_ram() const { return elastic_ram_; }
+    void set_elastic_slab_bytes(uint64_t bytes) { if (bytes > 0) elastic_slab_target_ = bytes; }
+    bool ensure_direct_decode();
+    uint64_t elastic_floor_bytes() const { return elastic_slabs_.empty() ? 0 : elastic_slabs_[0].bytes; }
+    bool shrink_resident_to(uint64_t target_bytes, const std::vector<float>* usage, std::string& err);
+    bool grow_resident_to(uint64_t target_bytes, const std::vector<int32_t>& host_res, const std::vector<float>* usage,
+                          const std::vector<std::pair<int32_t, int32_t>>* profile_rank, int max_slabs, std::string& err);
     /// The bytes of a planned copy its step registers with the driver once its reads have landed (0 when there is none
     /// or it is registered): a tier sized before then leaves their mapping free (pin_mapping_bytes).
     uint64_t pin_pending() const;
@@ -317,8 +326,8 @@ public:
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
-    uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
-    uint64_t resident_bytes() const { return complement_bytes_; }
+    uint64_t pinned_bytes() const { return elastic_ram_ ? elastic_pinned_bytes_ : (complement_pinned_ ? complement_pin_limit_ : 0); }
+    uint64_t resident_bytes() const { return elastic_ram_ ? elastic_resident_bytes_ : complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
     bool complement_ready() const { return complement_ready_; }
@@ -466,6 +475,24 @@ private:
     std::vector<uint64_t> complement_slice_at_;
     std::vector<const uint8_t*> complement_slice_dev_;
     uint64_t complement_bytes_ = 0;
+    struct ElasticSlab {
+        RamAllocation allocation;
+        RamPin pin;
+        uint8_t* host = nullptr;
+        const uint8_t* device = nullptr;
+        uint64_t base = 0;
+        uint64_t bytes = 0;
+        bool pinned = false;
+    };
+    const ElasticSlab* find_elastic_slab(uint64_t off, uint64_t bytes) const;
+    std::vector<ElasticSlab> elastic_slabs_;
+    bool elastic_ram_ = false;
+    bool elastic_pin_ = false;
+    uint64_t elastic_resident_bytes_ = 0;
+    uint64_t elastic_pinned_bytes_ = 0;
+    uint64_t elastic_next_base_ = 0;
+    uint64_t elastic_alignment_ = 4096;
+    uint64_t elastic_slab_target_ = 256ull << 20;
     // the top-up region: offsets from complement_bytes_ on lie in it
     void* top_arena_ = nullptr;
     const uint8_t* top_device_ = nullptr;
