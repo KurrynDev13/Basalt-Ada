@@ -70,7 +70,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         return kp;
     };
     // a batch window's rows are different sequences: the per-slot pointers come from the layer's table
-    const QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, (int) n};
+    const QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, std::min((int) n, v_.segf_cap_)};
     auto kv_post = [&](const QsaDecKvPost& a, cudaStream_t q) {
         if (v_.batch_rec_) qsa_dec_kv_post_seg(a, seg_tab, (int) n, s, rope_scaling(), st.kv_int8 || st.kv_q4, q);
         else qsa_dec_kv_post(a, n, s, rope_scaling(), q, st.kv_int8 || st.kv_q4);
