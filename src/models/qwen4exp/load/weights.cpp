@@ -131,9 +131,14 @@ int weights(Context& context) {
     std::vector<int32_t> mrope_host;
     if (o.vision) {
         const int64_t cells = o.max_context + 64;
-        mrope_host.resize((size_t) cells * 3);
-        for (int64_t c = 0; c < cells; ++c)
-            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+        // The identity range plus one picture range per slot: vis_set (qfn_vision.cpp) takes ranges 1..slots.
+        const int64_t ranges = 1 + std::max<int64_t>(o.batch, 1);
+        mrope_host.resize((size_t) (cells * ranges) * 3);
+        for (int64_t r = 0; r < ranges; ++r)
+            for (int64_t c = 0; c < cells; ++c) {
+                const size_t i = (size_t) (r * cells + c) * 3;
+                mrope_host[i] = mrope_host[i + 1] = mrope_host[i + 2] = (int32_t) c;
+            }
         if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
             basalt::core::device_copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                 cudaSuccess) {
