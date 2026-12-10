@@ -131,6 +131,44 @@ def model_file_problems(settings) -> list[str]:
     return out
 
 
+def pool_plans(engine_bin, model, gpu, words) -> list[dict]:
+    """Resolve each replica as a single-GPU engine, including CUDA visibility and model flag validation."""
+    requested = gpu_text(gpu)
+    if requested == "all":
+        first = model_plan(engine_bin, model, "0", words)
+        count = first.get("visible_count", 0)
+        if count < 2:
+            raise ValueError("gpu-mode pool: gpu all needs two or more visible GPUs")
+        plans = [first] + [model_plan(engine_bin, model, str(i), words) for i in range(1, count)]
+    else:
+        plans = [model_plan(engine_bin, model, card.strip(), words) for card in requested.split(",")]
+    cards = [plan["cards"][0] for plan in plans]
+    identities = [card["smi"] if card["smi"] >= 0 else card["token"] for card in cards]
+    if len(set(identities)) != len(cards):
+        raise ValueError("gpu-mode pool: GPU selections must refer to distinct physical GPUs")
+    return plans
+
+
+def replica_configs(cfg: dict) -> list[dict]:
+    """Give each replica its own CUDA view, engine log and disk conversation cache."""
+    if "pool_plans" not in cfg:
+        return [cfg]
+    replicas = []
+    for plan in cfg["pool_plans"]:
+        card = plan["cards"][0]
+        suffix = f"gpu-{card['smi'] if card['smi'] >= 0 else card['visible']}"
+        log = Path(cfg["log"])
+        args = cfg["args"] + ["--gpu", "0"]
+        where = flag_value(args, "--conversation-cache-dir")
+        if where:
+            args += ["--conversation-cache-dir", str(Path(where) / suffix)]
+        replicas.append({**cfg, "gpu": plan["devices"], "gpu_smi": [card["smi"]], "args": args,
+                         "log": str(log.with_stem(f"{log.stem}-{suffix}")),
+                         "start_lines": plan.get("notes") or [],
+                         "items": [*cfg["items"], f"pool replica {suffix}"]})
+    return replicas
+
+
 def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: list[str], known) -> dict:
     """What one configured model's file and flags imply, by the engine's own rules and without loading anything; fail()
     for what stops the start."""
@@ -140,6 +178,9 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
     except ValueError as e:
         fail(str(e))
+    pool = gpu_text(a.gpu_mode) == "pool"
+    if pool and a.mock_engine:
+        fail("gpu-mode pool needs the engine, not --mock-engine")
     if not a.mock_engine and not (a.model and a.engine_bin):
         fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
@@ -166,7 +207,11 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
             # main first
             try:
-                plan = model_plan(a.engine_bin, a.model, spec.gpu, list(spec.engine_words), a.gpu_mode, a.gpu_share)
+                if pool:
+                    plans = pool_plans(a.engine_bin, a.model, spec.gpu, list(spec.engine_words))
+                    cfg["pool_plans"], plan = plans, plans[0]
+                else:
+                    plan = model_plan(a.engine_bin, a.model, spec.gpu, list(spec.engine_words), a.gpu_mode, a.gpu_share)
             except ValueError as e:
                 fail(f"{a.model}: {e}")
             card = vision_card(mode)
@@ -180,10 +225,11 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             cfg["gpu"] = plan["devices"]
             cfg["spec"] = plan.get("spec")
             cfg["gpu_smi"] = [c.get("smi", -1) for c in plan.get("cards") or []]
-            cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
-            for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
-                if value:                                  # the engine checks them again on the cards it was given
-                    cfg["args"] += [flag, value]
+            if "pool_plans" not in cfg:
+                cfg["args"] += ["--gpu", ",".join(str(i) for i in range(len(plan.get("cards") or [])))]
+                for flag, value in (("--gpu-mode", gpu_text(a.gpu_mode)), ("--gpu-share", gpu_text(a.gpu_share))):
+                    if value:
+                        cfg["args"] += [flag, value]
     for flag in a.skipped:
         lines.append(tagged("engine", f"{flag[2:]} from the top level: this model has no such flag, skipped"))
     cfg["items"] = start_items(file_engine, cli_engine,
@@ -317,20 +363,22 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     return svc
 
 
-def check_models(services: list[Service]) -> None:
+def check_models(services: list[Service], pools: dict[Service, list[Service]] | None = None) -> None:
     """Refuse model names that answer for two entries, and one conversation folder shared by two: each model's chats keep
     their own budget."""
+    pools = pools or {}
     seen: dict[str, Service] = {}
     folders: dict[str, str] = {}
     for svc in services:
         for name in svc.served_names():
             if seen.setdefault(name, svc) is not svc:
                 fail(f"--config: {name!r} names two models: give each its own alias")
-        args = getattr(svc.engine, "spawn", (None, []))[1]
-        where = flag_value(args, "--conversation-cache-dir")
-        if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \
-                folders.setdefault(where, svc.model) != svc.model:
-            fail(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
+        for replica in pools.get(svc, [svc]):
+            args = getattr(replica.engine, "spawn", (None, []))[1]
+            where = flag_value(args, "--conversation-cache-dir")
+            if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \
+                    folders.setdefault(where, svc.model) != svc.model:
+                fail(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
 
 
 RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve while models are parked
@@ -403,9 +451,18 @@ def main() -> int:
         print(tagged("engine", line), flush=True)
     for c in cfgs:
         c["shared_items"], c["name_width"] = shared, width
-    services = [build_model(m[0], cfg, logs, multi, known) for m, cfg in zip(settings, cfgs)]
-    check_models(services)
-    router = Router(services, *model_cache_plan(a, services))
+    services, pools = [], {}
+    for m, cfg in zip(settings, cfgs):
+        configs = replica_configs(cfg)
+        replicas = [build_model(m[0], rcfg, logs, multi or len(configs) > 1, known) for rcfg in configs]
+        s = replicas[0]
+        if len(replicas) > 1:
+            pools[s] = replicas
+            for replica in replicas[1:]:
+                replica.share_model_state(s)
+        services.append(s)
+    check_models(services, pools)
+    router = Router(services, *model_cache_plan(a, services), pools=pools)
     svc = router.front
     svc.image_sources = image_sources
     if image_sources.url_hosts or image_sources.dirs or image_sources.remote_only:
@@ -500,9 +557,10 @@ def main() -> int:
     if router.cache is not None:
         router.start_guard()
     for s, m in zip(services, (x[0] for x in settings)):
-        s.start_idle_unload(unloader=lambda idle_for=None, s=s: router.unload(s, idle_for=idle_for))
-        s.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
-        s.on_loaded = announcer(s, m)
+        for replica in router.replicas_for(s):
+            replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
+            replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
+            replica.on_loaded = announcer(replica, m)
 
     # the one place the addresses and the APIs are printed: the server listens before the model loads
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
@@ -520,7 +578,7 @@ def main() -> int:
         if exposed_without_key(a.host, svc.api_key):
             print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
     if not a.mock_engine and not a.lazy:
-        if multi:
+        if multi or svc in router.pools:
             router.preload(svc)                         # the first entry; a failed load leaves the others servable
         else:
             svc.start_load()                            # the page and the API are up; requests wait for the load
@@ -546,13 +604,13 @@ def main() -> int:
         if not rc:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
         closers = [router.stop, httpd.shutdown]
-        for s in services:
+        for s in router.engines:
             closers += [getattr(s.engine, "close", None), s.vision.close if s.vision else None]
         for close in filter(None, closers):
             try:
                 close()
             except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
-                for s in services:
+                for s in router.engines:
                     if getattr(s.engine, "proc", None):
                         s.engine.proc.kill()
         print("[server] stopped", flush=True)
