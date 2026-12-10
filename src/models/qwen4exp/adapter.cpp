@@ -94,7 +94,7 @@ public:
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
         core::ModelFile file;
         std::string err;
-        if (o.model.empty() || !file.open(o.model, err)) return 0;
+        if (o.model.empty() || !file.open(o.model, err) || !file.load_meta(err)) return 0;
         core::ModelSources srcs;
         core::model_sources(file, srcs);
         return basalt::core::QfnDflash2::present(file) || (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) ? 8 : 0;
