@@ -1665,9 +1665,6 @@ void hc_fused_read_a3b(const HcFusedArgs& a, void* stream);
 #define HC_FUSED_DISPATCH 1
 #endif
 static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
-#ifdef HC_FUSED_DISPATCH
-    if (a.n_embd == 2048) return hc_fused_read_a3b(a, stream);   // the 2048-wide shape's own build of this read
-#endif
 #ifdef HC_FUSED_VARIANT
     if (a.w_router != nullptr) {
         basalt::log::error("basalt", "hc_fused_read: the router part is built at Flash-Next's width only");
@@ -1742,6 +1739,9 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
 }
 
 void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
+#ifdef HC_FUSED_DISPATCH
+    if (a.n_embd == 2048) return hc_fused_read_a3b(a, stream);   // the 2048-wide shape's own build of this read
+#endif
     if (a.T <= MAXT) {
         hc_fused_read_tile(a, stream);
         return;
