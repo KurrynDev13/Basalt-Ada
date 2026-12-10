@@ -31,6 +31,7 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
+option(PEER_AMPERE "Compile peer kernels for sm_86 (Ampere) in addition to main arch" OFF)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
@@ -940,6 +941,50 @@ if(PEER_ADA)
     PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
 endif()
 
+if(PEER_AMPERE)
+  add_compile_definitions(BASALT_PEER_AMPERE=1)
+  set_property(SOURCE
+    src/models/qwen4exp/kernels/dec_moe.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_vram.cu
+    src/models/qwen4exp/kernels/pk_moe.cu
+    src/prefill/moe_mmq.cu
+    src/prefill/moe_fp4.cu
+    src/prefill/mmq/mmq_host.cu
+    src/prefill/mmq/quantize.cu
+    src/prefill/mmq/instances/mmq_q2_0.cu
+    src/prefill/mmq/instances/mmq_iq1_s.cu
+    src/prefill/mmq/instances/mmq_iq1_m.cu
+    src/prefill/mmq/instances/mmq_iq2_xxs.cu
+    src/prefill/mmq/instances/mmq_iq2_xs.cu
+    src/prefill/mmq/instances/mmq_iq2_s.cu
+    src/prefill/mmq/instances/mmq_iq3_xxs.cu
+    src/prefill/mmq/instances/mmq_iq3_s.cu
+    src/prefill/mmq/instances/mmq_iq4_nl.cu
+    src/prefill/mmq/instances/mmq_mxfp4.cu
+    src/prefill/mmq/instances/mmq_nvfp4.cu
+    src/prefill/mmq/instances/mmq_iq4_xs.cu
+    src/prefill/mmq/instances/mmq_q8_0.cu
+    src/prefill/mmq/instances/mmq_q5_0.cu
+    src/prefill/mmq/instances/mmq_q5_1.cu
+    src/prefill/mmq/instances/mmq_q2_k.cu
+    src/prefill/mmq/instances/mmq_q3_k.cu
+    src/prefill/mmq/instances/mmq_q4_k.cu
+    src/prefill/mmq/instances/mmq_q5_k.cu
+    src/prefill/mmq/instances/mmq_q6_k.cu
+    src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/quantize_act.cu
+    src/kernels/cuda/wait_abort.cu
+    src/kernels/cuda/sampler.cu
+    src/kernels/cuda/elementwise.cu
+    src/models/deepseek41/prefill_ffn.cu
+    src/models/hy4flash/kernels/ops.cu
+    APPEND PROPERTY COMPILE_OPTIONS "--generate-code=arch=compute_86,code=sm_86")
+endif()
+
 # ---- kernels ----
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
@@ -1026,6 +1071,10 @@ if(PEER_ADA)
   # line above sets this file's options
   set_property(SOURCE src/models/qwen4exp/kernels/q80_vhead.cu APPEND PROPERTY COMPILE_OPTIONS
                "--generate-code=arch=compute_89,code=sm_89")
+endif()
+if(PEER_AMPERE)
+  set_property(SOURCE src/models/qwen4exp/kernels/q80_vhead.cu APPEND PROPERTY COMPILE_OPTIONS
+               "--generate-code=arch=compute_86,code=sm_86")
 endif()
 
 # ---- engine -----------------------------------------------------
@@ -2719,6 +2768,10 @@ if(BUILD_TESTING)
     # its SwiGLU runs on the second card, which may be the sm_89 peer
     set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
                  "--generate-code=arch=compute_89,code=sm_89")
+  endif()
+  if(PEER_AMPERE)
+    set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
+                 "--generate-code=arch=compute_86,code=sm_86")
   endif()
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)

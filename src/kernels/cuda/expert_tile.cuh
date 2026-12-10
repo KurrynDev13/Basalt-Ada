@@ -94,10 +94,26 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
 // the max with 0 (max takes the other operand of a NaN).
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t d;
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
     return d;
+#else
+    const uint32_t a = x & 0x7Fu;
+    uint32_t h = 0u;
+    if (a != 0u && a != 0x7Fu) {
+        const uint32_t e = a >> 3;
+        const uint32_t m = a & 7u;
+        if (e == 0u) {
+            const uint32_t p = 31u - __clz(m);
+            h = ((6u + p) << 10) | (((m << (3u - p)) & 7u) << 7);
+        } else {
+            h = ((e + 8u) << 10) | (m << 7);
+        }
+    }
+    return h | (h << 16);
+#endif
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
 __device__ __forceinline__ float ue8m0_f32(uint32_t u) {
@@ -317,7 +333,7 @@ __device__ __forceinline__ float chains(const float (&a)[4][4], int i) {
 template<int TY, int K, class C>
 __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
                                                            uint16_t* __restrict__ H) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
@@ -392,7 +408,7 @@ __device__ __forceinline__ void run_finishes(const F& f, const int* s_fin, int n
 template<int TY, int K, class C, class F>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                         float* __restrict__ out, F f, bool fin) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
