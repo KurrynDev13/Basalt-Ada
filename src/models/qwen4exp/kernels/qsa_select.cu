@@ -1612,6 +1612,11 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
     return topk_cluster_launch(scores, steps, nq, max_blocks, cap, s, ids, stream);
 }
 
+bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                          const QsaShapes& s, int32_t* ids, void* stream) {
+    return topk_split_launch(scores, steps, nq, max_blocks, cap, s, ids, stream);
+}
+
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else the same threads reading
@@ -1627,7 +1632,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         return;
     }
     // a decode window past the register kernel's reach where the cluster launch is unavailable: the query split over CTAs
-    if (reach > fit && active_blocks <= 0 && nq <= CL_MAXQ && topk_split_launch(scores, steps, nq, max_blocks, cap, s, ids, stream)) return;
+    if (reach > fit && active_blocks <= 0 && nq <= CL_MAXQ && qsa_block_topk_split(scores, steps, nq, max_blocks, cap, s, ids, stream)) return;
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         std::exit(1);

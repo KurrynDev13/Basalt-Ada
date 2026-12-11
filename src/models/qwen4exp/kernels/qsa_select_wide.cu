@@ -3,9 +3,9 @@
 // The scores of qsa_select.cu's warp kernels (one warp per (query, block): relu of the head's dot product, summed over the
 // four heads, +1e9 for a tail block that has cells), with a lane holding eight dimensions (two float4) where the 128-wide
 // kernels hold four.  The tensor-core and two-pass scorers and the register kernels are built for 128 and decline this
-// geometry; this is the one that runs it.  A decode window (up to 16 queries, every block launched) runs
-// block_scores_wide_window_kernel: its queries' indexer heads staged once in shared memory and each pooled key block read
-// once for all of them, on a persistent grid of two CTAs an SM; the same scores bit for bit.
+// geometry; this is the one that runs it.  On compute capability 8.9 a decode window (up to 16 queries, every block
+// launched) runs block_scores_wide_window_kernel: its queries' indexer heads staged once in shared memory and each pooled
+// key block read once for all of them, on a persistent grid of two CTAs an SM; the same scores bit for bit.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -188,6 +188,24 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSe
     }
 }
 
+// The window kernel's grid on this device: two CTAs an SM on compute capability 8.9, where it has been measured against
+// block_scores_wide_kernel; -1 elsewhere, where a decode window keeps the per-query kernel.
+int window_grid() {
+    static std::atomic<int> grid_of[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+    int gx = grid_of[dev].load(std::memory_order_acquire);
+    if (gx == 0) {
+        int sms = 0, major = 0, minor = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        gx = major == 8 && minor == 9 ? 2 * (sms > 0 ? sms : 64) : -1;
+        grid_of[dev].store(gx, std::memory_order_release);
+    }
+    return gx;
+}
+
 }  // namespace
 
 void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -198,17 +216,8 @@ void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const flo
         basalt::log::error("basalt", "qsa_block_scores_wide: unsupported indexer geometry");
         std::exit(1);
     }
-    if (nq <= 16 && active_blocks <= 0) {   // a decode window: the persistent multi-query kernel
-        static std::atomic<int> grid_of[64];
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
-        int gx = grid_of[dev].load(std::memory_order_acquire);
-        if (gx == 0) {
-            int sms = 0;
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            gx = 2 * (sms > 0 ? sms : 64);
-            grid_of[dev].store(gx, std::memory_order_release);
-        }
+    int gx = 0;
+    if (nq <= 16 && active_blocks <= 0 && (gx = window_grid()) > 0) {   // a decode window: the persistent multi-query kernel
         const dim3 g((unsigned) gx);
         if (nq == 1)
             launch_pdl(block_scores_wide_window_kernel<1>, g, dim3(WARPS * 32), 0, (cudaStream_t) stream, pooled,

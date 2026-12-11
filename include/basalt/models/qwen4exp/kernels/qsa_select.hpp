@@ -76,6 +76,11 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 /// thread-block clusters, or a capacity of more than 65,535 blocks a CTA (16-bit counts between the CTAs). Capturable.
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                             const QsaShapes& s, int32_t* ids, void* stream);
+/// The same ids with a query's blocks split over 8 CTAs that share its radix passes through a per-query record in device
+/// memory, one launch a pass. qsa_block_topk takes it for a decode window past the register kernel's reach where the
+/// cluster launch is unavailable. False (nothing launched) for more than 16 queries or another geometry. Capturable.
+bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                          const QsaShapes& s, int32_t* ids, void* stream);
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and
 /// The same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
