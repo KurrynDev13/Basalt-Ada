@@ -1913,6 +1913,43 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
         remove_dir(dir7);
     }
+
+    // An identity must not miss a byte of what it names: the sampled helper's 16 windows of 64 KiB leave bytes
+    // between them unhashed in a file large enough for the gaps (and its last window can stop short of the end),
+    // while the whole-file hash sees every byte.
+    {
+        const size_t bank = (size_t)(2 << 20);
+        const uint64_t win = 64ull << 10;
+        const uint64_t stride = (bank - win) / 15;   // the helper's window stride at this size
+        CHECK(stride > win);                         // the windows leave gaps in a file of this size
+        CHECK(bank - 1 >= 15 * stride + win);        // the last byte is past the helper's last window
+        std::vector<uint8_t> bytes(bank);
+        for (size_t i = 0; i < bank; ++i) bytes[i] = (uint8_t)(i * 31 + 7);
+        const std::string fa = dir + "/bank-full-a.bin";
+        const std::string fb = dir + "/bank-full-b.bin";
+        auto write_bank = [&](const std::string& path, const std::vector<uint8_t>& v) {
+            std::FILE* fp = basalt::platform::open_file_utf8(path, "wb");
+            CHECK(fp != nullptr);
+            if (!fp) return;
+            CHECK(std::fwrite(v.data(), 1, v.size(), fp) == v.size());
+            std::fclose(fp);
+        };
+        write_bank(fa, bytes);
+        const uint64_t gap = win + (stride - win) / 2;   // inside the first gap between two windows
+        const uint64_t in_window = stride + win / 2;     // inside the second window
+        const uint64_t last = bank - 1;                  // past the helper's last window
+        for (const uint64_t at : {gap, in_window, last}) {
+            std::vector<uint8_t> edited = bytes;
+            edited[at] ^= 0x5a;
+            write_bank(fb, edited);
+            const bool sampled_sees = conversation_store_hash_file(fa, 2) != conversation_store_hash_file(fb, 2);
+            const bool full_sees = conversation_store_hash_file_full(fa, 2) != conversation_store_hash_file_full(fb, 2);
+            CHECK(full_sees);                           // the whole-file hash sees every byte
+            CHECK(sampled_sees == (at == in_window));   // the sampling sees only bytes inside a window
+        }
+        basalt::platform::remove_file(fa);
+        basalt::platform::remove_file(fb);
+    }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);

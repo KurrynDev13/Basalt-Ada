@@ -2213,4 +2213,22 @@ uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
     return h;
 }
 
+// Every byte of the file, not samples of it: the windows above leave bytes between them unhashed once the file is
+// large enough for the gaps, and an identity must not miss a byte of what it names.
+uint64_t conversation_store_hash_file_full(const std::string& path, uint64_t seed) {
+    uint64_t h = seed, size = 0;
+    basalt::platform::file_size(path, size);
+    h = conversation_store_hash(&size, sizeof size, h);
+    const int fd = basalt::platform::open_fd_utf8(path);
+    std::vector<uint8_t> buf((size_t) 1 << 20);
+    for (uint64_t off = 0; fd >= 0 && off < size;) {
+        const uint64_t n = std::min<uint64_t>(buf.size(), size - off);
+        if (!basalt::platform::pread_all(fd, buf.data(), n, off)) break;
+        h = conversation_store_hash(buf.data(), (size_t) n, h);
+        off += n;
+    }
+    basalt::platform::close_fd(fd);
+    return h;
+}
+
 }  // namespace basalt::core
