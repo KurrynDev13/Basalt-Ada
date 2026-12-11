@@ -310,6 +310,10 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 
+With Qwen4 and Flash-Next, `dynamic` warms up the encoder at startup, then releases its pinned host weights.
+The first image or video reloads those weights from the model file and keeps them in RAM for subsequent images.
+Keep the model file available and unchanged while the engine runs.
+
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows
 then go through the split prompt path. Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
