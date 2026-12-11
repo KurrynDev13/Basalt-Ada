@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../cli/loop_adapter.hpp"
+#include "../cli/refusal.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -230,6 +231,18 @@ int weights(Context& context) {
             return 2;
         }
     }
+    // the refusal-direction bank: loaded once here, before any session is carved or graph captured.  The bank rides
+    // the control vector's tables (project mode, unit directions, scale 1), so every site the vector applies -
+    // the row flows of decode, prefill and the verify recorder - applies the bank too.
+    std::string ablate_summary = "0";
+    if (!o.ablate_file.empty()) {
+        std::string ae;
+        if (!cli::load_refusal(o.ablate_file, g, ablate_summary, ae)) {
+            basalt::log::error("basalt generate", "refusal direction: %s", ae.c_str());
+            return 2;
+        }
+        basalt::log::info("basalt generate", "refusal direction: %s", ablate_summary.c_str());
+    }
     if (!o.loop_path.empty()) {
         std::string le;
         if (!cli::load_loop_adapter(o, g, le)) {
@@ -271,6 +284,7 @@ int weights(Context& context) {
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
     context.cvec_summary = &cvec_summary;
+    context.ablate_summary = &ablate_summary;
     context.ss = &ss;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;
