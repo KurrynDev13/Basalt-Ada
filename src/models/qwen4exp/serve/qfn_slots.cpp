@@ -135,7 +135,10 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
         regrow_due_ = true;
     }
     for (int k = 0; k < n_sides; ++k)
-        if (fresh[(size_t) k]) basalt::core::slot_state_remap(stage_state((size_t) k, b));
+        if (fresh[(size_t) k]) {
+            const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+            basalt::core::slot_state_remap(stage_state((size_t) k, b));
+        }
     return {};
 }
 
