@@ -76,6 +76,8 @@ bool load_ablate(const std::string& path, const std::string& quant, const Geomet
         const double scale = number(f, "maya.ablate.scale", true, err);
         if (!err.empty()) return false;
         if (!std::isfinite(scale) || scale <= 0.0) { err = path + ": maya.ablate.scale must be positive and finite"; return false; }
+        const float scale_f = (float) scale;   // a finite double can still leave the float range: inf, or zero below it
+        if (!std::isfinite(scale_f) || scale_f <= 0.0f) { err = path + ": maya.ablate.scale does not hold as a positive float"; return false; }
 
         if (f.tensors().size() != 1) { err = path + ": expected one directions tensor"; return false; }
         const TensorInfo& t = f.tensors().front();
@@ -107,7 +109,7 @@ bool load_ablate(const std::string& path, const std::string& quant, const Geomet
         out.visits = (int) P;
         out.k = (int) K;
         out.width = (int) E;
-        out.scale = (float) scale;
+        out.scale = scale_f;
         out.fitted_on = fitted;
         out.dir.assign(P * K * E, 0.0f);
         out.steered.assign(P, 0);
