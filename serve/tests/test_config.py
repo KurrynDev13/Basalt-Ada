@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import (  # noqa: E402
     CONFIG_VERSION,
+    ENGINE_PATHS,
     ENGINE_VALUE_FORMS,
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
@@ -110,6 +111,15 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(cfg.server_argv, ["--tokenizer", str(here / "tok")])
         self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m" / "x.basalt")])
         self.assertEqual(cfg.models[0].path, str(here / "m" / "x.basalt"))
+
+    def test_ablate_bank(self):
+        p = conf({"models": [{"model": "m.basalt", "ablate": "banks/refusal.gguf", "ablate-quant": "IQ3_S"}]})
+        cfg = load_config_file(p, build_parser())
+        here = Path(os.path.abspath(p)).parent
+        self.assertEqual(cfg.models[0].path, str(here / "m.basalt"))
+        self.assertEqual(cfg.models[0].argv, ["--model", str(here / "m.basalt")])
+        self.assertEqual(cfg.models[0].own_words, ["--ablate", str(here / "banks" / "refusal.gguf"),
+                                                   "--ablate-quant", "IQ3_S"])
 
     @posix_only
     def test_paths_are_relative_to_the_name_not_a_symlink_target(self):
@@ -620,6 +630,8 @@ class EveryOption(unittest.TestCase):
                     load_config_file(conf({"engine": {flag: 1}}), build_parser())
                 continue
             if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
+                continue
+            if flag[2:] in ENGINE_PATHS:                   # a file beside the config, resolved there, not a plain word
                 continue
             cli = [flag, "5"] if takes_value else [flag]
             cfgv = 5 if takes_value else True
