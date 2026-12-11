@@ -922,6 +922,20 @@ private:
         bk::rms_norm_rows(b().mix, w.ffn_norm, rows, E, g_.rms_eps, b().nrm, strm());
         if (!experts(w, l, rows)) return false;
         post_conv(b().moe, b().pos, w.ffn_post_conv, c.m_ring, b().resid, rows, out, strm());
+        // The bank steers this visit's post-MoE stream, as the decode window's does, a chunk of more rows than a
+        // batch window running it in pieces of kBatchRows. The drafter's tap takes a visit's input rows when it
+        // starts, so a steered visit's output is projected before the next visit taps it.
+        if (const AblateBank* bank = m_.ablate(); bank != nullptr && bank->steered[(size_t) s.visit]) {
+            AblateApply aa;
+            aa.dir = m_.ablate_dir(cur_);
+            aa.scale = bank->scale;
+            aa.k = bank->k;
+            aa.visit = s.visit;
+            for (int r0 = 0; r0 < rows; r0 += kBatchRows) {
+                aa.out = out + (size_t) r0 * E;
+                ablate_apply(aa, std::min(kBatchRows, rows - r0), strm());
+            }
+        }
         return true;
     }
 
