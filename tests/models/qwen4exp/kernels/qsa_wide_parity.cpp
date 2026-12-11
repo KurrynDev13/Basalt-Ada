@@ -2,9 +2,12 @@
 // window's scores (qsa_block_scores without a block count) bitwise against the per-block reference kernel (with the
 // window's block count) and within double-precision error of a CPU reference; the decode top-k on a context past the
 // register kernel's reach (qsa_block_topk without a block count) identical to the reference top-k and to a CPU selection,
-// on continuous, tied and equal scores. A query's scores and selection do not depend on its window: every row is also run
-// alone. A top-k output buffer's first call is also made inside a stream capture. Then a microbench line per kernel,
-// against the kernel it replaces, with the keys warm in L2 and flushed from it.
+// on continuous, tied and equal scores, and the split top-k (qsa_block_topk_split, which the dispatch takes where the
+// cluster launch is unavailable) called directly against the same references. A query's scores and selection do not
+// depend on its window: every row is also run alone, and the window in reverse order. The reference outputs' bits
+// against frozen hashes (the inputs come from mt19937's raw output alone, so they are the same on every platform). A
+// split top-k buffer's first call is also made inside a stream capture. Then a microbench line per kernel, against the
+// kernel it replaces, with the keys warm in L2 and flushed from it.
 //   qsa_wide_parity [iters]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
@@ -57,8 +60,14 @@ const int64_t MAXB = CAPACITY / 4 + 2;
 const int MAXQ = 16;                       // the largest decode window
 int g_fail = 0;
 
-uint64_t fnv(const void* p, size_t n) {
-    uint64_t h = 1469598103934665603ull;
+// a unit-variance draw from four 24-bit uniforms of the generator's raw output (Irwin-Hall), exact up to the last rounding
+float draw(std::mt19937& g) {
+    double s = 0;
+    for (int i = 0; i < 4; ++i) s += (double) (g() >> 8) * (1.0 / 16777216.0);
+    return (float) ((s - 2.0) * 1.7320508075688772);
+}
+
+uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t*) p)[i]) * 1099511628211ull;
     return h;
 }
@@ -119,10 +128,9 @@ double time_us(cudaStream_t st, int iters, char* flush, size_t flush_n, const st
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
     std::mt19937 rng(11);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> pooled((size_t) MAXB * ID), dead(ID);
-    for (auto& x : pooled) x = nd(rng);
-    for (auto& x : dead) x = nd(rng);
+    for (auto& x : pooled) x = draw(rng);
+    for (auto& x : dead) x = draw(rng);
     float *d_pooled = dalloc<float>(pooled.size()), *d_dead = dalloc<float>(dead.size());
     up(d_pooled, pooled);
     up(d_dead, dead);
@@ -133,22 +141,22 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream");
 
     {   // the scores: windows of 1 to 16 rows, short and long contexts, tails with and without cells
-        struct Case { const char* label; std::vector<int64_t> nkv; };
+        struct Case { const char* label; std::vector<int64_t> nkv; uint64_t frozen; };   // frozen: the reference scores' hash
         const std::vector<Case> cases = {
-            {"1 row at 2K, tail", {2051}},
-            {"2 rows, n_bid 0 and 1", {1, 5}},
-            {"3 rows at 50K, tail and none", {50003, 50004, 50008}},
-            {"5 rows, 63..65 blocks", {253, 257, 261, 383, 386}},
-            {"8 rows, mixed lengths", {64001, 401, 126, 129, 134, 32002, 50000, 4}},
-            {"9 rows at 262K", {262135, 262136, 262137, 262138, 262139, 262140, 262141, 262142, 262143}},
-            {"12 rows at 400K and short", {400002, 400003, 4001, 400004, 2, 400005, 400006, 135168, 135169, 400007, 400008, 400009}},
+            {"1 row at 2K, tail", {2051}, 0xbf2ccbf2719b7980ull},
+            {"2 rows, n_bid 0 and 1", {1, 5}, 0xba60883a29487702ull},
+            {"3 rows at 50K, tail and none", {50003, 50004, 50008}, 0xfca342817aed8496ull},
+            {"5 rows, 63..65 blocks", {253, 257, 261, 383, 386}, 0x2a9bc45ebaae3809ull},
+            {"8 rows, mixed lengths", {64001, 401, 126, 129, 134, 32002, 50000, 4}, 0x3b39ff459db1401cull},
+            {"9 rows at 262K", {262135, 262136, 262137, 262138, 262139, 262140, 262141, 262142, 262143}, 0x7874bf905f3ae8e6ull},
+            {"12 rows at 400K and short", {400002, 400003, 4001, 400004, 2, 400005, 400006, 135168, 135169, 400007, 400008, 400009}, 0xfdb90c4cac8922ccull},
             {"16 rows at 524K", {524273, 524274, 524275, 524276, 524277, 524278, 524279, 524280,
-                                 524281, 524282, 524283, 524284, 524285, 524286, 524287, 524288}},
+                                 524281, 524282, 524283, 524284, 524285, 524286, 524287, 524288}, 0x38548b710043d0f9ull},
         };
         for (const Case& c : cases) {
             const int nq = (int) c.nkv.size();
             std::vector<float> q((size_t) nq * IQ * ID);
-            for (auto& x : q) x = nd(rng);
+            for (auto& x : q) x = draw(rng);
             std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
             int64_t top = 0;
             for (int i = 0; i < nq; ++i) {
@@ -164,6 +172,27 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(st), "sync");
             const auto got = down(d_a, (size_t) nq * MAXB), ref = down(d_b, (size_t) nq * MAXB);
             const bool same = std::memcmp(got.data(), ref.data(), got.size() * 4) == 0;
+            const uint64_t ref_hash = fnv(ref.data(), ref.size() * 4);
+            const bool frozen = ref_hash == c.frozen;
+            bool reversed = true;   // the window in reverse order: each row's scores as in the window
+            if (nq > 1) {
+                std::vector<float> qr(q.size());
+                std::vector<int32_t> sr(steps.size());
+                for (int i = 0; i < nq; ++i) {
+                    std::copy_n(q.data() + (size_t) i * IQ * ID, (size_t) IQ * ID, qr.data() + (size_t) (nq - 1 - i) * IQ * ID);
+                    std::copy_n(steps.data() + (size_t) i * k::kStepCount, k::kStepCount, sr.data() + (size_t) (nq - 1 - i) * k::kStepCount);
+                }
+                up(d_q, qr);
+                up(d_steps, sr);
+                fill(d_b, 0, (size_t) nq * MAXB * 4);
+                k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, nq, MAXB, S_, d_b, st, -1, true);
+                ck(cudaStreamSynchronize(st), "sync");
+                const auto rev = down(d_b, (size_t) nq * MAXB);
+                for (int i = 0; i < nq; ++i)
+                    reversed = reversed && std::memcmp(rev.data() + (size_t) (nq - 1 - i) * MAXB, got.data() + (size_t) i * MAXB, (size_t) MAXB * 4) == 0;
+                up(d_q, q);
+                up(d_steps, steps);
+            }
             // each row run alone: the same scores as in the window (not a one-cell row: alone, its selection is the
             // identity, and a call whose every selection is the identity writes no scores)
             bool alone = true;
@@ -196,20 +225,23 @@ int main(int argc, char** argv) {
                     max_rel = std::max(max_rel, std::fabs(g - sc) / std::max(1.0, std::fabs(sc)));
                 }
             }
-            const bool ok = same && alone && max_rel < 1e-5;
+            const bool ok = same && frozen && alone && reversed && max_rel < 1e-5;
             g_fail += !ok;
-            std::printf("scores %-28s vs reference: %s (hash %016llx / %016llx); alone: %s; vs CPU double: max |d| %.3g, max rel %.3g  %s\n",
-                        c.label, same ? "bitwise" : "DIFFERS", (unsigned long long) fnv(got.data(), got.size() * 4),
-                        (unsigned long long) fnv(ref.data(), ref.size() * 4), alone ? "same" : "DIFFERS", max_abs, max_rel,
-                        ok ? "ok" : "FAIL");
+            std::printf("scores %-28s vs reference: %s; reference hash %016llx vs frozen: %s; alone: %s; reversed: %s; "
+                        "vs CPU double: max |d| %.3g, max rel %.3g  %s\n",
+                        c.label, same ? "bitwise" : "DIFFERS", (unsigned long long) ref_hash, frozen ? "identical" : "DIFFERENT",
+                        alone ? "same" : "DIFFERS", reversed ? "same" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
         }
     }
 
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_);
     int32_t *d_ids = dalloc<int32_t>((size_t) MAXQ * cap), *d_ref = dalloc<int32_t>((size_t) MAXQ * cap),
-            *d_ids1 = dalloc<int32_t>((size_t) cap);
-    {   // the top-k on a capacity past the register kernel's reach: the decode dispatch against the reference top-k
-        int64_t same_n = 0, cpu_n = 0, alone_n = 0, total = 0;
+            *d_spl = dalloc<int32_t>((size_t) MAXQ * cap), *d_ids1 = dalloc<int32_t>((size_t) cap), *d_spl1 = dalloc<int32_t>((size_t) cap);
+    {   // the top-k on a capacity past the register kernel's reach: the decode dispatch and the split top-k against the
+        // reference top-k and a CPU selection; each row alone, and the window reversed through the split top-k
+        const uint64_t frozen = 0xecec054bc116e58eull;   // the reference selections' hash over every case
+        uint64_t ref_hash = 1469598103934665603ull;
+        int64_t same_n = 0, cpu_n = 0, alone_n = 0, split_n = 0, split_alone_n = 0, split_rev_n = 0, total = 0;
         for (int64_t capacity : {262144, 524288})
             for (int64_t ctx : {1500, 2051, 2052, 40001, 135168, 199999, 262143, 400002, 524287}) {
                 if (ctx > capacity) continue;
@@ -222,7 +254,7 @@ int main(int argc, char** argv) {
                             const int64_t n_kv = ctx - (nq - 1 - i);
                             set_step(&steps[(size_t) i * k::kStepCount], n_kv, k::qsa_selection_width(n_kv, S_));
                             for (int64_t b = 0; b < mb; ++b) {
-                                float v = std::fabs(nd(rng)) * 40.0f + 3.0f;
+                                float v = std::fabs(draw(rng)) * 40.0f + 3.0f;
                                 if (pat == 1) v = std::floor(v * 0.25f) * 4.0f;   // many ties at the threshold
                                 if (pat == 2) v = 17.0f;                          // all equal
                                 sc[(size_t) i * mb + b] = v;
@@ -233,36 +265,66 @@ int main(int argc, char** argv) {
                         up(d_steps, steps);
                         fill(d_ids, 0xff, (size_t) nq * cap * 4);
                         fill(d_ref, 0xee, (size_t) nq * cap * 4);
+                        fill(d_spl, 0xcc, (size_t) nq * cap * 4);
                         k::qsa_block_topk(d_a, d_steps, nq, mb, cap, S_, d_ids, st);
                         k::qsa_block_topk_ref(d_a, d_steps, nq, mb, cap, S_, d_ref, st);
+                        if (!k::qsa_block_topk_split(d_a, d_steps, nq, mb, cap, S_, d_spl, st)) { std::printf("split top-k declined\n"); return 1; }
                         ck(cudaStreamSynchronize(st), "sync");
-                        const auto h = down(d_ids, (size_t) nq * cap), r = down(d_ref, (size_t) nq * cap);
+                        const auto h = down(d_ids, (size_t) nq * cap), r = down(d_ref, (size_t) nq * cap), sp = down(d_spl, (size_t) nq * cap);
+                        std::vector<int32_t> rv;   // the split top-k on the window in reverse order
+                        if (nq > 1) {
+                            std::vector<float> scr(sc.size());
+                            std::vector<int32_t> str(steps.size());
+                            for (int i = 0; i < nq; ++i) {
+                                std::copy_n(sc.data() + (size_t) i * mb, (size_t) mb, scr.data() + (size_t) (nq - 1 - i) * mb);
+                                std::copy_n(steps.data() + (size_t) i * k::kStepCount, k::kStepCount, str.data() + (size_t) (nq - 1 - i) * k::kStepCount);
+                            }
+                            up(d_b, scr);
+                            up(d_steps, str);
+                            fill(d_spl, 0xcc, (size_t) nq * cap * 4);
+                            k::qsa_block_topk_split(d_b, d_steps, nq, mb, cap, S_, d_spl, st);
+                            ck(cudaStreamSynchronize(st), "sync");
+                            rv = down(d_spl, (size_t) nq * cap);
+                            up(d_steps, steps);
+                        }
                         for (int i = 0; i < nq; ++i) {
                             const int32_t* step = &steps[(size_t) i * k::kStepCount];
                             const int w = step[k::kStepWidth];
                             const auto cpu = cpu_cells(sc.data() + (size_t) i * mb, step);
                             ck(cudaMemcpy(d_step1, step, k::kStepCount * 4, cudaMemcpyHostToDevice), "step");
                             fill(d_ids1, 0xdd, (size_t) cap * 4);
+                            fill(d_spl1, 0xdd, (size_t) cap * 4);
                             k::qsa_block_topk(d_a + (size_t) i * mb, d_step1, 1, mb, cap, S_, d_ids1, st);
+                            k::qsa_block_topk_split(d_a + (size_t) i * mb, d_step1, 1, mb, cap, S_, d_spl1, st);
                             ck(cudaStreamSynchronize(st), "sync");
-                            const auto one = down(d_ids1, (size_t) w);
+                            const auto one = down(d_ids1, (size_t) w), one_sp = down(d_spl1, (size_t) w);
                             ++total;
                             const auto* hi = h.data() + (size_t) i * cap;
-                            same_n += std::equal(hi, hi + w, r.data() + (size_t) i * cap);
-                            cpu_n += (int64_t) cpu.size() == w && std::equal(hi, hi + w, cpu.data());
+                            const auto* ri = r.data() + (size_t) i * cap;
+                            const auto* si = sp.data() + (size_t) i * cap;
+                            ref_hash = fnv(ri, (size_t) w * 4, ref_hash);
+                            const bool cpu_same = (int64_t) cpu.size() == w && std::equal(ri, ri + w, cpu.data());
+                            same_n += std::equal(hi, hi + w, ri);
+                            cpu_n += cpu_same;
                             alone_n += std::equal(hi, hi + w, one.data());
+                            split_n += std::equal(si, si + w, ri) && cpu_same;
+                            split_alone_n += std::equal(si, si + w, one_sp.data());
+                            split_rev_n += nq == 1 || std::equal(si, si + w, rv.data() + (size_t) (nq - 1 - i) * cap);
                         }
                     }
             }
-        const bool ok = same_n == total && cpu_n == total && alone_n == total;
+        const bool ok = same_n == total && cpu_n == total && alone_n == total && split_n == total && split_alone_n == total &&
+                        split_rev_n == total && ref_hash == frozen;
         g_fail += !ok;
-        std::printf("top-k past the register reach: identical to reference %lld / %lld, to CPU %lld / %lld, alone %lld / %lld "
-                    "(2 capacities x 9 contexts x 6 windows x continuous, tied, equal)  %s\n",
-                    (long long) same_n, (long long) total, (long long) cpu_n, (long long) total, (long long) alone_n,
-                    (long long) total, ok ? "ok" : "FAIL");
+        std::printf("top-k past the register reach (2 capacities x 9 contexts x 6 windows x continuous, tied, equal), of %lld rows:\n"
+                    "  reference = CPU %lld; dispatch = reference %lld, alone %lld; split = reference %lld, alone %lld, reversed %lld;\n"
+                    "  reference hash %016llx vs frozen: %s  %s\n",
+                    (long long) total, (long long) cpu_n, (long long) same_n, (long long) alone_n, (long long) split_n,
+                    (long long) split_alone_n, (long long) split_rev_n, (unsigned long long) ref_hash,
+                    ref_hash == frozen ? "identical" : "DIFFERENT", ok ? "ok" : "FAIL");
     }
 
-    {   // a top-k output buffer whose first call is captured: the graph's selection is the reference's
+    {   // a split top-k output buffer whose first call is captured: the graph's selection is the reference's
         const int nq = 3;
         const int64_t mb = MAXB;
         std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
@@ -270,7 +332,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < nq; ++i) {
             const int64_t n_kv = 300001 + i;
             set_step(&steps[(size_t) i * k::kStepCount], n_kv, k::qsa_selection_width(n_kv, S_));
-            for (int64_t b = 0; b < mb; ++b) sc[(size_t) i * mb + b] = std::floor((std::fabs(nd(rng)) * 40.0f + 3.0f) * 0.25f) * 4.0f;
+            for (int64_t b = 0; b < mb; ++b) sc[(size_t) i * mb + b] = std::floor((std::fabs(draw(rng)) * 40.0f + 3.0f) * 0.25f) * 4.0f;
             if (n_kv % R != 0) sc[(size_t) i * mb + n_kv / R] += 1e9f;
         }
         up(d_a, sc);
@@ -280,7 +342,7 @@ int main(int argc, char** argv) {
         cudaGraph_t g = nullptr;
         cudaGraphExec_t ge = nullptr;
         ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "capture");
-        k::qsa_block_topk(d_a, d_steps, nq, mb, cap, S_, d_cap, st);
+        k::qsa_block_topk_split(d_a, d_steps, nq, mb, cap, S_, d_cap, st);
         ck(cudaStreamEndCapture(st, &g), "end capture");
         ck(cudaGraphInstantiate(&ge, g, 0), "instantiate");
         bool ok = true;
@@ -298,7 +360,7 @@ int main(int argc, char** argv) {
         cudaGraphExecDestroy(ge);
         cudaGraphDestroy(g);
         g_fail += !ok;
-        std::printf("top-k first call inside a capture, 3 replays: %s  %s\n", ok ? "identical to reference" : "DIFFERS", ok ? "ok" : "FAIL");
+        std::printf("split top-k first call inside a capture, 3 replays: %s  %s\n", ok ? "identical to reference" : "DIFFERS", ok ? "ok" : "FAIL");
     }
 
     {   // microbench at long contexts: the decode entry against the kernel it replaces (which decode reached with every block
@@ -306,7 +368,7 @@ int main(int argc, char** argv) {
         const size_t flush_n = 256u << 20;
         char* flush = dalloc<char>(flush_n);
         std::vector<float> q((size_t) MAXQ * IQ * ID);
-        for (auto& x : q) x = nd(rng);
+        for (auto& x : q) x = draw(rng);
         up(d_q, q);
         for (int64_t ctx : {262144, 524288})
             for (int nq : {1, 3, 8, 16}) {
