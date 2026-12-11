@@ -139,7 +139,8 @@ bool run() {
     std::printf("ablate batch: row bits independent of position and window width: %s\n", position_same ? "yes" : "FAIL");
     ok = ok && position_same;
 
-    // A call moves two K direction rows, one stream row read and one stream row write per row (plus the tap's write).
+    // A call moves K direction rows (each read once, into registers), one stream row read and one stream row write
+    // per row, plus the tap's write.
     for (const int rows : {1, 8}) {
         constexpr int reps = 200;
         cudaEvent_t t0{}, t1{};
@@ -151,7 +152,7 @@ bool run() {
         cudaEventSynchronize(t1);
         float ms = 0.f;
         cudaEventElapsedTime(&ms, t0, t1);
-        const double bytes = (double) rows * reps * (2 * K + 3) * E * 4;
+        const double bytes = (double) rows * reps * (K + 3) * E * 4;
         std::printf("ablate bench: rows=%d %.2f us/call, %.1f GB/s (dir read, stream read/write, tap write)\n",
                     rows, (double) ms * 1000.0 / reps, bytes / ((double) ms * 1e-3) / 1e9);
         cudaEventDestroy(t0);
