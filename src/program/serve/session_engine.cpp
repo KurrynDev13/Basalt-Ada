@@ -78,10 +78,11 @@ public:
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
-            // the bank steers every row the state holds: its contents and its quant pair join the identity, so a
-            // conversation saved under another bank, or under none, is never restored
+            // the bank steers every row the state holds: its whole contents and its quant pair join the identity, so
+            // a conversation saved under another bank, or under none, is never restored; the whole file is hashed,
+            // since the sampled helper leaves bytes between its windows unhashed in a large enough bank
             if (!o.ablate_file.empty())
-                text += " ablate " + std::to_string(basalt::core::conversation_store_hash_file(o.ablate_file, 2)) +
+                text += " ablate " + std::to_string(basalt::core::conversation_store_hash_file_full(o.ablate_file, 2)) +
                         " ablate_quant " + o.ablate_quant;
             const uint64_t identity = basalt::core::conversation_store_hash_file(
                 o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
