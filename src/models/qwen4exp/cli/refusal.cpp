@@ -42,8 +42,16 @@ bool load_refusal(const std::string& path, const basalt::core::ModelGeometry& g,
         int found = 0;
         for (const basalt::TensorInfo& t : f.tensors()) {
             if (t.name.rfind("direction.", 0) != 0) continue;
-            const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+            const char* num = t.name.c_str() + 10;
+            if (*num == '\0') { err = path + ": a tensor named 'direction.' carries no layer number"; return false; }
+            for (const char* p = num; *p != '\0'; ++p)   // the whole suffix is the layer number: 'direction.1junk' is no direction.1
+                if (*p < '0' || *p > '9') {
+                    err = path + ": '" + t.name + "' is not direction.<layer> with a whole layer number";
+                    return false;
+                }
+            const long l = std::strtol(num, nullptr, 10);
             if (l < 1 || l >= L) continue;   // layer 0 has no direction; past the model is ignored
+            if (have[(size_t) l]) { err = path + ": layer " + std::to_string(l) + " has two direction tensors"; return false; }
             if (t.type != 0 || t.elements() != (uint64_t) N) {
                 err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
                 return false;
@@ -85,7 +93,8 @@ bool load_refusal(const std::string& path, const basalt::core::ModelGeometry& g,
         }
         // project mode, unit scale: the cvec kernel computes h -= s (h . v) v with s = 1.0, the bank's projection
         if (!basalt::kernels::cvec_upload(dir, s, 0, 1, (int) (L - 1), N, g.hc, err)) return false;
-        summary = std::to_string(steered) + " layers steered (1.." + std::to_string(L - 1) + "), unit directions";
+        // INFO carries this as one word (its line splits on whitespace); the log line below is the description
+        summary = std::to_string(steered) + ":1-" + std::to_string(L - 1) + ":unit";
         basalt::log::info("basalt generate", "refusal direction: site=stream_moe layers=1..%lld steered=%d (unit directions)",
                           (long long) (L - 1), steered);
     } catch (const std::exception& e) {

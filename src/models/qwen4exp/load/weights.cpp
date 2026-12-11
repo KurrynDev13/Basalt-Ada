@@ -241,7 +241,6 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "refusal direction: %s", ae.c_str());
             return 2;
         }
-        basalt::log::info("basalt generate", "refusal direction: %s", ablate_summary.c_str());
     }
     if (!o.loop_path.empty()) {
         std::string le;
