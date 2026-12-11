@@ -204,7 +204,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     return used;
 }
 
-void slot_state_remap(SessionState& s) {
+bool slot_state_remap(SessionState& s, std::string& err) {
     // the state's ranges were backed again, zeroed; streamed/ring page tables live inside that arena and must be
     // reinitialized (mode 1: page_table/slot_block = -1; mode 2: block % n_slots).
     bool reset = false;
@@ -218,10 +218,18 @@ void slot_state_remap(SessionState& s) {
             reset = true;
         }
     }
-    if (reset) cudaStreamSynchronize(nullptr);
+    if (reset) {
+        const cudaError_t e = cudaStreamSynchronize(nullptr);
+        if (e != cudaSuccess) {
+            err = std::string("slot_state_remap: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    s.kv_remap_due = false;
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    return true;
 }
 
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream) {
