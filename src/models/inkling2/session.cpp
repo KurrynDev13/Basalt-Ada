@@ -1912,6 +1912,17 @@ private:
             }
             experts_finish(ec, mf, rows, k.stream);
         }
+        // The bank steers this visit's post-MoE stream, including the drafter's copy of it; unsteered visits launch nothing.
+        if (const AblateBank* bank = m_.ablate(); bank != nullptr && bank->steered[(size_t) vi]) {
+            AblateApply aa;
+            aa.out = out;
+            aa.tap = tap;
+            aa.dir = m_.ablate_dir(card);
+            aa.scale = bank->scale;
+            aa.k = bank->k;
+            aa.visit = vi;
+            ablate_apply(aa, rows, k.stream);
+        }
     }
 
     float* buf(Buf b) const { return role_[(int) b]; }
