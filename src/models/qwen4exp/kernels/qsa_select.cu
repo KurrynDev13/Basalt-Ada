@@ -14,6 +14,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <utility>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -1365,6 +1368,243 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", cudaGetErrorString(e)); std::exit(1); }
     return true;
 }
+// ---- the decode top-k of a few queries split over SP_P CTAs a query, for a device without thread-block clusters: the
+// CTAs of a query share block_topk_wide_kernel's four radix passes, its count pass and its ascending emit through one
+// SplitTopkQuery record a query in device memory, one launch per pass. block_topk_wide_kernel's selection rule (radix
+// threshold, ties to the lowest index) and emit order (ascending cells): identical ids.
+constexpr int SP_P = 8;                    // CTAs a query
+constexpr int SP_WARPS = 16;
+constexpr int SP_T = SP_WARPS * 32;
+
+struct SplitTopkQuery {
+    int hist[256];                         // the pass's digit histogram, summed over the query's CTAs; zero between passes
+    uint32_t prefix;                       // the threshold's digits chosen so far
+    int above;                             // cells above the prefix
+    int pad[2];
+    int warp_gt[SP_P * SP_WARPS];          // count pass: cells above / at the threshold, per (CTA, warp) in block order
+    int warp_eq[SP_P * SP_WARPS];
+};
+
+// CTA r's blocks [b0, b1) of a query's nb, and warp `warp`'s contiguous share [w0, w1) of them
+__device__ __forceinline__ void split_range(int64_t nb, int r, int warp, int64_t& b0, int64_t& b1, int64_t& w0, int64_t& w1) {
+    const int64_t per = (nb + SP_P - 1) / SP_P;
+    b0 = (int64_t) r * per;
+    b1 = b0 + per < nb ? b0 + per : nb;
+    const int64_t my_nb = b1 > b0 ? b1 - b0 : 0;
+    const int64_t wper = (my_nb + SP_T - 1) / SP_T;
+    w0 = b0 + (int64_t) warp * 32 * wper;
+    w1 = w0 + 32 * wper < b1 ? w0 + 32 * wper : b1;
+}
+
+// one radix pass, CTA r of query qi: the CTA's histogram of the digit at `shift` among the keys matching the prefix
+__device__ __forceinline__ void topk_split_hist_stage(int r, int qi, int* sh, const float* __restrict__ scores,
+                                                      const int32_t* __restrict__ steps, int64_t max_blocks, int shift,
+                                                      SplitTopkQuery* __restrict__ qs) {
+    const int32_t* st = steps + (int64_t) qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    if (n_kv <= width) return;
+    const int t = (int) threadIdx.x;
+    if (t < 256) sh[t] = 0;
+    __syncthreads();
+    int64_t b0, b1, w0, w1;
+    split_range(n_bid + 1, r, 0, b0, b1, w0, w1);
+    const float* sc = scores + (int64_t) qi * max_blocks;
+    const uint32_t prefix = shift == 24 ? 0u : qs[qi].prefix;
+    const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+    for (int64_t b = b0 + t; b < b1; b += SP_T) {
+        const int w = b < n_bid ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&sh[(k >> shift) & 255], w);
+    }
+    __syncthreads();
+    if (t < 256 && sh[t] != 0) atomicAdd(&qs[qi].hist[t], sh[t]);
+}
+
+__global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps,
+                                                               int64_t max_blocks, int shift, SplitTopkQuery* __restrict__ qs) {
+    __shared__ int sh[256];
+    topk_split_hist_stage((int) blockIdx.x, (int) blockIdx.y, sh, scores, steps, max_blocks, shift, qs);
+}
+
+// one radix pass, query qi: the digit from the summed histogram (choose_topk_digit), which it then zeroes for the next pass
+__device__ __forceinline__ void topk_split_digit_stage(int qi, int* h, int& s_digit, int& s_above, const int32_t* __restrict__ steps,
+                                                       int shift, SplitTopkQuery* __restrict__ qs) {
+    const int32_t* st = steps + (int64_t) qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], width = st[kStepWidth];
+    if (n_kv <= width) return;
+    const int t = (int) threadIdx.x;
+    h[t] = qs[qi].hist[t];
+    qs[qi].hist[t] = 0;
+    __syncthreads();
+    if (t < 32) choose_topk_digit(h, width, shift == 24 ? 0 : qs[qi].above, s_digit, s_above);
+    __syncthreads();
+    if (t == 0) {
+        qs[qi].prefix = (shift == 24 ? 0u : qs[qi].prefix) | ((uint32_t) s_digit << shift);
+        qs[qi].above = s_above;
+    }
+}
+
+__global__ void __launch_bounds__(256) topk_split_digit_kernel(const int32_t* __restrict__ steps, int shift,
+                                                               SplitTopkQuery* __restrict__ qs) {
+    __shared__ int h[256];
+    __shared__ int s_digit, s_above;
+    topk_split_digit_stage((int) blockIdx.x, h, s_digit, s_above, steps, shift, qs);
+}
+
+// count pass, CTA r of query qi: each warp's cells above and at the threshold
+__device__ __forceinline__ void topk_split_count_stage(int r, int qi, const float* __restrict__ scores,
+                                                       const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                       SplitTopkQuery* __restrict__ qs) {
+    const int32_t* st = steps + (int64_t) qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    if (n_kv <= width) return;
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
+    int64_t b0, b1, w0, w1;
+    split_range(n_bid + 1, r, warp, b0, b1, w0, w1);
+    const float* sc = scores + (int64_t) qi * max_blocks;
+    const uint32_t thr = qs[qi].prefix;
+    int gt = 0, eq = 0;
+    for (int64_t b = w0 + lane; b < w1; b += 32) {
+        const int w = b < n_bid ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) {
+        qs[qi].warp_gt[r * SP_WARPS + warp] = gt;
+        qs[qi].warp_eq[r * SP_WARPS + warp] = eq;
+    }
+}
+
+__global__ void __launch_bounds__(SP_T) topk_split_count_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps,
+                                                                int64_t max_blocks, SplitTopkQuery* __restrict__ qs) {
+    topk_split_count_stage((int) blockIdx.x, (int) blockIdx.y, scores, steps, max_blocks, qs);
+}
+
+// emit pass, CTA r of query qi: the selected cells of the CTA's blocks, ascending, at the offsets the warps before it leave
+__device__ __forceinline__ void topk_split_emit_stage(int r, int qi, int* s_sel, int* s_eq, const float* __restrict__ scores,
+                                                      const int32_t* __restrict__ steps, int64_t max_blocks, int64_t cap,
+                                                      int32_t* __restrict__ ids, const SplitTopkQuery* __restrict__ qs) {
+    const int32_t* st = steps + (int64_t) qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + (int64_t) qi * cap;
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (n_kv <= width) {
+        for (int64_t j = (int64_t) r * SP_T + t; j < n_kv; j += (int64_t) SP_P * SP_T) out[j] = (int32_t) j;
+        return;
+    }
+    const uint32_t thr = qs[qi].prefix;
+    const int eq_budget = (int) (width - qs[qi].above);   // cells equal to thr that fit, lowest index first
+    if (t == 0) {   // per warp of this CTA: the selected cells and the tied cells of every warp before it
+        int sb = 0, eb = 0;
+        const int base_w = r * SP_WARPS;
+        for (int idx = 0; idx < base_w + SP_WARPS; ++idx) {
+            const int g2 = qs[qi].warp_gt[idx], e2 = qs[qi].warp_eq[idx];
+            if (idx >= base_w) {
+                s_sel[idx - base_w] = sb;
+                s_eq[idx - base_w] = eb;
+            }
+            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+            sb += g2 + take;
+            eb += e2;
+        }
+    }
+    __syncthreads();
+    int64_t b0, b1, w0, w1;
+    split_range(n_bid + 1, r, warp, b0, b1, w0, w1);
+    const float* sc = scores + (int64_t) qi * max_blocks;
+    int run_sel = s_sel[warp], run_eq = s_eq[warp];
+    for (int64_t r0 = w0; r0 < w1; r0 += 32) {
+        const int64_t b = r0 + lane;
+        const int w = b < w1 ? (b < n_bid ? R : (int) (n_kv - n_bid * R)) : 0;
+        const uint32_t k = w ? order_key(sc[b]) : 0u;
+        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        int pe = my_eq;                    // tied cells up to and with this lane
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            if (lane >= o) pe += y;
+        }
+        const int left = eq_budget - (run_eq + pe - my_eq);
+        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+        const int my_sel = my_gt + take;
+        int ps = my_sel;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            if (lane >= o) ps += y;
+        }
+        int32_t* dst = out + run_sel + ps - my_sel;
+        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
+        run_eq += __shfl_sync(0xffffffffu, pe, 31);
+        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+    }
+}
+
+__global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps,
+                                                               int64_t max_blocks, int64_t cap, int32_t* __restrict__ ids,
+                                                               const SplitTopkQuery* __restrict__ qs) {
+    __shared__ int s_sel[SP_WARPS], s_eq[SP_WARPS];
+    topk_split_emit_stage((int) blockIdx.x, (int) blockIdx.y, s_sel, s_eq, scores, steps, max_blocks, cap, ids, qs);
+}
+
+// The records of one output buffer: a call and every call that writes the same `ids` are ordered by their caller, so
+// calls that share records never overlap. Allocated on a buffer's first call and zeroed on a stream of their own, waited
+// for before any pass reads them, so a first call inside a stream capture finds them zeroed as an eager one does.
+SplitTopkQuery* topk_split_records(int32_t* ids) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+    static std::mutex mu;
+    static std::map<std::pair<int, const void*>, SplitTopkQuery*> records;
+    std::lock_guard<std::mutex> lk(mu);
+    SplitTopkQuery*& slot = records[{dev, (const void*) ids}];
+    if (slot != nullptr) return slot;
+    const size_t bytes = (size_t) CL_MAXQ * sizeof(SplitTopkQuery);
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;   // allocation and zeroing stay outside any capture
+    cudaThreadExchangeStreamCaptureMode(&mode);
+    SplitTopkQuery* mem = nullptr;
+    cudaStream_t zs = nullptr;
+    cudaError_t e = cudaMalloc(&mem, bytes);
+    if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&zs, cudaStreamNonBlocking);
+    if (e == cudaSuccess) e = cudaMemsetAsync(mem, 0, bytes, zs);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(zs);
+    if (zs != nullptr) cudaStreamDestroy(zs);
+    cudaThreadExchangeStreamCaptureMode(&mode);
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (mem != nullptr) cudaFree(mem);
+        return nullptr;
+    }
+    slot = mem;
+    return slot;
+}
+
+bool topk_split_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                       const QsaShapes& s, int32_t* ids, void* stream) {
+    if (nq <= 0) return true;
+    if (nq > CL_MAXQ || s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || max_blocks <= 0) return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    SplitTopkQuery* qs = topk_split_records(ids);
+    if (qs == nullptr) return false;
+    const dim3 g(SP_P, (unsigned) nq);
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        topk_split_hist_kernel<<<g, SP_T, 0, st>>>(scores, steps, max_blocks, shift, qs);
+        topk_split_digit_kernel<<<(unsigned) nq, 256, 0, st>>>(steps, shift, qs);
+    }
+    topk_split_count_kernel<<<g, SP_T, 0, st>>>(scores, steps, max_blocks, qs);
+    topk_split_emit_kernel<<<g, SP_T, 0, st>>>(scores, steps, max_blocks, cap, ids, qs);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk split: %s", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
 }  // namespace
 
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -1386,6 +1626,8 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }
+    // a decode window past the register kernel's reach where the cluster launch is unavailable: the query split over CTAs
+    if (reach > fit && active_blocks <= 0 && nq <= CL_MAXQ && topk_split_launch(scores, steps, nq, max_blocks, cap, s, ids, stream)) return;
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         std::exit(1);
