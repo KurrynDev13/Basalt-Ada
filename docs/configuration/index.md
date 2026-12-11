@@ -235,9 +235,10 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 ## Refusal-direction bank
 
 An external GGUF of unit directions applied to the post-MoE residual stream after the FFN write, at the layers or
-visits the model's bank names: Qwen4-35B-A3B and Flash-Next at every layer but the first, Inkling 2 Mini only at the
-visits the bank steers. It changes the model's output; no bank is loaded unless the setting is given, and switching
-banks needs a restart.
+visits the model's bank names: Qwen4-35B-A3B and Flash-Next take layers 1 through the last as eligible, steering only
+the ones the bank carries a direction for (layer 0 carries none, and a zero row stays unsteered); Inkling 2 Mini
+steers only the visits the bank names. It changes the model's output; no bank is loaded unless the setting is given,
+and switching banks needs a restart.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
