@@ -47,7 +47,12 @@ public:
     basalt::model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
-    void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
+    void set_control_vector(bool on) override {
+        // a bank-only load (--ablate with no --control-vector*) never toggles per request: the refusal bank's
+        // switch is a config change and a restart, and the request's cvec key is the vector's, not the bank's
+        if (e_.o.cvec_files.empty()) return;
+        basalt::kernels::cvec_set_enabled(on);
+    }
     bool window_parts(basalt::core::WindowParts& p) const override { return e_.window_parts(p); }
     bool slot_logit_bias() const override { return e_.turns; }
 
