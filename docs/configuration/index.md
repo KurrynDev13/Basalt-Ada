@@ -243,13 +243,15 @@ and switching banks needs a restart.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `ablate` | engine | file | off | Inkling 2 Mini: a `controlvector` GGUF with a `directions` tensor at `site=stream_moe`, steering only the visits it names. Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), the same site and projection (`h <- h - (h.v) v`). |
-| `ablate-quant` | engine | quant name | required with `ablate` | Inkling 2 Mini only. The quant the bank was fitted on; the bank's `fitted_on` must name it. qwen4exp banks carry no fitted quant, so this flag does not exist there. |
+| `ablate-quant` | engine | quant name | required with `ablate` (Inkling 2 Mini only) | The quant the bank was fitted on; the bank's `fitted_on` must name it. qwen4exp banks carry no fitted quant, so this flag does not exist there. |
 
 For Flash-Next and Qwen4-35B-A3B, both served by the qwen4exp adapter, the engine validates the bank: `general.architecture`
-must be `controlvector`, the `controlvector.model_hint` (when present) must be `qwen4exp`, every `direction.<layer>` tensor
-must be F32 of the model's width, values must be finite, and each row is renormalized in float64 to a unit direction before
-upload. A layer the bank carries no direction for, and a zero row, stay unsteered; a malformed `direction.<layer>` name
-or two tensors for one layer are refused. An Inkling 2 `maya.ablate` bank is refused with a clear error.
+must be `controlvector`, the `controlvector.model_hint` (when present) must be `qwen4exp`, and every `direction.<layer>`
+name must carry a whole layer number, with at most one tensor per eligible layer. The value checks apply to the eligible
+layers — 1 through the last, the rows that are actually steered: every such tensor must be F32 of the model's width, its
+values must be finite, and each row is renormalized in float64 to a unit direction before upload. A tensor for layer 0 or
+a layer past the model is ignored; its values are never read. A layer the bank carries no direction for, and a zero row,
+stay unsteered. An Inkling 2 `maya.ablate` bank is refused with a clear error.
 
 Bank provenance: the Inkling 2 Mini bank is Project Maya's `maya.ablate` direction set; the Flash-Next bank is Huihui's
 abliterated direction bank; the Qwen4-35B-A3B bank is derived from `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`.
