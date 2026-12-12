@@ -109,6 +109,9 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
         std::string ke;
         if (!kv_fit_side(kv_side(k), u, slot_cells(u, positions), ke, true, need)) {
             const bool short_now = kv_short;
+            // a side grown from zero may keep its cells after a failed rollback: its remap stays due
+            for (int j = 0; j < k; ++j)
+                if (fresh[(size_t) j]) stage_state((size_t) j, b).kv_remap_due = true;
             // all-or-rollback: the sides before k give back the cells they took
             for (int j = 0; j < k; ++j) {
                 if (before[(size_t) j] < 0) continue;
