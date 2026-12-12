@@ -4,6 +4,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
@@ -126,6 +127,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
     }
+    else if (a == "--ablate") o.ablate_file = args.next("--ablate");
     else if (a == "--loop") o.loop_path = args.next("--loop");
     else if (a == "--loop-depth") o.loop_depth = std::atoi(args.next("--loop-depth"));
     else if (a == "--loopcd-omega") o.loopcd_omega = std::strtof(args.next("--loopcd-omega"), nullptr);
@@ -170,6 +172,19 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (!o.ablate_file.empty()) {
+        uint64_t bytes = 0;
+        if (!basalt::platform::file_size(o.ablate_file, bytes) || bytes == 0) {
+            basalt::log::error("basalt generate", "--ablate %s: cannot read the bank file", o.ablate_file.c_str());
+            return 2;
+        }
+        // the bank rides the control vector's tables (kernels/cvec.hpp), and a second load replaces the first:
+        // one set of direction tables serves the residual stream, so the two never load together
+        if (!o.cvec_files.empty()) {
+            basalt::log::error("basalt generate", "--ablate and --control-vector cannot be given together: the bank and the vector share one set of direction tables; pick one");
+            return 2;
+        }
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;

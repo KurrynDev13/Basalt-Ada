@@ -377,6 +377,18 @@ struct MoeFinish {
     Segments seg;                      ///< a batch window's: each segment's ring (m_ring)
 };
 
+/// Project each row of the post-MoE stream away from the K unit directions of one visit:
+/// y -= scale * (y . r_k) r_k, k in order. `tap` holds the same rows for the drafter when set.
+struct AblateApply {
+    float* out = nullptr;
+    float* tap = nullptr;             ///< set: the projected rows also here
+    const float* dir = nullptr;       ///< [visits][K][kWidth], unit rows, zero for unsteered visits
+    float scale = 1.f;
+    int k = 0;
+    int visit = 0;
+};
+void ablate_apply(const AblateApply& a, int rows, void* stream);
+
 // ---- experts (kernels/experts.cu) ----------------------------------------------------------------------------------------
 //
 // A visit's routed experts on tensor cores: gate/up with the SwiGLU, then down, whose blocks also run the finish
