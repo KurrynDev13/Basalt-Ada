@@ -659,9 +659,11 @@ a.tot { color: inherit; text-decoration: none; }
 .sidle span { font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); }
 
 /* large-viewport readability: the layout is designed for <=1600px at fixed px sizes,
-   so scale the whole document up on big monitors instead of restyling every rule.
-   vh units ignore zoom, so body height is divided by the factor to stay in-viewport.
-   Tune the factors to taste; media queries see the real (unzoomed) viewport. */
-@media (min-width: 2000px) { html { zoom: 1.25; } body { height: calc(100vh / 1.25); } }
-@media (min-width: 2560px) { html { zoom: 1.5; } body { height: calc(100vh / 1.5); } }
-@media (min-width: 3400px) { html { zoom: 1.85; } body { height: calc(100vh / 1.85); } }
+   so the document is scaled with zoom on big monitors. vh units ignore zoom,
+   so body dimensions are divided by the factor to stay in-viewport. */
+@media (min-width: 2000px) { html { zoom: 1.25; } body { min-height: calc(100vh / 1.25); } }
+@media (min-width: 2560px) { html { zoom: 1.5; } body { min-height: calc(100vh / 1.5); } }
+@media (min-width: 3400px) { html { zoom: 1.85; } body { min-height: calc(100vh / 1.85); } }
+@media (min-width: 2000px) and (min-height: 761px) { body { height: calc(100vh / 1.25); } }
+@media (min-width: 2560px) and (min-height: 761px) { body { height: calc(100vh / 1.5); } }
+@media (min-width: 3400px) and (min-height: 761px) { body { height: calc(100vh / 1.85); } }
