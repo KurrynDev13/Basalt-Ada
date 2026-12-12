@@ -251,7 +251,9 @@ name must carry a whole layer number, with at most one tensor per eligible layer
 layers — 1 through the last, the rows that are actually steered: every such tensor must be F32 of the model's width, its
 values must be finite, and each row is renormalized in float64 to a unit direction before upload. A tensor for layer 0 or
 a layer past the model is ignored; its values are never read. A layer the bank carries no direction for, and a zero row,
-stay unsteered. An Inkling 2 `maya.ablate` bank is refused with a clear error.
+stay unsteered. A bank is refused unless at least one eligible row is nonzero: no tensor for a layer in 1 to the last,
+or every eligible row zero, fails to load with a clear error rather than steering nothing. An Inkling 2 `maya.ablate`
+bank is refused with a clear error.
 
 Bank provenance: the Inkling 2 Mini bank is Project Maya's `maya.ablate` direction set; the Flash-Next bank is Huihui's
 abliterated direction bank; the Qwen4-35B-A3B bank is derived from `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`.
