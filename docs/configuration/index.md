@@ -267,3 +267,29 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+
+## Refusal-direction bank
+
+An external GGUF of unit directions applied to the post-MoE residual stream after the FFN write, at the layers the
+model's bank names: Flash-Next and Qwen4-35B-A3B take layers 1 through the last as eligible, steering only the ones the
+bank carries a direction for (layer 0 carries none, and a zero row stays unsteered). It changes the model's output; no
+bank is loaded unless the setting is given, and switching banks needs a restart.
+
+<!-- flag rows: engine -->
+| Setting | Where | Type, values | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `ablate` | engine | file | off | Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`). |
+
+For Flash-Next and Qwen4-35B-A3B, both served by the qwen4exp adapter, the engine validates the bank:
+`general.architecture` must be `controlvector`, the `controlvector.model_hint` (when present) must be `qwen4exp`, and
+every `direction.<layer>` name must carry a whole layer number, with at most one tensor per eligible layer. The value
+checks apply to the eligible layers — 1 through the last, the rows that are actually steered: every such tensor must be
+F32 of the model's width, its values must be finite, and each row is renormalized in float64 to a unit direction before
+upload. A tensor for layer 0 or a layer past the model is ignored; its values are never read. A layer the bank carries
+no direction for, and a zero row, stay unsteered. A bank is refused unless at least one eligible row is nonzero: no
+tensor for a layer in 1 to the last, or every eligible row zero, fails to load with a clear error rather than steering
+nothing. An Inkling 2 `maya.ablate` bank is refused with a clear error (its format is a separate bank, read by the
+Inkling 2 loader).
+
+Bank provenance: the Flash-Next bank is Huihui's abliterated direction bank; the Qwen4-35B-A3B bank is derived from
+`alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`. Each bank keeps its own license.
