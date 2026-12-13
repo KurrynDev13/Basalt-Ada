@@ -35,7 +35,8 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
 /// qsa_block_scores for a 256-wide indexer head (Qwen4-MoE): the same scores, a lane holding eight dimensions; qsa_block_scores
 /// and qsa_block_scores_seg call it for that geometry.
 void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           bool skip_identity = false);   ///< as qsa_block_scores
 
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
@@ -75,6 +76,11 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 /// thread-block clusters, or a capacity of more than 65,535 blocks a CTA (16-bit counts between the CTAs). Capturable.
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                             const QsaShapes& s, int32_t* ids, void* stream);
+/// The same ids with a query's blocks split over 8 CTAs that share its radix passes through a per-query record in device
+/// memory, one launch a pass. qsa_block_topk takes it for a decode window past the register kernel's reach where the
+/// cluster launch is unavailable. False (nothing launched) for more than 16 queries or another geometry. Capturable.
+bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                          const QsaShapes& s, int32_t* ids, void* stream);
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and
 /// The same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

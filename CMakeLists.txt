@@ -2005,6 +2005,12 @@ add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity
 target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_scores_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_scores_parity COMMAND qsa_scores_parity 20)
+# the decode indexer at a 256-wide indexer head: the window scorer bitwise against the reference kernel and a CPU
+# reference, the top-k past the register kernel's reach identical to the reference top-k and a CPU selection
+add_executable(qsa_wide_parity tests/models/qwen4exp/kernels/qsa_wide_parity.cpp)
+target_include_directories(qsa_wide_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_wide_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_wide_parity COMMAND qsa_wide_parity 20)
 endif()
 add_executable(dequant_f16_parity tests/kernels/dequant_f16_parity.cpp)
 target_include_directories(dequant_f16_parity PRIVATE ${_gpu_include_directories})
