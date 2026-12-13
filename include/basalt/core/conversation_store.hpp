@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -248,7 +249,8 @@ uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed);
 uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed);
 /// `seed` hashed on with a file's size and every one of its bytes, in fixed-size chunks: an identity must not miss
 /// a byte of what it names (a bank, whose contents steer the state the identity guards), so this hashes the whole
-/// file where conversation_store_hash_file only samples it.
-uint64_t conversation_store_hash_file_full(const std::string& path, uint64_t seed);
+/// file where conversation_store_hash_file only samples it. A file whose size cannot be read, opened, or read to
+/// its end has no identity: the result is empty rather than a hash of the part that was read.
+std::optional<uint64_t> conversation_store_hash_file_full(const std::string& path, uint64_t seed);
 
 }  // namespace basalt::core

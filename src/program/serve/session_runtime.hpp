@@ -30,6 +30,7 @@
 #include <cerrno>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <thread>
 
