@@ -22,7 +22,8 @@ inside. Every stage and its quality cost: [precision](../precision/qwen4-35b-a3b
 Other sources convert with `convert.py --checkpoint`: RadixArk's NVFP4 checkpoint
 ([RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), calibrated expert scales) keeps its expert codes
 and scales, and Qwen's FP8 checkpoint ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), block FP8 experts)
-is dequantized and rounded to NVFP4 once.
+is dequantized and rounded to NVFP4 once. Packs that keep the sparse-attention key and value projections at BF16, such as ISTA's
+GSQ-RCO builds, are read through the BF16 GEMV; the converter needs no requantization of those tensors.
 
 EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published: [model file](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack), [precision](../precision/exl3.md).
 

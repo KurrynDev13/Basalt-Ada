@@ -12,6 +12,8 @@ Packs on [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt)
 - `UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XS`, `UD-IQ3_XXS`, `UD-IQ4_XS`, `UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL` and `Q8_0`: Unsloth's GGUF types.
 - Unsloth's `UD-IQ1_S` GGUF converts as shipped (70.4 GB). One of its layers has IQ2_S gate and IQ2_XXS up rows; every layer runs
   the same fast kernels as the other UD packs.
+- Packs that keep the sparse-attention key and value projections at BF16, such as ISTA's GSQ-RCO builds, are read through the BF16
+  GEMV. The converter needs no requantization of those tensors.
 
 EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published: [model file](../model-file/qwen38-flash-next.md#flash-next-exl3-pack), [precision](../precision/exl3.md).
 
