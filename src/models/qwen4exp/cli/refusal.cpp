@@ -42,14 +42,14 @@ bool load_refusal(const std::string& path, const basalt::core::ModelGeometry& g,
         int found = 0;
         for (const basalt::TensorInfo& t : f.tensors()) {
             if (t.name.rfind("direction.", 0) != 0) continue;
-            const char* num = t.name.c_str() + 10;
-            if (*num == '\0') { err = path + ": a tensor named 'direction.' carries no layer number"; return false; }
-            for (const char* p = num; *p != '\0'; ++p)   // the whole suffix is the layer number: 'direction.1junk' is no direction.1
-                if (*p < '0' || *p > '9') {
+            if (t.name.size() == 10) { err = path + ": a tensor named 'direction.' carries no layer number"; return false; }
+            // the whole suffix is the layer number, past any embedded NUL the name may carry: 'direction.1\0junk' is no direction.1
+            for (size_t i = 10; i < t.name.size(); ++i)
+                if (t.name[i] < '0' || t.name[i] > '9') {
                     err = path + ": '" + t.name + "' is not direction.<layer> with a whole layer number";
                     return false;
                 }
-            const long l = std::strtol(num, nullptr, 10);
+            const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);   // every suffix character is a digit, so no NUL cuts it short
             if (l < 1 || l >= L) continue;   // layer 0 has no direction; past the model is ignored
             if (have[(size_t) l]) { err = path + ": layer " + std::to_string(l) + " has two direction tensors"; return false; }
             if (t.type != 0 || t.elements() != (uint64_t) N) {
@@ -62,7 +62,13 @@ bool load_refusal(const std::string& path, const basalt::core::ModelGeometry& g,
                 err = path + ": " + t.name + " data past the end of the file";
                 return false;
             }
-            const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
+            const uint8_t* data = f.tensor_data(t);
+            // reading floats through a misaligned pointer is undefined behavior, and a malformed offset can leave one
+            if ((reinterpret_cast<uintptr_t>(data) & (alignof(float) - 1)) != 0) {
+                err = path + ": " + t.name + " data is not aligned to a float";
+                return false;
+            }
+            const float* src = reinterpret_cast<const float*>(data);
             for (int64_t j = 0; j < N; ++j) {
                 if (!std::isfinite(src[j])) {
                     err = path + ": " + t.name + " holds a non-finite value";
