@@ -143,6 +143,19 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         };
         o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
         o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
+        // a projection a pack keeps as a BF16 matrix (ISTA's GSQ-RCO quants keep the QSA K and V there): the prompt
+        // path reads it through its BF16 product, which needs the FP32 product buffer bound
+        const basalt::core::Json* tensors = model_file.meta().get("tensors");
+        if (tensors != nullptr && tensors->is_object()) {
+            for (const auto& [name, entry] : tensors->members) {
+                const basalt::core::Json* type = entry.get("type");
+                if (type != nullptr && type->is_string() && type->s == "BF16" &&
+                    basalt::core::NativeDense::projection_name(name)) {
+                    o.bf16_dense = true;
+                    break;
+                }
+            }
+        }
         basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
