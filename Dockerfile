@@ -45,7 +45,7 @@ WORKDIR /opt/basalt
 COPY . /opt/basalt/
 
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} -DBASALT_MODELS="${BASALT_MODELS}" \
-    && cmake --build build -j4 \
+    && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir -r requirements.txt
 
