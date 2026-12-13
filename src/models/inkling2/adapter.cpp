@@ -7,7 +7,9 @@
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/program/options.hpp"
+#include "models/inkling2/cli/ablate.hpp"
 #include "models/inkling2/dflash2.hpp"   // DSPARK HOOK
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/meta.hpp"
@@ -58,16 +60,34 @@ public:
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
 
     // --kv: attention caches as fp16 (default), fp8, scaled int8 or nvfp4; --spec, --draft-log: drafter windows
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
-        if (row.id != model::Flag::draft_vocab) return false;
-        dflash2_vocab_file() = value.text;   // DSPARK HOOK
-        return true;
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        switch (row.id) {
+        case model::Flag::draft_vocab: dflash2_vocab_file() = value.text; return true;   // DSPARK HOOK
+        case model::Flag::ablate: o.ablate_file = value.text; return true;
+        case model::Flag::ablate_quant: o.ablate_quant = value.text; return true;
+        default: return false;
+        }
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8" && o.kv != "nvfp4") {
             basalt::log::error("basalt inkling2", "--kv %s: the attention caches are fp16 (the default), fp8, int8 or nvfp4", o.kv.c_str());
             return 2;
+        }
+        if (o.ablate_file.empty() != o.ablate_quant.empty()) {
+            basalt::log::error("basalt inkling2", "--ablate and --ablate-quant must be given together");
+            return 2;
+        }
+        if (!o.ablate_file.empty()) {
+            uint64_t bytes = 0;
+            if (!basalt::platform::file_size(o.ablate_file, bytes) || bytes == 0) {
+                basalt::log::error("basalt inkling2", "--ablate %s: cannot read the bank file", o.ablate_file.c_str());
+                return 2;
+            }
+            if (!ablate_quant_known(o.ablate_quant)) {
+                basalt::log::error("basalt inkling2", "--ablate-quant %s: unknown quant", o.ablate_quant.c_str());
+                return 2;
+            }
         }
         dspark_finish_flags(o);   // DSPARK HOOK
         return std::nullopt;
