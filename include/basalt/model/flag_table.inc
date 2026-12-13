@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 0f181b983734ded09c29a6883857a32a8030abb58c4675ee179f54d4cf538079
+// table sha256 8cbd90c1679317e2a341ea443daf10f1e887431df96a6e2455d2c07ca152fc54
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -9,7 +9,8 @@
 //   min_models  the models on which a value under `min` is raised to it
 //   choices     the values a Choice takes, `|` between them; error: the text of another value, under `area`
 // BASALT_FLAG_SHORT(short, id): a second spelling.  BASALT_FLAG_COMMAND(id, name): read before any model opens.
-BASALT_FLAG(ablate, "--ablate", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(ablate, "--ablate", String, false, false, 0x21, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(ablate_quant, "--ablate-quant", String, false, false, 0x20, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_decay, "--adapt-decay", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_every, "--adapt-every", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_swaps, "--adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
