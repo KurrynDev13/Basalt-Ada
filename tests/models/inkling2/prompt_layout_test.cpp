@@ -56,6 +56,10 @@ int main() {
                 Bufs b;
                 prompt_detail::carve(c, b, g, chunk, tap);
                 check(c.at == counted(g, chunk, tap), "the counted and based carves agree");
+                // the token planes (a4x, inside xq) end at or before the next allocation (gu): the sizing rule the
+                // fix protects, checked on the pointers rather than by the carve's own throw
+                const size_t a4x_bytes = fp4::token_bytes((int64_t) chunk, 2 * (int64_t) g.n_embd);
+                check((uint8_t*) b.a4x + a4x_bytes <= (uint8_t*) b.gu, "the token planes end at or before the next allocation");
             }
         }
     } catch (const std::exception& e) {
