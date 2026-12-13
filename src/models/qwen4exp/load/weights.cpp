@@ -230,7 +230,6 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "refusal direction: %s", ae.c_str());
             return 2;
         }
-        basalt::log::info("basalt generate", "refusal direction: %s", ablate_summary.c_str());
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
