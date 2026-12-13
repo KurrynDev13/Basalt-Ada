@@ -2840,6 +2840,12 @@ if(BUILD_TESTING)
 endif()
 if(BASALT_MODEL_QWEN4EXP)
 if(BUILD_TESTING)
+  # the prompt path's product against a resident BF16 projection (a pack's QSA K/V) against bf16_w rounded and a
+  # double-precision CPU product, rows bitwise at any chunk width
+  add_executable(prefill_bf16_proj_test tests/models/qwen4exp/prefill/prefill_bf16_proj_test.cpp)
+  target_link_libraries(prefill_bf16_proj_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_bf16_proj_test COMMAND prefill_bf16_proj_test --no-bench)
+  set_tests_properties(prefill_bf16_proj_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the hc up product fused with the mix against cuBLAS + gr_mix_r (bitwise) and a double-precision reference
   add_executable(prefill_hc_up_mix_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_test.cpp)
   target_link_libraries(prefill_hc_up_mix_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
