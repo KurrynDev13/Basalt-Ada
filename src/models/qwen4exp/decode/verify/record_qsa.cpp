@@ -37,8 +37,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                     *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                     *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-    if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
-        !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
+    if (!native_of(wq, v.name("attn_q.weight"), err) || !native_or_bf16_of(wk, v.name("attn_k.weight"), err) ||
+        !native_or_bf16_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
         return false;
     auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
         native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, cs);
@@ -135,8 +135,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         if (kv_after_q) cudaStreamWaitEvent(v_.qs_[1], v_.qev_[0], 0);
         {
             PdlScope pz(pdl, true);
-            dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
-                       n, v_.qs_[1]);
+            if (!dense_proj_weight(32, *wv, v_.xq_, v_.mixed_, v_.vcur_, (int) N, (int) (NKV * HD), n, v_.qs_[1],
+                                   v.name("attn_v.weight"), err)) return false;
         }
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
         {
@@ -166,8 +166,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         if (kv_after_q) cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
         {
             PdlScope pz(pdl, true);
-            dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
-                       n, v_.qs_[0]);
+            if (!dense_proj_weight(32, *wk, v_.xq_, v_.mixed_, v_.kcur_, (int) N, (int) (NKV * HD), n, v_.qs_[0],
+                                   v.name("attn_k.weight"), err)) return false;
         }
         cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
         {
@@ -203,8 +203,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(cur_step, 7);
-        dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
-        dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
+        if (!dense_proj_weight(32, *wk, v_.xq_, v_.mixed_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs,
+                               v.name("attn_k.weight"), err)) return false;
+        if (!dense_proj_weight(32, *wv, v_.xq_, v_.mixed_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs,
+                               v.name("attn_v.weight"), err)) return false;
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);

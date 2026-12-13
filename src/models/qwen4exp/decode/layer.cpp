@@ -132,7 +132,33 @@ if (w.has_offset || p.offset != nullptr) {            err = name + ": an S2 form
 // this pack apart from `ffn_down_shexp` is Q2_0, whose attributes happen to be S2's, but Q5_0 and Q5_K are both 8-bit
 // with bias -16 and differ only in `has_offset`, and IQ4_NL and IQ4_XS differ in NOTHING the S-form carries.  The
 // kind therefore comes from the manifest's `source_type`, through the index.
-if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}}
+if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}
+
+// A QSA projection in either engine form: native GGUF blocks through `gemv_quantized`, or a resident BF16
+// matrix through the BF16 GEMV the indexer and router already use.  A BF16 tensor has no S-form or planes, so
+// the quantized path cannot be built for it.
+bool project_qsa(const WeightRef& w, const std::string& name, const float* x_f32, const uint8_t* x80,
+                 const uint8_t* xq8k, float* y, int64_t n_in, int64_t n_out, void* stream, std::string& err,
+                 bool x_q8_1_ready = false) {
+    if (w.native_data == nullptr && w.kind == WeightKind::Bf16InF32) {
+        if (x_f32 == nullptr || !w.data || !stream || n_in != w.ne0 || n_out != w.ne1) {
+            err = name + ": BF16 projection requires matching FP32 input";
+            return false;
+        }
+        try {
+            project_bf16(x_f32, (const uint16_t*) w.data, y, n_in, n_out, stream);
+        } catch (const std::exception& error) {
+            err = name + ": " + error.what();
+            return false;
+        }
+        return true;
+    }
+    basalt::kernels::SForm f;
+    Planes p;
+    if (!sform_of(w, f, name, err)) return false;
+    if (!plane_ptrs(w, name, p, err)) return false;
+    return gemv_quantized(w, p, f, x80, xq8k, y, n_in, n_out, name, stream, err, x_f32, x_q8_1_ready);
+}}
 // namespace
 namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_hybrid = false, g_kv_k8v5 = false; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
@@ -1244,8 +1270,11 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 // THE TWO BF16 PROJECTIONS: the arena holds them re-rounded to 2 B/elem, which is what `bf16_gemv` wants.  Reading one
 // as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
-// ---- 1. the three activation formats, once each
-if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+// ---- 1. the canonical activation images, once each, for the projections that read them: a native form takes the
+// FP32 rows and a BF16 matrix its own, so a layer whose k, v and q are native or BF16 quantizes nothing.
+if ((!w_attnk->native_data && w_attnk->kind != WeightKind::Bf16InF32) ||
+    (!w_attnv->native_data && w_attnv->kind != WeightKind::Bf16InF32) ||
+    (!w_attnq->native_data && w_attnq->kind != WeightKind::Bf16InF32)) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }
@@ -1268,12 +1297,13 @@ if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
 // ---- 3. the indexer's RAW key: appended before any norm, pooled later once per block
 project_bf16(x, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, stream);
 // ---- 4. K and V, in Q8_K, then norm and rotate K only
-SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;    if (!sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;    if (!plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
-// k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
-// artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
-// and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
-if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
-    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
+SForm f_o, f_q;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_o, p_q;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
+// k and v, in whichever engine form the pack carries them: native GGUF blocks or a resident BF16 matrix.
+// The pack decides per tensor, as it does in `gdn_layer`.
+if (!project_qsa(*w_attnk, v.name("attn_k.weight"), x, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd,
+                       g.n_head_kv * g.head_dim, stream, err)) return false;
+    if (!project_qsa(*w_attnv, v.name("attn_v.weight"), x, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd,
+                       g.n_head_kv * g.head_dim, stream, err, w_attnk->native_data && w_attnv->native_data)) return false;
     dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
 // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
