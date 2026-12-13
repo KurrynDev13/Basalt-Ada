@@ -54,6 +54,8 @@ struct CommonOptions {
     int peer_reserve_mib = model::flag_default::peer_reserve_mib;
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
+    /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
+    std::string ablate_file;
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)
