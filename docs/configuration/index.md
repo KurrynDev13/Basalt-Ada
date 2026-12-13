@@ -288,8 +288,7 @@ F32 of the model's width, its values must be finite, and each row is renormalize
 upload. A tensor for layer 0 or a layer past the model is ignored; its values are never read. A layer the bank carries
 no direction for, and a zero row, stay unsteered. A bank is refused unless at least one eligible row is nonzero: no
 tensor for a layer in 1 to the last, or every eligible row zero, fails to load with a clear error rather than steering
-nothing. An Inkling 2 `maya.ablate` bank is refused with a clear error (its format is a separate bank, read by the
-Inkling 2 loader).
+nothing. An Inkling 2 `maya.ablate` bank is refused with a clear error (its format is a separate bank).
 
 Bank provenance: the Flash-Next bank is Huihui's abliterated direction bank; the Qwen4-35B-A3B bank is derived from
 `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`. Each bank keeps its own license.
