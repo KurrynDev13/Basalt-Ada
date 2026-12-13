@@ -510,6 +510,10 @@ std::optional<uint64_t> conversation_store_hash_file_full(const std::string& pat
         off += n;
     }
     basalt::platform::close_fd(fd);
+    // The extent must not have changed under the read: a file that grew leaves its suffix unhashed, and an identity
+    // of the old extent alone names a file that is no longer there.
+    uint64_t after = 0;
+    if (!basalt::platform::file_size(path, after) || after != size) return std::nullopt;
     return h;
 }
 
