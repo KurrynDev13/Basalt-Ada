@@ -399,6 +399,12 @@ if(BUILD_TESTING)
   target_link_libraries(inkling2_checkpoint_round_trip PRIVATE model_inkling2 ${_gpu_runtime_target})
   basalt_gpu_test(NAME inkling2_checkpoint_round_trip COMMAND inkling2_checkpoint_round_trip)
   set_tests_properties(inkling2_checkpoint_round_trip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # the prompt path's chunk carve at the model's geometry: the FP4 planes fit xq and xq stays clear of the normed rows
+  # at both chunk sizes; host-side arithmetic, no GPU needed
+  add_executable(inkling2_prompt_layout_test tests/models/inkling2/prompt_layout_test.cpp)
+  target_include_directories(inkling2_prompt_layout_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(inkling2_prompt_layout_test PRIVATE model_inkling2 ${_gpu_runtime_target})
+  basalt_cpu_test(NAME inkling2_prompt_layout_test COMMAND inkling2_prompt_layout_test)
 endif()
 endif()
 
