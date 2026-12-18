@@ -99,7 +99,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 }
 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err, uint64_t fingerprint) {
     if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
         err = "write_expert_profile: the model's layout does not fit the format";
         return false;
@@ -128,7 +128,8 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     // the format is little-endian: so is every machine this engine runs on
     bool ok = std::fwrite(hdr, 4, 5, f) == 5 &&
               (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
-              std::fwrite(table.data(), 4, table.size(), f) == table.size();
+              std::fwrite(table.data(), 4, table.size(), f) == table.size() &&
+              (!fingerprint || std::fwrite(&fingerprint, sizeof fingerprint, 1, f) == 1);
     ok = (std::fclose(f) == 0) && ok;
     std::error_code ec;
     if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))

@@ -73,6 +73,13 @@ int main() {
     check(!basalt::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(basalt::core::read_expert_profile(basalt::core::FileRange(path), L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
+    constexpr uint64_t fingerprint = 0x6219fa47cde25613ull;
+    uint64_t saved = 0;
+    check(basalt::core::write_expert_profile(path, L, E, r, err, fingerprint), "saved with a routing fingerprint");
+    const basalt::core::FileRange tagged(path);
+    check(basalt::core::read_expert_profile(tagged, L, E, back, slots, err) && back == r, "the tagged ranking loads");
+    check(basalt::core::read_range_at(tagged, want.size(), &saved, sizeof saved, err) && saved == fingerprint,
+          "the fingerprint follows the table");
     std::filesystem::remove_all(dir);
     if (fails == 0) std::puts("expert_profile_save_test: OK");
     return fails == 0 ? 0 : 1;

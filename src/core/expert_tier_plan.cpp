@@ -398,7 +398,7 @@ bool ExpertTier::lend(uint64_t bytes) {
     if (!partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    if (!budget(free_b, total_b, why)) return false;
     if (free_b >= bytes + free_floor_) return true;
     const uint64_t miss = bytes + free_floor_ - free_b;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
@@ -448,7 +448,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_bytes()) {   // a bounded lend: map the tail again
         uint64_t free_b = 0, total_b = 0;
         std::string why;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
+        if (!budget(free_b, total_b, why)) {
             err = s_.name + ": cannot query the free device memory: " + why;
             return false;
         }
@@ -470,7 +470,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     if (lent_per_layer_ == 0 && per_layer_ > 0 && per_layer_ < planned_per_layer_) {
         uint64_t free_b = 0, total_b = 0;
         std::string why;
-        if (core::device_memory(-1, free_b, total_b, why)) {
+        if (budget(free_b, total_b, why)) {
             const uint64_t scratch_b = (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_;
             const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes() + scratch_b;
             const int64_t could = tiered_copies
@@ -486,7 +486,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     const int64_t want = std::max(lent_per_layer_, planned_per_layer_);
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
+    if (!budget(free_b, total_b, why)) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
@@ -513,7 +513,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
 bool ExpertTier::plan_ext(std::string& err) {
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
+    if (!budget(free_b, total_b, why)) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
@@ -543,7 +543,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     lend_all();
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
+    if (!budget(free_b, total_b, why)) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
@@ -553,7 +553,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
             : core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
         if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
         if (n >= 1) planned_per_layer_ = n;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
+        if (!budget(free_b, total_b, why)) {
             err = s_.name + ": cannot query the free device memory: " + why;
             return false;
         }

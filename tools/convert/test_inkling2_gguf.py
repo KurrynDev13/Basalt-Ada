@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "tools" / "convert"))
 from gguf_reader import GGUFFile  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+import gguf_rows as R  # noqa: E402
 import inkling2_gguf as IG  # noqa: E402
 import model_sections as S  # noqa: E402
 from test_checkpoint import needs_regex  # noqa: E402
@@ -33,7 +34,7 @@ _FP16_FIELDS = {"Q5_K": (0, 2), "Q6_K": (208,), "IQ4_XS": (0,)}
 
 def _random_blocks(rng: np.random.RandomState, type_name: str, n_values: int) -> bytes:
     """Random blocks of a quantized type; their scale fields finite where the type is dequantized by the test."""
-    block_elems, block_bytes = IG.BLOCK_GEOMETRY[type_name]
+    block_elems, block_bytes = R.BLOCK_GEOMETRY[type_name]
     b = rng.randint(0, 256, size=(n_values // block_elems, block_bytes)).astype(np.uint8)
     for off in _FP16_FIELDS.get(type_name, ()):
         d = (rng.rand(b.shape[0]) * 2e-3 + 1e-4).astype(np.float16)
@@ -102,7 +103,7 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16") -> No
         if fmt == "F32":
             gw.add_raw(name, shape, "F32", arr.tobytes())
         elif fmt == "BF16":
-            gw.add_raw(name, shape, "BF16", IG._f32_to_bf16(arr).tobytes())
+            gw.add_raw(name, shape, "BF16", R.f32_to_bf16(arr).tobytes())
         elif fmt == "Q8_0":
             gw.add_raw(name, shape, "Q8_0", S.q8_0(arr.reshape(-1, shape[0])))
         elif fmt == "Q4_K" and mode == "Q4_K":
@@ -237,8 +238,8 @@ class Inkling2GgufTest(unittest.TestCase):
             for l, (gt, dt) in enumerate(MIXED_EXPERTS):
                 gu, dn = src_raw(f"blk.{l}.ffn_gate_up_exps.weight"), src_raw(f"blk.{l}.ffn_down_exps.weight")
                 gu_eb, dn_eb = len(gu) // n_expert, len(dn) // n_expert
-                self.assertEqual(gu_eb, 2 * inter * IG._row_bytes(gt, hidden))
-                self.assertEqual(dn_eb, hidden * IG._row_bytes(dt, inter))
+                self.assertEqual(gu_eb, 2 * inter * R.row_bytes(gt, hidden))
+                self.assertEqual(dn_eb, hidden * R.row_bytes(dt, inter))
                 for e in range(n_expert):
                     want += gu[e * gu_eb:(e + 1) * gu_eb] + dn[e * dn_eb:(e + 1) * dn_eb]
                 ids = {"IQ1_S": 19, "Q2_0": 42, "IQ3_S": 21, "IQ4_NL": 20}
@@ -257,8 +258,8 @@ class Inkling2GgufTest(unittest.TestCase):
                 return packed[t["offset"]:t["offset"] + t["bytes"]]
 
             def deq(raw: bytes, type_name: str) -> np.ndarray:
-                return IG.ggufq.dequantize(np.frombuffer(raw, dtype=np.uint8),
-                                           IG.ggufq.GGMLQuantizationType[type_name]).reshape(-1)
+                return R.ggufq.dequantize(np.frombuffer(raw, dtype=np.uint8),
+                                           R.ggufq.GGMLQuantizationType[type_name]).reshape(-1)
 
             for l in range(2):
                 for suffix, st in MIXED_DENSE.items():
@@ -268,7 +269,7 @@ class Inkling2GgufTest(unittest.TestCase):
                     if st == "Q8_0":
                         self.assertEqual(pack_raw(dst), raw, dst)
                         continue
-                    ref = deq(raw, st) if st != "BF16" else IG._read_f32(str(src), g.data_start + by_name[
+                    ref = deq(raw, st) if st != "BF16" else R.read_f32(str(src), g.data_start + by_name[
                         f"blk.{l}.{suffix}"].offset, len(raw), "BF16")
                     got = deq(pack_raw(dst), "Q8_0")
                     self.assertTrue(np.isfinite(ref).all(), dst)
@@ -281,7 +282,7 @@ class Inkling2GgufTest(unittest.TestCase):
             self.assertEqual(tensors["output.weight"]["type"], "BF16")
             self.assertEqual(tensors["output.weight"]["shape"], [hidden, 12])
             ref = deq(src_raw("output.weight"), MIXED_OUTPUT)[:hidden * 12]
-            self.assertEqual(pack_raw("output.weight"), IG._f32_to_bf16(ref).tobytes())
+            self.assertEqual(pack_raw("output.weight"), R.f32_to_bf16(ref).tobytes())
 
     def test_unsupported_quant_refused(self):
         with tempfile.TemporaryDirectory() as d:

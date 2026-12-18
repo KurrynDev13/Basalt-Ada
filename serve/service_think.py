@@ -24,19 +24,40 @@ def phase_sampling(sampling, thinking: bool, in_thinking: bool):
 
 
 class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token repeated, or code blocks piling up."""
+    """Watch one reasoning block for repeated tokens, repeated passages and code blocks piling up."""
 
     def __init__(self):
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
+        self.block_n = 0                         # only compare tokens inside the current reasoning block
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
 
     def token(self, t, reasoning: bool) -> None:
         """One generated token, read while the parser is (or is not) inside the thinking."""
         if reasoning:
+            self.block_n += 1
             self.run_n = self.run_n + 1 if t == self.run_id else 1
             self.run_id = t
         else:
-            self.run_n = 0
+            self.block_n = self.run_n = 0
+
+    def repetition(self, ids: list[int], limit: int, max_period: int) -> str:
+        """Require at least three exact copies spanning at least the configured token count."""
+        if not limit or self.block_n < limit:
+            return ""
+        if self.run_n >= limit:
+            return f"repeated one token {self.run_n} times"
+        if not max_period:
+            return ""
+        # Reuse the reply's ids. A nonconstant cycle must be longer than the trailing run.
+        # Check the last token of each copy before comparing the whole periodic suffix.
+        last = ids[-1]
+        for period in range(self.run_n + 1, min(max_period, self.block_n // 3) + 1):
+            if ids[-1 - period] != last or ids[-1 - 2 * period] != last:
+                continue
+            span = max(limit, 3 * period)
+            if ids[-span:-period] == ids[period - span:]:
+                return f"repeated a {period}-token sequence over {span} tokens"
+        return ""
 
     def stagnated(self, piece: str, reasoning: bool, max_codeblocks: int) -> str:
         """Why the thinking has stalled on code blocks ("" when it has not) after this piece of text."""
@@ -90,7 +111,7 @@ class ServiceThink:
         return max_new, cap, budget, budget_ready
 
     def _continuation(self, *, ended_thinking, wrap, resumed, quoted, force, room_left, parser, tail, n, thought,
-                      thinking_n, looped, asked, reopened, loop_reason, run_n, marker):
+                      thinking_n, asked, reopened, loop_reason, marker):
         """The token ids a pass that stopped early goes on with: the thinking closed (the turn ended in it, the budget
         or a loop or answer now wrapped it up), nothing (the pass stopped at a split tag or character), a quoted
         marker, or the forced call's opening. The next prompt extends this one, so the engine keeps its prefix.
@@ -110,7 +131,7 @@ class ServiceThink:
                 return extra, close_n, force, "stop"
             print("[server] the model ended while thinking, closing it for an answer", flush=True)
         elif wrap:
-            close = self.dialect.reasoning_close if looped or asked else \
+            close = self.dialect.reasoning_close if loop_reason or asked else \
                 (self.dialect.reasoning_wrap_up or self.dialect.reasoning_close)
 
             def closing(text):
@@ -128,8 +149,8 @@ class ServiceThink:
                 return extra, close_n, force, "room"        # no room to answer: "length"
             if asked:
                 print(f"[server] answer now: closing the thinking after {thinking_n} tokens", flush=True)
-            elif looped:
-                print(f"[server] thinking {loop_reason or f'repeated one token {run_n} times'}, ending it", flush=True)
+            elif loop_reason:
+                print(f"[server] thinking {loop_reason}, ending it", flush=True)
             elif reopened:
                 print(f"[server] thinking reopened after {thinking_n} tokens with no answer or call, closing it and forcing a call", flush=True)
             else:

@@ -142,6 +142,10 @@ generated token.
 
 - **Single-token loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
   (`thinking-loop-tokens`, `0` turns it off). Only the thinking is watched. `finish_reason` stays honest.
+- **Mistral 5 Nano:** the same setting also catches an exact sequence of 2 to 512 tokens repeated at least
+  three times in a row across at least `thinking-loop-tokens` tokens in one thinking block. The server closes
+  the block and lets the model answer or call a tool. It leaves answer text and tool arguments alone.
+  Set `thinking-loop-tokens` to `0` to disable both token checks.
 - **Repeated code-block drafts:** `thinking-max-codeblocks` (default `0`, off; e.g. `6` to `8`) closes the thinking once it completes
   that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
   the thinking state.

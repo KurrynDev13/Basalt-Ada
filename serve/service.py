@@ -130,8 +130,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         emb = getattr(self.embeddings, "path", None)
         # identity token: only a DONE line replaces engine.last, so a request without one records no stale figures
         engine_last0 = getattr(self.engine, "last", None)
-        counted_last = engine_last0                     # the `last` whose windows are in st: a pass without a DONE adds none
-        timed_last = engine_last0                       # the `last` whose decode time is in st
+        counted_last = engine_last0                     # a pass without a new DONE adds nothing
         path = getattr(self.request_ctx, "path", None)   # the API path serving this request
         # parallel requests keep their own status and rate window; otherwise self.status / self.rate
         par = bool(getattr(self.engine, "batch", 0))
@@ -251,7 +250,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 prompt_n = len(prompt)
                             return max_new - n_pass0 == ctx_now - CTX_SLACK - prompt_n
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
-                        looped = False                  # the wrap is for a repeated token or code-block limit, not the budget
                         loop_reason = ""                # human-readable reason for the loop/stagnation wrap log line
                         reopened = False                # the wrap is for a second thinking block: write a forced call
                         asked = False                   # the wrap is the client's answer now
@@ -339,12 +337,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     break
                                 think_stagnated = watch.stagnated(piece, parser.state == "reasoning",
                                                                   self.thinking_max_codeblocks)
-                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
-                                        and parser.state == "reasoning" and not parser.buf and not detok.pending()):
-                                    wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
-                                    watch.reset_fences()
-                                    break
+                                if parser.state == "reasoning" and not parser.buf and not detok.pending():
+                                    loop_reason = think_stagnated or watch.repetition(
+                                        raw_ids, self.thinking_loop_tokens, self.dialect.reasoning_loop_period)
+                                    if loop_reason:
+                                        wrap = True
+                                        watch.reset_fences()
+                                        break
                                 if reopen_force:
                                     if any(ev.kind in ("tool_start", "tool_call")
                                            or (ev.kind == "content" and (ev.text or "").strip()) for ev in evs):
@@ -432,7 +431,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             self.engine, pass_last0, cap, max_new, n, len(seg),
                             rest_of_ctx=rest_of_ctx, drained=drained,
                         )
-                        counted_last, timed_last = self._count_pass(st, run_last, counted_last, timed_last, n - n_pass0)
+                        counted_last = self._count_pass(st, run_last, counted_last, n - n_pass0)
                         if isinstance(run_last, dict) and run_last is not engine_last0 and run_last.get("finish") in ("error", "room"):
                             finish = "error"          # the engine ended the request itself
                             if run_last.get("finish") == "room":
@@ -509,8 +508,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         extra, close_n, force, stop = self._continuation(
                             ended_thinking=ended_thinking, wrap=wrap, resumed=resumed, quoted=quoted, force=force,
                             room_left=room_left, parser=parser, tail=tail, n=n, thought=thought, thinking_n=thinking_n,
-                            looped=looped, asked=asked, reopened=reopened, loop_reason=loop_reason, run_n=watch.run_n,
-                            marker=marker)
+                            asked=asked, reopened=reopened, loop_reason=loop_reason, marker=marker)
                         if stop == "stop":
                             finish = "stop"
                             break

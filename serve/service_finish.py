@@ -18,7 +18,7 @@ class ServiceFinish:
             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                       generated=0, started=time.time(), first_token=None, tool=None, tail="",
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
-                      window_tokens=None,
+                      window_tokens=None, pass_counts={},
                       max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                       api="anthropic" if path == "/v1/messages" else "openai",
                       model=getattr(self.request_ctx, "model", None) or self.model)
@@ -28,23 +28,27 @@ class ServiceFinish:
             self.last_request_at = time.time()
             rate.clear()                    # drop the previous request's samples
 
-    def _count_pass(self, st, run_last, counted_last, timed_last, pass_tokens):
-        """Add one engine pass's windows and decode time to the request's status; the `last` records counted so far."""
+    def _count_pass(self, st, run_last, counted_last, pass_tokens):
+        """Accumulate each DONE once, including the passes before a thinking cutoff."""
         with self.status_lock:
             st["run_windows"] = st["run_tokens"] = 0
-            if isinstance(run_last, dict) and run_last is not counted_last and run_last.get("windows"):
+            if not isinstance(run_last, dict) or run_last is counted_last:
+                return counted_last
+            counts = st["pass_counts"]
+            for key in ("drafts_accepted", "drafts_offered", "hits", "lookups", "offloaded", "file_reads"):
+                if run_last.get(key) is not None:
+                    counts[key] = counts.get(key, 0) + run_last[key]
+            if run_last.get("windows"):
                 # the pass's windows as the engine counted them over all its runs (solo and slot)
                 st["windows"] = (st.get("windows") or 0) + run_last["windows"]
                 st["window_tokens"] = (st.get("window_tokens") or 0) + pass_tokens
-                counted_last = run_last
-            if isinstance(run_last, dict) and run_last is not timed_last and run_last.get("decode_ms"):
+            if run_last.get("decode_ms"):
                 # a request that took several passes (a thinking budget closed, answer now) decoded in all
                 # of them: its rate is every pass's tokens over every pass's time, not the last pass's
                 st["decode_ms"] = (st.get("decode_ms") or 0.0) + float(run_last["decode_ms"])
                 st["decoded"] = (st.get("decoded") or 0) + int(run_last.get("generated") or 0)
                 st["passes"] = (st.get("passes") or 0) + 1
-                timed_last = run_last
-        return counted_last, timed_last
+        return run_last
 
     def _settle_request(self, st, par, path, *, ids, n, finish, cancel, engine_last0, before, reused0, prompt_ms0,
                         arrived, admitted, kv_refused, cut_thinking, raw_ids):
@@ -57,6 +61,7 @@ class ServiceFinish:
                 # same object as before: no DONE arrived
                 last = dict(getattr(self.engine, "last", {}) or {}) \
                     if getattr(self.engine, "last", None) is not engine_last0 else {}
+                last.update(st["pass_counts"])
                 if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
                     last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
                 timings = self._finish_request(

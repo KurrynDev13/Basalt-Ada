@@ -1,6 +1,23 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-ada-lockup-dark.png"><img src="assets/basalt-ada-lockup-light.png" alt="Basalt-Ada" width="460"></picture></p>
 
-**Basalt-Ada** is the NVIDIA Ada Lovelace (`sm_89`) fork of [Basalt](https://github.com/jesdga95/basalt), rebased on upstream v0.8.0 and later changes. It is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs on an NVIDIA Ada Lovelace GPU (`sm_89`, RTX 40-series) on Linux and Windows x64, with what does not fit in VRAM (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs (including `-DPEER_AMPERE=ON` for `sm_86` peer expert tiers). The server speaks the OpenAI and Anthropic APIs.
+**Basalt-Ada** is the NVIDIA Ada Lovelace (`sm_89`) fork of [Basalt](https://github.com/jesdga95/basalt), rebased on upstream v0.8.0 and later changes. It is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash** and [**Mistral 5 Nano Preview**](docs/models/mistral5.md). It runs on an NVIDIA Ada Lovelace GPU (`sm_89`, RTX 40-series) on Linux and Windows x64, with what does not fit in VRAM (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs (including `-DPEER_AMPERE=ON` for `sm_86` peer expert tiers). The server speaks the OpenAI and Anthropic APIs.
+
+## Mistral 5 Nano Preview on Ada
+
+**NemoChonk Nano 95B-A7B Preview** is available from source on
+[`mistral5-ada-gguf`](https://github.com/KurrynDev13/Basalt-Ada/tree/mistral5-ada-gguf).
+The [v0.8.0-ada.2 archives](https://github.com/KurrynDev13/Basalt-Ada/releases/tag/v0.8.0-ada.2)
+predate this support. The engine still reports `v0.8.0`. Check the branch when building.
+
+| Input | Coverage on this branch |
+| --- | --- |
+| AtomicChat Uncensored GGUF `IQ2_S` | Converted and run on Windows with one 12 GiB Ada GPU, including text, MTP drafting and images |
+| AtomicChat GGUF `IQ1_S`, `IQ2_XXS`, `IQ2_M`, `Q3_K_M`, `Q4_K_M`, `MXFP4_MOE` | Converter coverage with synthetic expert rows. Full packs remain unverified |
+| Original Mistral 5 Nano Preview checkpoint | Consolidated safetensors conversion to an MXFP4 pack. Full pack remains unverified here |
+
+[Build the preview and convert the model](docs/models/mistral5.md#build-the-ada-preview).
+The server reads a `.basalt` pack. For GGUF, supply the matching tokenizer, settings and draft weights during conversion.
+Vision also needs the original image weights. Nano supports FP8 and INT8 KV storage.
 
 <p align="center"><img src="docs/img/frontend.gif" alt="The Basalt-Ada web UI while a reply streams" width="720"></p>
 

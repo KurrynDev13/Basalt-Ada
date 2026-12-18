@@ -84,6 +84,21 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
     return reserve.copies + vram_floor + (uint64_t) std::max(spec.top_k, 1) * one_each;
 }
 
+bool ExpertTier::budget(uint64_t& free_bytes, uint64_t& total, std::string& why) const {
+    if (!s_.runtime_budget || !platform::gpu_memory_pages() || current_device_integrated())
+        return core::device_memory(-1, free_bytes, total, why);
+    size_t available = 0, bytes = 0;
+    const cudaError_t e = gpu_mem_info_after_reserve(free_floor_, &available, &bytes);
+    if (e != cudaSuccess) {
+        why = cudaGetErrorString(e);
+        return false;
+    }
+    // The slot and loan policies subtract the floor themselves.
+    free_bytes = available + free_floor_;
+    total = bytes;
+    return true;
+}
+
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = s_.gpus.cards.empty() ? 0 : s_.gpus.cards[0].device;
@@ -121,7 +136,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     } early_guard_release{early_vram_guard};
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
+    free_floor_ = (uint64_t) s_.vram_reserve_mib << 20;
+    if (!budget(free_b, total_b, why)) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
@@ -234,7 +250,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
     uint64_t avail = available();
-    if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
+    if (unified && s_.host.open && budget(free_b, total_b, why)) {
         main_homes = std::min(main_homes, main_homes_in(free_b));
         copies = std::min(copies, copies_in(free_b));
         if (cap_per_layer_ >= 0) {
@@ -320,7 +336,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         avail = available();
-        if (unified && core::device_memory(-1, free_b, total_b, why)) {
+        if (unified && budget(free_b, total_b, why)) {
             main_homes = std::min(main_homes, main_homes_in(free_b));
             if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
         }
@@ -500,6 +516,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         f.gate_softcap = el.gate_softcap;
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
+        if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
         fmt_.push_back(f);
     }
     // v8: a layer whose experts have types of their own gets one format per expert; a uniform model keeps this empty.
@@ -522,6 +539,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 f.gate_softcap = el.gate_softcap;
                 f.up_softcap = el.up_softcap;
                 f.gelu = el.gelu;
+                if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
                 fmt_at_[(size_t) l * (size_t) n_expert_ + (size_t) e] = f;
             }
         }
