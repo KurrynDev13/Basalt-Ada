@@ -309,6 +309,14 @@ bool Mistral5Model::shared_init(std::string& err) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (skip_counts_) {
+        unsigned long long c[3] = {};
+        if (cudaMemcpy(c, skip_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess && c[0] > 0)
+            basalt::log::info("basalt mistral5",
+                              "route-tail-skip %d: %llu of %llu routed entries off the card dropped (%.1f%%); %.1f%% of all %llu entries",
+                              m_.route_tail_skip(), c[2], c[1], c[1] ? 100.0 * (double) c[2] / (double) c[1] : 0.0,
+                              100.0 * (double) c[2] / (double) c[0], c[0]);
+    }
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
@@ -374,6 +382,15 @@ bool Session::init(std::string& err) {
         bool k = true;
         return alloc(bytes, k);
     });
+    if (m_.route_tail_skip() > 0) {   // device counters of --route-tail-skip, logged when the session ends
+        bool k = true;
+        skip_counts_ = (unsigned long long*) alloc(3 * sizeof(unsigned long long), k);
+        if (!k) {
+            err = "out of device memory for the route-tail-skip counters";
+            return false;
+        }
+        cudaMemset(skip_counts_, 0, 3 * sizeof(unsigned long long));
+    }
     prompt_ = &m_.prompt();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";

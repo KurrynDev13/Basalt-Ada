@@ -4,6 +4,7 @@
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/route_flags.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
@@ -14,6 +15,7 @@
 
 namespace basalt::models::mistral5 {
 namespace {
+constexpr int kRoutedPerToken = 10;   // the release's routed experts per token: the bare --route-tail-skip is one fewer
 
 // The release's Tekken expression: the cased letter runs without contractions, the digits in groups of three from the
 // run's end (program/tokenizer/pretok_cased.hpp).
@@ -78,6 +80,8 @@ public:
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
+        // --route-tail-skip R: 1 to k-1 of the k experts a token routes to; the model checks R against the pack's k
+        if (const auto code = model::finish_route_flags(o, kRoutedPerToken, 0.0f, "basalt mistral5")) return code;
         return std::nullopt;
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.

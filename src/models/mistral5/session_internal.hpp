@@ -289,6 +289,7 @@ private:
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
+    unsigned long long* skip_counts_ = nullptr;   // device: --route-tail-skip entries, those off the card, those dropped
     bool stale_ = false;
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;

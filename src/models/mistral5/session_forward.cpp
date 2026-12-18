@@ -278,6 +278,9 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
+    if (rows <= kRows && ring && m_.route_tail_skip() > 0 && m_.experts()->off_card())   // --route-tail-skip: lossy
+        route_tail_skip_tab(w.ids, w.rw, m_.experts()->tab(mw.layer), rows * k, k, m_.route_tail_skip(), g_.n_expert,
+                            skip_counts_, stream_);
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);
 }
