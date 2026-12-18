@@ -1080,13 +1080,35 @@ void test_route_tail_skip() {
     std::vector<float> w = rnd(n, 0.f, 1.f, 22);
     for (int i = 0; i < n; ++i) ids[i] = (int32_t) (i % k + (i / k % 3) * k);
     std::vector<unsigned long long> tab(n_expert, 0);
-    int32_t* d_ids = dev(ids);
-    float* d_w = dev(w);
+    int32_t *d_ids = dev(ids), *d_ids0 = dev(ids);
+    float *d_w = dev(w), *d_w0 = dev(w);
     unsigned long long* d_tab = dev(tab);
-    std::printf("bench route_tail_skip_tab %d entries: %.2f us\n", n,
-                time_us([&] { route_tail_skip_tab(d_ids, d_w, d_tab, n, k, 4, n_expert, nullptr, nullptr); }, 200));
+    // a call drops entries, so each timed call starts from the window as routed, restored outside the timed span
+    cudaEvent_t t0, t1;
+    cudaEventCreate(&t0);
+    cudaEventCreate(&t1);
+    double total_ms = 0;
+    const int reps = 200;
+    route_tail_skip_tab(d_ids, d_w, d_tab, n, k, 4, n_expert, nullptr, nullptr);
+    for (int r = 0; r < reps; ++r) {
+        cudaMemcpy(d_ids, d_ids0, n * sizeof(int32_t), cudaMemcpyDeviceToDevice);
+        cudaMemcpy(d_w, d_w0, n * sizeof(float), cudaMemcpyDeviceToDevice);
+        cudaDeviceSynchronize();
+        cudaEventRecord(t0, nullptr);
+        route_tail_skip_tab(d_ids, d_w, d_tab, n, k, 4, n_expert, nullptr, nullptr);
+        cudaEventRecord(t1, nullptr);
+        cudaEventSynchronize(t1);
+        float ms = 0;
+        cudaEventElapsedTime(&ms, t0, t1);
+        total_ms += ms;
+    }
+    std::printf("bench route_tail_skip_tab %d entries: %.2f us\n", n, total_ms * 1000.0 / reps);
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
     cudaFree(d_ids);
+    cudaFree(d_ids0);
     cudaFree(d_w);
+    cudaFree(d_w0);
     cudaFree(d_tab);
 }
 
