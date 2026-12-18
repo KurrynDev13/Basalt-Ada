@@ -53,7 +53,15 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// relu2 and the q8_1 codes of y in `yq` (the bits of basalt::kernels::native_quantize_q8_1 of y); n a multiple of 32.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
+/// --route-tail-skip in a decode window (basalt/kernels/route_lossy.hpp has the rule): an entry whose expert is off the card
+/// (`tab[e] == 0`) and that every entry naming that expert ranks `rank` or lower by router weight in its token (0-based, of
+/// k) gets id -1 and weight 0; the other weights are kept. rank outside 1..k-1, or more than kMoePairs entries, leaves the
+/// window as it is. counts (device, optional): [0] entries, [1] entries off the card, [2] entries dropped (added to).
+void route_tail_skip_tab(int32_t* ids, float* weights, const unsigned long long* tab, int n_entries, int k, int rank,
+                         int n_expert, unsigned long long* counts, void* stream);
+
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
+/// An entry of weight 0 (dropped by route_tail_skip_tab) adds nothing, whatever its row holds.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
 /// y = a + b over n values.

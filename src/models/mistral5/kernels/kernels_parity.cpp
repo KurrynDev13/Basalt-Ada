@@ -6,6 +6,7 @@
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
+//   5. --route-tail-skip: route_tail_skip_tab over a decode window, and latent_combine past a dropped entry
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -236,6 +237,37 @@ void test_residual() {
         for (int i = 0; i < L; ++i) lc[(size_t) r * L + i] *= nm[i] / std::sqrt(ss / L + eps);
     }
     expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_combine");
+
+    // an entry of weight 0 (one route_tail_skip_tab dropped) adds nothing, whatever its row holds: here NaN, in both the
+    // register columns and the loop past them, and a row of which every entry is dropped
+    for (const auto& [K3, L3] : {std::pair<int, int>{10, 768}, {10, 1280}, {16, 1024}, {3, 1000}}) {
+        auto e3 = rnd((size_t) R * K3 * L3, -1, 1, 14), w3 = rnd((size_t) R * K3, 0.1f, 1, 15), n3 = rnd(L3, 0.5f, 1.5f, 16);
+        for (int r = 0; r < R; ++r)
+            for (int j = 0; j < K3; ++j)
+                if (r == 0 || (r + j) % 3 == 0) {
+                    w3[(size_t) r * K3 + j] = 0.f;
+                    for (int i = 0; i < L3; ++i) e3[((size_t) r * K3 + j) * L3 + i] = std::nanf("");
+                }
+        float *d_e3 = dev(e3), *d_w3 = dev(w3), *d_n3 = dev(n3), *d_o3 = zeros<float>((size_t) R * L3);
+        latent_combine(d_e3, d_w3, R, K3, L3, d_n3, eps, d_o3, nullptr);
+        std::vector<double> ref((size_t) R * L3);
+        for (int r = 0; r < R; ++r) {
+            double ss = 0;
+            for (int i = 0; i < L3; ++i) {
+                double v = 0;
+                for (int j = 0; j < K3; ++j)
+                    if (w3[(size_t) r * K3 + j] != 0.f) v += (double) w3[(size_t) r * K3 + j] * e3[((size_t) r * K3 + j) * L3 + i];
+                ref[(size_t) r * L3 + i] = v;
+                ss += v * v;
+            }
+            for (int i = 0; i < L3; ++i) ref[(size_t) r * L3 + i] *= n3[i] / std::sqrt(ss / L3 + eps);
+        }
+        expect(rel_err(host(d_o3, ref.size()), ref, 1e-2) < 1e-4, "latent_combine with dropped entries");
+        cudaFree(d_e3);
+        cudaFree(d_w3);
+        cudaFree(d_n3);
+        cudaFree(d_o3);
+    }
 
     // mtp_concat
     auto he = rnd((size_t) R * W, -1, 1, 11), hh = rnd((size_t) R * W, -3, 3, 12);
@@ -947,6 +979,117 @@ void test_head_screen() {
 }
 
 
+
+// ---- 5. --route-tail-skip over a decode window -------------------------------------------------------------------------------
+
+// route_tail_skip_tab against the rule written out on the host: an entry whose expert is off the card (tab[e] == 0) is
+// dropped (id -1, weight 0) when every entry of the window naming that expert ranks R or lower by weight in its token
+// (the heavier first, a tie to the lower slot); the others are untouched. The counts are the entries, those off the card
+// and those dropped. The weights tie on purpose and a small expert pool repeats experts across the rows.
+void test_route_tail_skip() {
+    const int n_expert = 40, k = 10;
+    std::mt19937 g(21);
+    int dropped = 0, kept_off = 0;
+    for (const int rows : {1, 4, 16}) {
+        for (const int R : {1, 2, 4, 6, 9}) {
+            const int n = rows * k;
+            std::vector<int32_t> ids(n);
+            std::vector<float> w(n);
+            for (int r = 0; r < rows; ++r) {
+                std::vector<int32_t> pool(n_expert);
+                std::iota(pool.begin(), pool.end(), 0);
+                std::shuffle(pool.begin(), pool.end(), g);
+                for (int j = 0; j < k; ++j) {
+                    ids[(size_t) r * k + j] = pool[j];
+                    w[(size_t) r * k + j] = (float) (g() % 6 + 1) / 8.f;
+                }
+            }
+            std::vector<unsigned long long> tab(n_expert);
+            for (auto& t : tab) t = (g() % 2) * 0x1000ull;
+
+            std::vector<uint8_t> tail(n);
+            for (int i = 0; i < n; ++i) {
+                const int base = i - i % k;
+                int rank = 0;
+                for (int j = 0; j < k; ++j) rank += w[base + j] > w[i] || (w[base + j] == w[i] && base + j < i);
+                tail[i] = rank >= R;
+            }
+            std::vector<int32_t> want_ids = ids;
+            std::vector<float> want_w = w;
+            unsigned long long want_c[3] = {(unsigned long long) n, 0, 0};
+            for (int i = 0; i < n; ++i) {
+                const bool off = tab[ids[i]] == 0;
+                bool drop = off;
+                for (int j = 0; drop && j < n; ++j) drop = ids[j] != ids[i] || tail[j];
+                want_c[1] += off;
+                want_c[2] += drop;
+                if (drop) want_ids[i] = -1, want_w[i] = 0.f;
+                dropped += drop;
+                kept_off += off && !drop;
+            }
+
+            int32_t* d_ids = dev(ids);
+            float* d_w = dev(w);
+            unsigned long long *d_tab = dev(tab), *d_c = zeros<unsigned long long>(3);
+            route_tail_skip_tab(d_ids, d_w, d_tab, n, k, R, n_expert, d_c, nullptr);
+            const auto got_c = host(d_c, 3);
+            char label[96];
+            std::snprintf(label, sizeof label, "route_tail_skip_tab %d rows, R=%d", rows, R);
+            expect(host(d_ids, n) == want_ids && host(d_w, n) == want_w, label);
+            expect(got_c[0] == want_c[0] && got_c[1] == want_c[1] && got_c[2] == want_c[2], "route_tail_skip_tab counts");
+
+            // the same window without the counters
+            cudaMemcpy(d_ids, ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_w, w.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+            route_tail_skip_tab(d_ids, d_w, d_tab, n, k, R, n_expert, nullptr, nullptr);
+            expect(host(d_ids, n) == want_ids && host(d_w, n) == want_w, "route_tail_skip_tab without counts");
+
+            // a rank outside 1..k-1 leaves the window as it is
+            for (const int bad : {0, k}) {
+                cudaMemcpy(d_ids, ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice);
+                route_tail_skip_tab(d_ids, d_w, d_tab, n, k, bad, n_expert, nullptr, nullptr);
+                expect(host(d_ids, n) == ids, "route_tail_skip_tab leaves an out-of-range rank alone");
+            }
+            cudaFree(d_ids);
+            cudaFree(d_w);
+            cudaFree(d_tab);
+            cudaFree(d_c);
+        }
+    }
+    expect(dropped > 0 && kept_off > 0, "route_tail_skip_tab test drops some entries and keeps some off the card");
+
+    // more entries than a window has: left as it is
+    {
+        const int n = kMoePairs + 1;
+        std::vector<int32_t> ids(n, 5);
+        std::vector<float> w(n, 0.5f);
+        std::vector<unsigned long long> tab(8, 0);
+        int32_t* d_ids = dev(ids);
+        float* d_w = dev(w);
+        unsigned long long* d_tab = dev(tab);
+        route_tail_skip_tab(d_ids, d_w, d_tab, n, 2, 1, 8, nullptr, nullptr);
+        expect(host(d_ids, n) == ids && host(d_w, n) == w, "route_tail_skip_tab leaves an oversized window alone");
+        cudaFree(d_ids);
+        cudaFree(d_w);
+        cudaFree(d_tab);
+    }
+
+    // a decode window of 16 rows
+    const int rows = 16, n = rows * k;
+    std::vector<int32_t> ids(n);
+    std::vector<float> w = rnd(n, 0.f, 1.f, 22);
+    for (int i = 0; i < n; ++i) ids[i] = (int32_t) (i % k + (i / k % 3) * k);
+    std::vector<unsigned long long> tab(n_expert, 0);
+    int32_t* d_ids = dev(ids);
+    float* d_w = dev(w);
+    unsigned long long* d_tab = dev(tab);
+    std::printf("bench route_tail_skip_tab %d entries: %.2f us\n", n,
+                time_us([&] { route_tail_skip_tab(d_ids, d_w, d_tab, n, k, 4, n_expert, nullptr, nullptr); }, 200));
+    cudaFree(d_ids);
+    cudaFree(d_w);
+    cudaFree(d_tab);
+}
+
 }  // namespace
 
 int main() {
@@ -963,6 +1106,7 @@ int main() {
         test_topk_split();
         test_vision();
         test_head_screen();
+        test_route_tail_skip();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;
