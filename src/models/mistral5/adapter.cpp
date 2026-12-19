@@ -89,6 +89,11 @@ public:
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
+        // the filter reads the main card's expert table, in which an expert only a peer holds looks missing: one card
+        if (o.route.tail_skip != 0 && (o.gpus.cards.size() > 1 || o.gpu.find(',') != std::string::npos)) {
+            basalt::log::error("basalt mistral5", "--route-tail-skip runs on one card");
+            return 2;
+        }
         // --route-tail-skip R: 1 to k-1 of the k experts a token routes to; the model checks R against the pack's k
         if (const auto code = model::finish_route_flags(o, o.route.tail_skip != 0 ? routed_per_token(o.model) : 0, 0.0f, "basalt mistral5"))
             return code;
