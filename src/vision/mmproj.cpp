@@ -1,6 +1,9 @@
 // src/vision/mmproj.cpp - see basalt/vision/mmproj.hpp.
 #include "basalt/vision/mmproj.hpp"
 
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -103,6 +106,9 @@ void Mmproj::release() {
     mapped_ = false;
     map_ = nullptr;
     tensors_.clear();
+    converted_.clear();
+    bf16_data_.clear();
+    f32_data_.clear();
 }
 
 Mmproj::~Mmproj() { release(); }
@@ -290,6 +296,34 @@ const TensorRef* Mmproj::find(const std::string& name) const {
 const TensorRef* Mmproj::need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const {
     const TensorRef* t = find(name);
     if (!t) { err = "the projector has no tensor " + name; return nullptr; }
+    // An F16 projector file: a BF16 or F32 copy of the tensor, made once on first use.  The copy and its view live in
+    // std::map nodes, so the pointer returned here stays valid until release().
+    if (t->type == 1 && (type == 30 || type == 0) && t->elems() == elems && t->data) {
+        const std::string key = name + (type == 30 ? "#bf16" : "#f32");
+        auto it = converted_.find(key);
+        if (it == converted_.end()) {
+            const uint16_t* src = static_cast<const uint16_t*>(t->data);
+            const size_t n = (size_t) elems;
+            const void* data = nullptr;
+            if (type == 30) {
+                std::vector<uint16_t>& buf = bf16_data_[key];
+                buf.resize(n);
+                for (size_t i = 0; i < n; ++i) buf[i] = kernels::bf16_from_f32(kernels::f32_from_f16(src[i]));
+                data = buf.data();
+            } else {
+                std::vector<float>& buf = f32_data_[key];
+                buf.resize(n);
+                for (size_t i = 0; i < n; ++i) buf[i] = kernels::f32_from_f16(src[i]);
+                data = buf.data();
+            }
+            TensorRef r = *t;
+            r.type = type;
+            r.data = data;
+            r.bytes = n * (type == 30 ? 2 : 4);
+            it = converted_.emplace(key, std::move(r)).first;
+        }
+        return &it->second;
+    }
     if (t->type != type || t->elems() != elems) {
         err = "tensor " + name + " has an unexpected type or size";
         return nullptr;
