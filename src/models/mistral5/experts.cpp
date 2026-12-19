@@ -389,9 +389,10 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
-    if (p.tier->route_lossy()) p.tier->publish_held(stream);   // ahead of the window's first router
     p.wake();
-    return p.ready(stream, err, true);
+    if (!p.ready(stream, err, true)) return false;   // the last window's copies have landed
+    if (p.tier->route_lossy()) p.tier->publish_held(stream);   // what the cards hold now, ahead of the window's first router
+    return true;
 }
 
 bool TierExperts::launch_peers(int rows, std::string& err) {

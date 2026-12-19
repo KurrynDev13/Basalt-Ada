@@ -286,7 +286,7 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
         const auto drop = [&](int row0, int n) {
             for (int r = 0; r < n; r += kRows)   // a solo window runs in chunks of kRows rows, each its own window
                 bk::route_tail_skip(w.ids + (size_t) (row0 + r) * k, w.rw + (size_t) (row0 + r) * k, held, std::min(kRows, n - r) * k, k,
-                                    tier->route_tail_skip(), g_.n_expert, tier->route_counts(), stream_);
+                                    tier->route_tail_skip(), g_.n_expert, tier->route_counts(), stream_, bk::kRouteTailSkipWide);
         };
         if (segs_.empty()) drop(0, rows);
         else   // a session's window on its own

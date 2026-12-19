@@ -990,7 +990,7 @@ void test_head_screen() {
 void skip_window(int32_t* ids, float* w, const int32_t* tab, int n, int k, int R, int n_expert, unsigned long long* counts) {
     basalt::kernels::ResidentTabs held;
     held.add(tab);
-    basalt::kernels::route_tail_skip(ids, w, held, n, k, R, n_expert, counts, nullptr);
+    basalt::kernels::route_tail_skip(ids, w, held, n, k, R, n_expert, counts, nullptr, basalt::kernels::kRouteTailSkipWide);
 }
 
 void test_route_tail_skip() {
@@ -1068,7 +1068,7 @@ void test_route_tail_skip() {
 
     // more entries than a window has: left as it is
     {
-        const int n = basalt::kernels::kRouteTailSkipMax + 1;
+        const int n = basalt::kernels::kRouteTailSkipWide + 1;
         std::vector<int32_t> ids(n, 5);
         std::vector<float> w(n, 0.5f);
         std::vector<int32_t> tab(8, -1);
