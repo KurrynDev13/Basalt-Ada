@@ -185,4 +185,4 @@ The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the
   the card is neither copied nor computed when every entry naming it ranks R or lower by router weight in its token (R is 1 to 9 of
   the 10 routed experts; the flag alone is 9). A dropped entry gets weight 0 and the others keep the router's weights. The MTP block
   routes its drafts the same way; a draft is verified, so only its acceptance depends on it. The engine log counts what was
-  dropped when the session ends. What the flag does on every MoE model: [quality](../precision/quality.md#lossy-routing-flags).
+  dropped when the session ends. One card only: with a second card the start refuses the flag. What the flag does on every MoE model: [quality](../precision/quality.md#lossy-routing-flags).
