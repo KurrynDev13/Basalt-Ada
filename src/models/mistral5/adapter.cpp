@@ -78,6 +78,8 @@ public:
     // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
+    // the filter reads the main card's expert table, in which an expert only a peer holds looks missing
+    bool route_tail_skip_multi_card() const override { return false; }
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     // --draft-vocab: the MTP head's tokens
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
@@ -89,11 +91,6 @@ public:
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
-        // the filter reads the main card's expert table, in which an expert only a peer holds looks missing: one card
-        if (o.route.tail_skip != 0 && (o.gpus.cards.size() > 1 || o.gpu.find(',') != std::string::npos)) {
-            basalt::log::error("basalt mistral5", "--route-tail-skip runs on one card");
-            return 2;
-        }
         // --route-tail-skip R: 1 to k-1 of the k experts a token routes to; the model checks R against the pack's k
         if (const auto code = model::finish_route_flags(o, o.route.tail_skip != 0 ? routed_per_token(o.model) : 0, 0.0f, "basalt mistral5"))
             return code;
