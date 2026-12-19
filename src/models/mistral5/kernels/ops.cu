@@ -131,7 +131,7 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
         float v = 0.f;
 #pragma unroll
         for (int j = 0; j < kMaxSlots; ++j)
-            if (j < k && wj[j] != 0.f) v += wj[j] * ev[j];   // a dropped entry (weight 0) wrote no row: its stale row stays out of the sum
+            if (j < k && wj[j] != 0.f) v += wj[j] * ev[j];   // a dropped entry (weight 0) wrote no row: its stale row stays out of the sum (every entry of weight 0 is skipped, in every window)
         o[i] = v;
         ss += v * v;
     }

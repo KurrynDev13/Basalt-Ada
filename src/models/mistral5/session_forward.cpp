@@ -239,7 +239,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
 // back. moe_start up to the experts' launch (the CPU's begin at once), moe_finish from their merge: the block reads its
 // experts' input before its mixer, so the mixer and the shared expert run while the CPU works.
 void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out) {
-    moe_start(w, mw, x, rows, ring, true);   // the drafter's block: a decode route
+    moe_start(w, mw, x, rows, ring, true);   // the drafter's block routes with ring false: never filtered
     moe_finish(w, mw, rows, ring, out);
 }
 
