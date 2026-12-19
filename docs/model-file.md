@@ -56,8 +56,8 @@ writes it: a model whose encoder reads its matrices as BF16 or F32 (qwen4exp) ge
 (`pack_vision.projector_target_type`), so an F16 projector is not a problem.
 
 For `qwen4exp` models, `per_layer_token_embd.weight` keeps the GGUF's tensor type; the engine accepts `IQ4_NL`, `Q4_0`, `Q4_1`, `Q5_0`,
-`Q5_1`, `Q8_0`, `BF16` and `EXL3R_<K>`. `convert.py` refuses other source types up front; `--splice PACK --ple-q iq4_nl|q8_0 --checkpoint DIR --out NEW.basalt`
-replaces a pack's n-gram table from the BF16 checkpoint.
+`Q5_1`, `Q8_0`, `BF16` and `EXL3R_<K>`. `convert.py` refuses other source types up front; `--splice PACK --ple-q iq4_nl|q8_0|bf16 --checkpoint DIR --out NEW.basalt`
+replaces a pack's n-gram table from the BF16 checkpoint (`bf16` keeps the table as stored, never requantized).
 
 Each pack's sections, inputs and converter command are on the page for its model.
 

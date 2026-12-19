@@ -243,9 +243,9 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
 
 def splice_ple(a) -> None:
     """--splice BASE --ple-q Q --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with its n-gram table
-    rounded again from DIR's stored values as Q rows. The other tensors of gguf keep their bytes (and, when the table keeps
-    its size, their offsets); meta.tensors and the conversion record follow the new table; every other section is copied
-    byte for byte."""
+    taken from DIR's stored values again: Q rows rounded once, or BF16 rows kept as stored with --ple-q bf16. The other
+    tensors of gguf keep their bytes (and, when the table keeps its size, their offsets); meta.tensors and the conversion
+    record follow the new table; every other section is copied byte for byte."""
     import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
