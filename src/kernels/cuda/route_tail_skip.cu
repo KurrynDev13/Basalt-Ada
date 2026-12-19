@@ -43,8 +43,8 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
                      unsigned long long* counts, void* stream) {
     if (rank < 1 || rank >= k || n_entries < 1 || n_entries > kRouteTailSkipMax || k < 1) return;
-    route_tail_skip_kernel<<<1, kRouteTailSkipMax, 0, (cudaStream_t) stream>>>(ids, weights, held, n_entries, k, rank,
-                                                                               n_expert, counts);
+    route_tail_skip_kernel<<<1, (n_entries + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(ids, weights, held, n_entries, k, rank,
+                                                                                         n_expert, counts);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "route_tail_skip: %s", cudaGetErrorString(e));

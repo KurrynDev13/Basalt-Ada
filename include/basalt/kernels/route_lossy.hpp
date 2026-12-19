@@ -29,7 +29,7 @@ struct ResidentTabs {
 };
 
 /// The most window entries (tokens x k) one route_tail_skip call takes.
-constexpr int kRouteTailSkipMax = 128;
+constexpr int kRouteTailSkipMax = 256;
 
 /// The rank (0-based) of entry i by router weight among its token's k entries: the heavier first, a tie to the lower slot.
 ROUTE_LOSSY_HD inline int route_weight_rank(const float* w, int i, int k) {
