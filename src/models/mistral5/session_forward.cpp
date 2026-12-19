@@ -239,11 +239,12 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
 // back. moe_start up to the experts' launch (the CPU's begin at once), moe_finish from their merge: the block reads its
 // experts' input before its mixer, so the mixer and the shared expert run while the CPU works.
 void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out) {
-    moe_start(w, mw, x, rows, ring);
+    moe_start(w, mw, x, rows, ring, true);   // the drafter's block routes with ring false: never filtered
     moe_finish(w, mw, rows, ring, out);
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+// `decode`: the window is a decode one (--route-tail-skip may filter its routes); a prompt's short windows are not.
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool decode) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
@@ -252,7 +253,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
         prompt_->latent(w.lat, rows, stream_);
         prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
     } else {
-        moe_route(w, mw, x, rows, ring);
+        moe_route(w, mw, x, rows, ring, decode);
         decode_own(w, mw, rows);
     }
 }
@@ -273,11 +274,24 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // experts from the tier's table. Those off the card are rung through the doorbell (merged by moe_finish); without `ring` (the
 // drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and a second card's still come
 // (its doorbell visit costs no CPU pool).
-void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool decode) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
+    if (ring && decode && m_.route_tail_skip() > 0 && m_.experts()->off_card()) {   // --route-tail-skip: lossy
+        // each session's window on its own, as it would be solo: the rule looks at every entry of a window that names an expert
+        const unsigned long long* tab = m_.experts()->tab(mw.layer);
+        const auto drop = [&](int row0, int n, unsigned long long* counts) {
+            if (n <= kRows)
+                route_tail_skip_tab(w.ids + (size_t) row0 * k, w.rw + (size_t) row0 * k, tab, n * k, k, m_.route_tail_skip(),
+                                    g_.n_expert, counts, stream_);
+        };
+        if (segs_.empty()) drop(0, rows, skip_counts_);
+        else   // a session's own policy and counters: it ends as after its own window
+            for (const Seg& sg : segs_)
+                if (sg.decode) drop(sg.row0, sg.rows, sg.s->skip_counts_);
+    }
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);
 }
@@ -364,7 +378,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 // the doorbell's choice-log copy when experts are off the card, otherwise with the latent projection, a
                 // kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait therefore
                 // still covers everything before it
-                moe_route(w, b.moe, w.xr, rows, true);
+                moe_route(w, b.moe, w.xr, rows, true, head > 0);   // a window that returns logits is decode; a prompt's has head 0
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 std::swap(stream_, side_);
@@ -375,7 +389,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {
-                moe_start(w, b.moe, w.xr, rows, true);
+                moe_start(w, b.moe, w.xr, rows, true, head > 0);
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
