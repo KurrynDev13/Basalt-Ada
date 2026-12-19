@@ -389,7 +389,10 @@ bool Session::init(std::string& err) {
             err = "out of device memory for the route-tail-skip counters";
             return false;
         }
-        cudaMemset(skip_counts_, 0, 3 * sizeof(unsigned long long));
+        if (cudaMemsetAsync(skip_counts_, 0, 3 * sizeof(unsigned long long), stream_) != cudaSuccess) {
+            err = "cannot zero the route-tail-skip counters";
+            return false;
+        }
     }
     prompt_ = &m_.prompt();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
