@@ -139,36 +139,6 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
     for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
 }
 
-// One block, one thread per window entry: route_tail_skip's rule (basalt/kernels/route_lossy.hpp) over this model's table of
-// the experts on the card.
-__global__ void __launch_bounds__(kMoePairs) route_tail_skip_tab_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
-                                                                        const unsigned long long* __restrict__ tab, int n, int k,
-                                                                        int R, int n_expert, unsigned long long* counts) {
-    namespace bk = basalt::kernels;
-    __shared__ int32_t s_ids[kMoePairs];
-    __shared__ uint8_t s_tail[kMoePairs];   // the entry's weight rank in its token is R or lower
-    const int tid = threadIdx.x;
-    bool miss = false;
-    if (tid < n) {
-        const int32_t e = ids[tid];
-        s_ids[tid] = e;
-        s_tail[tid] = bk::route_weight_rank(w, tid, k) >= R;
-        miss = e >= 0 && e < n_expert && tab[e] == 0;
-    }
-    __syncthreads();
-    const bool drop = tid < n && bk::route_tail_drop(s_ids, s_tail, n, tid, miss);
-    const int n_miss = __syncthreads_count(miss), n_drop = __syncthreads_count(drop);
-    if (drop) {
-        ids[tid] = -1;
-        w[tid] = 0.0f;
-    }
-    if (counts != nullptr && tid == 0) {
-        atomicAdd(&counts[0], (unsigned long long) n);
-        atomicAdd(&counts[1], (unsigned long long) n_miss);
-        atomicAdd(&counts[2], (unsigned long long) n_drop);
-    }
-}
-
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
                                                                const float* __restrict__ we, const float* __restrict__ wh,
                                                                float eps, int width, float* __restrict__ out) {
@@ -770,14 +740,6 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
     bk::launch_pdl(relu2_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, x, y, n, cap);
     check("relu2");
-}
-
-void route_tail_skip_tab(int32_t* ids, float* weights, const unsigned long long* tab, int n_entries, int k, int rank,
-                         int n_expert, unsigned long long* counts, void* stream) {
-    if (rank < 1 || rank >= k || n_entries < 1 || n_entries > kMoePairs || k < 1) return;
-    route_tail_skip_tab_kernel<<<1, kMoePairs, 0, (cudaStream_t) stream>>>(ids, weights, tab, n_entries, k, rank, n_expert,
-                                                                                counts);
-    check("route_tail_skip");
 }
 
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,

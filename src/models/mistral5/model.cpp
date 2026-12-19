@@ -281,7 +281,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
         return fail("a second card runs in --gpu-mode peer only");
-    if (req.route.tail_skip > 0 && req.gpus.cards.size() > 1)   // the filter reads the main card's table: a peer's experts look missing
+    if (req.route.tail_skip > 0 && req.gpus.cards.size() > 1)   // a dropped entry (id -1) has not been run through the card-to-card exchange
         return fail("--route-tail-skip runs on one card");
     if (req.route.tail_skip >= g.n_used)
         return fail("--route-tail-skip: R must be 1.." + std::to_string(g.n_used - 1) + " (the pack routes " + std::to_string(g.n_used) +
@@ -487,6 +487,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
+    s.route_tail_skip = req.route.tail_skip;   // the tier holds the table of what the cards hold, and the counters
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;

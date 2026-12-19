@@ -35,6 +35,8 @@ public:
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;
+    /// The tier the placement is read from (its held table and counters are --route-tail-skip's).
+    const core::ExpertTier* tier() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 

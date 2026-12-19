@@ -279,18 +279,19 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
-    if (ring && decode && m_.route_tail_skip() > 0 && m_.experts()->off_card()) {   // --route-tail-skip: lossy
+    const core::ExpertTier* tier = m_.experts()->tier();
+    if (ring && decode && tier->route_lossy()) {   // --route-tail-skip: lossy
         // each session's window on its own, as it would be solo: the rule looks at every entry of a window that names an expert
-        const unsigned long long* tab = m_.experts()->tab(mw.layer);
-        const auto drop = [&](int row0, int n, unsigned long long* counts) {
+        const bk::ResidentTabs held = tier->held_tabs(mw.layer);
+        const auto drop = [&](int row0, int n) {
             if (n <= kRows)
-                route_tail_skip_tab(w.ids + (size_t) row0 * k, w.rw + (size_t) row0 * k, tab, n * k, k, m_.route_tail_skip(),
-                                    g_.n_expert, counts, stream_);
+                bk::route_tail_skip(w.ids + (size_t) row0 * k, w.rw + (size_t) row0 * k, held, n * k, k, tier->route_tail_skip(), g_.n_expert,
+                                    tier->route_counts(), stream_);
         };
-        if (segs_.empty()) drop(0, rows, skip_counts_);
-        else   // a session's own policy and counters: it ends as after its own window
+        if (segs_.empty()) drop(0, rows);
+        else   // a session whose window returns no logits runs as it would solo: unfiltered
             for (const Seg& sg : segs_)
-                if (sg.decode) drop(sg.row0, sg.rows, sg.s->skip_counts_);
+                if (sg.decode) drop(sg.row0, sg.rows);
     }
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);

@@ -382,12 +382,14 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 }
 
 bool TierExperts::off_card() const { return impl_->off; }
+const core::ExpertTier* TierExperts::tier() const { return impl_->tier; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    if (p.tier->route_lossy()) p.tier->publish_held(stream);   // ahead of the window's first router
     p.wake();
     return p.ready(stream, err, true);
 }

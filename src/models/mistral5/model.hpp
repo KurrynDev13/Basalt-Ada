@@ -115,7 +115,6 @@ public:
     KvFmt kv_fmt() const { return kv_; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
-    int route_tail_skip() const { return flags_.route.tail_skip; }   ///< --route-tail-skip R (0: off)
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }

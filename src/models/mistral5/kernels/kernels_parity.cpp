@@ -6,7 +6,8 @@
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
-//   5. --route-tail-skip: route_tail_skip_tab over a decode window, and latent_combine past a dropped entry
+//   5. --route-tail-skip: route_tail_skip over a decode window, and latent_combine past a dropped entry
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -238,7 +239,7 @@ void test_residual() {
     }
     expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_combine");
 
-    // an entry of weight 0 (one route_tail_skip_tab dropped) adds nothing, whatever its row holds: here NaN, in both the
+    // an entry of weight 0 (one route_tail_skip dropped) adds nothing, whatever its row holds: here NaN, in both the
     // register columns and the loop past them, and a row of which every entry is dropped
     for (const auto& [K3, L3] : {std::pair<int, int>{10, 768}, {10, 1280}, {16, 1024}, {3, 1000}}) {
         auto e3 = rnd((size_t) R * K3 * L3, -1, 1, 14), w3 = rnd((size_t) R * K3, 0.1f, 1, 15), n3 = rnd(L3, 0.5f, 1.5f, 16);
@@ -982,10 +983,16 @@ void test_head_screen() {
 
 // ---- 5. --route-tail-skip over a decode window -------------------------------------------------------------------------------
 
-// route_tail_skip_tab against the rule written out on the host: an entry whose expert is off the card (tab[e] == 0) is
+// basalt::kernels::route_tail_skip (a table of slots, -1 off the card) against the rule written out on the host: an entry whose expert is off the card is
 // dropped (id -1, weight 0) when every entry of the window naming that expert ranks R or lower by weight in its token
 // (the heavier first, a tie to the lower slot); the others are untouched. The counts are the entries, those off the card
 // and those dropped. The weights tie on purpose and a small expert pool repeats experts across the rows.
+void skip_window(int32_t* ids, float* w, const int32_t* tab, int n, int k, int R, int n_expert, unsigned long long* counts) {
+    basalt::kernels::ResidentTabs held;
+    held.add(tab);
+    basalt::kernels::route_tail_skip(ids, w, held, n, k, R, n_expert, counts, nullptr);
+}
+
 void test_route_tail_skip() {
     const int n_expert = 40, k = 10;
     std::mt19937 g(21);
@@ -1004,8 +1011,8 @@ void test_route_tail_skip() {
                     w[(size_t) r * k + j] = (float) (g() % 6 + 1) / 8.f;
                 }
             }
-            std::vector<unsigned long long> tab(n_expert);
-            for (auto& t : tab) t = (g() % 2) * 0x1000ull;
+            std::vector<int32_t> tab(n_expert);
+            for (auto& t : tab) t = g() % 2 ? 3 : -1;
 
             std::vector<uint8_t> tail(n);
             for (int i = 0; i < n; ++i) {
@@ -1018,7 +1025,7 @@ void test_route_tail_skip() {
             std::vector<float> want_w = w;
             unsigned long long want_c[3] = {(unsigned long long) n, 0, 0};
             for (int i = 0; i < n; ++i) {
-                const bool off = tab[ids[i]] == 0;
+                const bool off = tab[ids[i]] < 0;
                 bool drop = off;
                 for (int j = 0; drop && j < n; ++j) drop = ids[j] != ids[i] || tail[j];
                 want_c[1] += off;
@@ -1030,25 +1037,26 @@ void test_route_tail_skip() {
 
             int32_t* d_ids = dev(ids);
             float* d_w = dev(w);
-            unsigned long long *d_tab = dev(tab), *d_c = zeros<unsigned long long>(3);
-            route_tail_skip_tab(d_ids, d_w, d_tab, n, k, R, n_expert, d_c, nullptr);
+            int32_t* d_tab = dev(tab);
+            unsigned long long* d_c = zeros<unsigned long long>(3);
+            skip_window(d_ids, d_w, d_tab, n, k, R, n_expert, d_c);
             const auto got_c = host(d_c, 3);
             char label[96];
-            std::snprintf(label, sizeof label, "route_tail_skip_tab %d rows, R=%d", rows, R);
+            std::snprintf(label, sizeof label, "route_tail_skip %d rows, R=%d", rows, R);
             expect(host(d_ids, n) == want_ids && host(d_w, n) == want_w, label);
-            expect(got_c[0] == want_c[0] && got_c[1] == want_c[1] && got_c[2] == want_c[2], "route_tail_skip_tab counts");
+            expect(got_c[0] == want_c[0] && got_c[1] == want_c[1] && got_c[2] == want_c[2], "route_tail_skip counts");
 
             // the same window without the counters
             cudaMemcpy(d_ids, ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice);
             cudaMemcpy(d_w, w.data(), n * sizeof(float), cudaMemcpyHostToDevice);
-            route_tail_skip_tab(d_ids, d_w, d_tab, n, k, R, n_expert, nullptr, nullptr);
-            expect(host(d_ids, n) == want_ids && host(d_w, n) == want_w, "route_tail_skip_tab without counts");
+            skip_window(d_ids, d_w, d_tab, n, k, R, n_expert, nullptr);
+            expect(host(d_ids, n) == want_ids && host(d_w, n) == want_w, "route_tail_skip without counts");
 
             // a rank outside 1..k-1 leaves the window as it is
             for (const int bad : {0, k}) {
                 cudaMemcpy(d_ids, ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice);
-                route_tail_skip_tab(d_ids, d_w, d_tab, n, k, bad, n_expert, nullptr, nullptr);
-                expect(host(d_ids, n) == ids, "route_tail_skip_tab leaves an out-of-range rank alone");
+                skip_window(d_ids, d_w, d_tab, n, k, bad, n_expert, nullptr);
+                expect(host(d_ids, n) == ids, "route_tail_skip leaves an out-of-range rank alone");
             }
             cudaFree(d_ids);
             cudaFree(d_w);
@@ -1056,19 +1064,19 @@ void test_route_tail_skip() {
             cudaFree(d_c);
         }
     }
-    expect(dropped > 0 && kept_off > 0, "route_tail_skip_tab test drops some entries and keeps some off the card");
+    expect(dropped > 0 && kept_off > 0, "route_tail_skip test drops some entries and keeps some off the card");
 
     // more entries than a window has: left as it is
     {
-        const int n = kMoePairs + 1;
+        const int n = basalt::kernels::kRouteTailSkipMax + 1;
         std::vector<int32_t> ids(n, 5);
         std::vector<float> w(n, 0.5f);
-        std::vector<unsigned long long> tab(8, 0);
+        std::vector<int32_t> tab(8, -1);
         int32_t* d_ids = dev(ids);
         float* d_w = dev(w);
-        unsigned long long* d_tab = dev(tab);
-        route_tail_skip_tab(d_ids, d_w, d_tab, n, 2, 1, 8, nullptr, nullptr);
-        expect(host(d_ids, n) == ids && host(d_w, n) == w, "route_tail_skip_tab leaves an oversized window alone");
+        int32_t* d_tab = dev(tab);
+        skip_window(d_ids, d_w, d_tab, n, 2, 1, 8, nullptr);
+        expect(host(d_ids, n) == ids && host(d_w, n) == w, "route_tail_skip leaves an oversized window alone");
         cudaFree(d_ids);
         cudaFree(d_w);
         cudaFree(d_tab);
@@ -1079,30 +1087,30 @@ void test_route_tail_skip() {
     std::vector<int32_t> ids(n);
     std::vector<float> w = rnd(n, 0.f, 1.f, 22);
     for (int i = 0; i < n; ++i) ids[i] = (int32_t) (i % k + (i / k % 3) * k);
-    std::vector<unsigned long long> tab(n_expert, 0);
+    std::vector<int32_t> tab(n_expert, -1);
     int32_t *d_ids = dev(ids), *d_ids0 = dev(ids);
     float *d_w = dev(w), *d_w0 = dev(w);
-    unsigned long long* d_tab = dev(tab);
+    int32_t* d_tab = dev(tab);
     // a call drops entries, so each timed call starts from the window as routed, restored outside the timed span
     cudaEvent_t t0, t1;
     cudaEventCreate(&t0);
     cudaEventCreate(&t1);
     double total_ms = 0;
     const int reps = 200;
-    route_tail_skip_tab(d_ids, d_w, d_tab, n, k, 4, n_expert, nullptr, nullptr);
+    skip_window(d_ids, d_w, d_tab, n, k, 4, n_expert, nullptr);
     for (int r = 0; r < reps; ++r) {
         cudaMemcpy(d_ids, d_ids0, n * sizeof(int32_t), cudaMemcpyDeviceToDevice);
         cudaMemcpy(d_w, d_w0, n * sizeof(float), cudaMemcpyDeviceToDevice);
         cudaDeviceSynchronize();
         cudaEventRecord(t0, nullptr);
-        route_tail_skip_tab(d_ids, d_w, d_tab, n, k, 4, n_expert, nullptr, nullptr);
+        skip_window(d_ids, d_w, d_tab, n, k, 4, n_expert, nullptr);
         cudaEventRecord(t1, nullptr);
         cudaEventSynchronize(t1);
         float ms = 0;
         cudaEventElapsedTime(&ms, t0, t1);
         total_ms += ms;
     }
-    std::printf("bench route_tail_skip_tab %d entries: %.2f us\n", n, total_ms * 1000.0 / reps);
+    std::printf("bench route_tail_skip %d entries: %.2f us\n", n, total_ms * 1000.0 / reps);
     cudaEventDestroy(t0);
     cudaEventDestroy(t1);
     cudaFree(d_ids);
