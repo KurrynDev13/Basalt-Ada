@@ -77,7 +77,7 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
     bool reads_beside(const program::CommonOptions&) const override { return false; }
-    // a dropped entry (id -1) has not been run through the card-to-card exchange
+    // multi-card implementation and testing is left for future work
     bool route_tail_skip_multi_card() const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }

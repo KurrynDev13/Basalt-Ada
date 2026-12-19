@@ -281,7 +281,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
         return fail("a second card runs in --gpu-mode peer only");
-    if (req.route.tail_skip > 0 && req.gpus.cards.size() > 1)   // a dropped entry (id -1) has not been run through the card-to-card exchange
+    if (req.route.tail_skip > 0 && req.gpus.cards.size() > 1)   // multi-card implementation and testing is left for future work
         return fail("--route-tail-skip runs on one card");
     if (req.route.tail_skip >= g.n_used)
         return fail("--route-tail-skip: R must be 1.." + std::to_string(g.n_used - 1) + " (the pack routes " + std::to_string(g.n_used) +
