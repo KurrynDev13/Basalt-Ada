@@ -460,9 +460,13 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
 // The layers whose gate and up rows differ in type, as (gate, up) pairs:
 // GU2_MIX: gu2::Fmt2-capable pairs (UD-IQ1_S: IQ2_S gate + IQ2_XXS up).
 // GU_KMIX: K-quant mixed pairs (QUASAR-QAT Q4_K_XL: Q5_K gate + Q4_K up, and Q4_K+Q5_K).
+// GU_IMIX: IQ mixed pairs of mixed-precision packs: IQ3_XXS gate + IQ4_XS up, IQ4_XS gate + Q4_K up.
+//          They run through native_gu_multi_kernel, whose up rows take their own type (TU) and need no
+//          gu2 shape restriction.
 #define GU2_MIX(X) X(22, 16)
 #define GU_KMIX(X) X(13, 12) X(12, 13)
-#define GU_MIX(X) GU2_MIX(X) GU_KMIX(X)
+#define GU_IMIX(X) X(18, 23) X(23, 12)
+#define GU_MIX(X) GU2_MIX(X) GU_KMIX(X) GU_IMIX(X)
 
 // ---------------------------------------------------------------- DEC_GU2=2: a programmatic chain
 // The SwiGLU pass and the down kernel launched as programmatic dependents (gate/up -> SwiGLU -> down), each grid

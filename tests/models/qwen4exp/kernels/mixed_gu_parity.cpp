@@ -131,15 +131,24 @@ void add_err(Err& e, const float* got, const double* ref) {
     if (mr > 0) e.max_rel = std::max(e.max_rel, me / mr);
 }
 
+// Whether dec_moe (the device-planned tail) is built for this triple (DM_MIX).
+bool dec_moe_expected() {
+    return (TG == 22 && TU == 16 && TD == 42) ||
+           ((TG == 13 && TU == 12) || (TG == 12 && TU == 13)) && (TD == 12 || TD == 13);
+}
+
 void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     const k::NativeExpertLayout LM = k::native_expert_layout(TG, TD, H, FF, 0.0f, TU), LA = k::native_expert_layout(TG, TD, H, FF),
                                 LB = k::native_expert_layout(TU, TD, H, FF);
-    check(k::native_expert_supported(TG, TD, H, FF, TU) && k::dec_moe_formats_ok(TG, TD, H, FF, TU) &&
-              k::dec_moe_glue_ok(LM) == (TG == 22 && TU == 16) && !k::native_expert_supported(TG, TD, H, FF, 18) &&
+    const bool expect_dm = dec_moe_expected();
+    check(k::native_expert_supported(TG, TD, H, FF, TU) &&
+              k::dec_moe_formats_ok(TG, TD, H, FF, TU) == expect_dm &&
+              k::dec_moe_glue_ok(LM) == (TG == 22 && TU == 16) &&
+              (TG == 18 || !k::native_expert_supported(TG, TD, H, FF, 18)) &&
               !k::dec_moe_formats_ok(TG, 20, H, FF, TU),
-          "mixed gate/up is covered (grouped, persistent); other mixes are not");
+          "mixed gate/up is covered (grouped); dec_moe tail only for its built mixes");
     // the three layouts' blobs, one slot each per expert
     const size_t slot = 3 << 20;
     uint8_t* blobs = dalloc<uint8_t>(slot * 3 * NB);
@@ -216,9 +225,10 @@ void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
         run(2, ob, gb, ub);
         run(0, om, gm, um);
         check(std::memcmp(gm.data(), ga.data(), gm.size() * 4) == 0 && std::memcmp(um.data(), ub.data(), um.size() * 4) == 0,
-              "T " + std::to_string(T) + ", " + std::to_string(ng) + " groups: grouped gate rows = all-IQ2_S's, up rows = all-IQ2_XXS's");
-        // the persistent kernel's items on the same plan (its pointers are the mixed blobs now)
+              "T " + std::to_string(T) + ", " + std::to_string(ng) + " groups: grouped gate rows = uniform gate type's, up rows = uniform up type's");
+        // the persistent kernel's items on the same plan (its pointers are the mixed blobs now); only for DM_MIX triples
         for (const bool g2 : {false, true}) {
+            if (!expect_dm) break;
             float* out2 = dalloc<float>((size_t) cap * H);
             ck(cudaMemset(out2, 0xff, (size_t) cap * H * 4), "memset");
             ck(cudaMemset(pscr, 0, scr_bytes), "memset");
@@ -289,12 +299,30 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
         check(false, "native_fmt: " + err);
         return;
     }
-    // the uniform row kernels of each half, as native_gu_rows picks them
+    // the uniform row kernels of each half, as native_gu_rows picks them (ggml's trait for formats without a
+    // multi-token row kernel here, e.g. IQ4_XS on AVX-512, which is also what the mixed layer's fallback uses)
     auto is_kq = [&](int t) { return t == 12 || t == 13; };
+    // the same choice native_gu_rows makes for a mixed layer: the iq row kernels when both types have one on this
+    // CPU, else the kq pair when both are K-quants, else gu_rows_ggml (one ggml dot per half) for both halves.
+    auto iq512_ok = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22; };
+    auto iq256_ok = [](int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23; };
+    const bool fast_mix = (avx512 && iq512_ok(TG) && iq512_ok(TU)) || (!avx512 && avx2 && iq256_ok(TG) && iq256_ok(TU));
+    const bool kq_mix = is_kq(TG) && is_kq(TU);
     auto rows = [&](int t, const uint8_t* w, size_t rb, const void* const* a, int nt, float* const* o) {
-        if (is_kq(t)) cpu::kq256_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
-        else if (avx512) cpu::iq512_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
-        else cpu::iq256_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
+        if (fast_mix) {
+            if (avx512) cpu::iq512_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
+            else cpu::iq256_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
+        }
+        else if (kq_mix) cpu::kq256_rows(t, w, rb, (int) H, a, nt, o, 0, (int) FF);
+        else {
+            const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu((ggml_type) t);
+            for (int r = 0; r < FF; ++r)
+                for (int ti = 0; ti < nt; ++ti) {
+                    float v = 0.f;
+                    tr->vec_dot((int) H, &v, 0, w + (size_t) r * rb, 0, a[ti], 0, 1);
+                    o[ti][r] = v;
+                }
+        }
     };
     constexpr int MAXT = 8;
     const Expert& e = ex[0];
@@ -369,8 +397,17 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
 
 }  // namespace
 
-int main() {
-    std::printf("mixed_gu_parity: IQ2_S gate + IQ2_XXS up / Q2_0 down, %lld x %lld\n", (long long) H, (long long) FF);
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (!std::strcmp(a, "--tg") && i + 1 < argc) TG = std::atoi(argv[++i]);
+        else if (!std::strcmp(a, "--tu") && i + 1 < argc) TU = std::atoi(argv[++i]);
+        else if (!std::strcmp(a, "--td") && i + 1 < argc) TD = std::atoi(argv[++i]);
+        else if (!std::strcmp(a, "--h") && i + 1 < argc) H = std::atoll(argv[++i]);
+        else if (!std::strcmp(a, "--ff") && i + 1 < argc) FF = std::atoll(argv[++i]);
+        else { std::printf("usage: mixed_gu_parity [--tg T --tu T --td T --h N --ff N]\n"); return 2; }
+    }
+    std::printf("mixed_gu_parity: gate type %d + up type %d / down type %d, %lld x %lld\n", TG, TU, TD, (long long) H, (long long) FF);
     std::mt19937 rng(1817);
     std::vector<Expert> ex((size_t) NB);
     for (auto& e : ex) {

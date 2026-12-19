@@ -518,6 +518,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
             break;
             GU_KMIX(GU_KMIX_CASE)
 #undef GU_KMIX_CASE
+#define GU_IMIX_CASE(TG, TU) case TG * 100 + TU: \
+            native_gu_multi_kernel<TG, false, 0, TU><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+            break;
+            GU_IMIX(GU_IMIX_CASE)
+#undef GU_IMIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
     } else if (ACT != Act::Relu2 && sm90 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide &&
