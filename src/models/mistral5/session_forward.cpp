@@ -279,9 +279,18 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
-    if (rows <= kRows && ring && decode && m_.route_tail_skip() > 0 && m_.experts()->off_card())   // --route-tail-skip: lossy
-        route_tail_skip_tab(w.ids, w.rw, m_.experts()->tab(mw.layer), rows * k, k, m_.route_tail_skip(), g_.n_expert,
-                            skip_counts_, stream_);
+    if (ring && decode && m_.route_tail_skip() > 0 && m_.experts()->off_card()) {   // --route-tail-skip: lossy
+        // each session's window on its own, as it would be solo: the rule looks at every entry of a window that names an expert
+        const unsigned long long* tab = m_.experts()->tab(mw.layer);
+        const auto drop = [&](int row0, int n) {
+            if (n <= kRows)
+                route_tail_skip_tab(w.ids + (size_t) row0 * k, w.rw + (size_t) row0 * k, tab, n * k, k, m_.route_tail_skip(),
+                                    g_.n_expert, skip_counts_, stream_);
+        };
+        if (segs_.empty()) drop(0, rows);
+        else
+            for (const Seg& sg : segs_) drop(sg.row0, sg.rows);
+    }
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);
 }
