@@ -52,7 +52,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
-        segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
+        segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys, v.head[i] > 0});
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
     }

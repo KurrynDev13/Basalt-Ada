@@ -199,6 +199,7 @@ private:
         Session* s;
         int row0, rows;
         int64_t pos, keys;
+        bool decode = true;   // this session's window returns logits (--route-tail-skip may filter it); the drafter's rows too
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);

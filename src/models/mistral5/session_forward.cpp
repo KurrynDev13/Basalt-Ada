@@ -282,14 +282,15 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     if (ring && decode && m_.route_tail_skip() > 0 && m_.experts()->off_card()) {   // --route-tail-skip: lossy
         // each session's window on its own, as it would be solo: the rule looks at every entry of a window that names an expert
         const unsigned long long* tab = m_.experts()->tab(mw.layer);
-        const auto drop = [&](int row0, int n) {
+        const auto drop = [&](int row0, int n, unsigned long long* counts) {
             if (n <= kRows)
                 route_tail_skip_tab(w.ids + (size_t) row0 * k, w.rw + (size_t) row0 * k, tab, n * k, k, m_.route_tail_skip(),
-                                    g_.n_expert, skip_counts_, stream_);
+                                    g_.n_expert, counts, stream_);
         };
-        if (segs_.empty()) drop(0, rows);
-        else
-            for (const Seg& sg : segs_) drop(sg.row0, sg.rows);
+        if (segs_.empty()) drop(0, rows, skip_counts_);
+        else   // a session's own policy and counters: it ends as after its own window
+            for (const Seg& sg : segs_)
+                if (sg.decode) drop(sg.row0, sg.rows, sg.s->skip_counts_);
     }
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);
