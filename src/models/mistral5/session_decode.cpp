@@ -29,7 +29,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, true, err)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;

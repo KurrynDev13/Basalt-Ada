@@ -44,7 +44,7 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= kRows): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, bool decode, std::string& err) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
@@ -55,21 +55,21 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, head, keys, true);
+            body(w_, rows, head, keys, true, decode);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) decode << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                body(w_, rows, head, keys, true);
+                body(w_, rows, head, keys, true, decode);
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, decode);
                     ok = gr.end(stream_, err) && gr.launch(stream_, err);
                 }
                 if (ok) {
@@ -80,7 +80,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     graphs_.clear();
                     nocapture_.insert(key);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, decode);
                     ok = true;
                 }
             }
@@ -284,14 +284,13 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
         // each session's window on its own, as it would be solo: the rule looks at every entry of a window that names an expert
         const bk::ResidentTabs held = tier->held_tabs(mw.layer);
         const auto drop = [&](int row0, int n) {
-            if (n <= kRows)
-                bk::route_tail_skip(w.ids + (size_t) row0 * k, w.rw + (size_t) row0 * k, held, n * k, k, tier->route_tail_skip(), g_.n_expert,
-                                    tier->route_counts(), stream_);
+            for (int r = 0; r < n; r += kRows)   // a solo window runs in chunks of kRows rows, each its own window
+                bk::route_tail_skip(w.ids + (size_t) (row0 + r) * k, w.rw + (size_t) (row0 + r) * k, held, std::min(kRows, n - r) * k, k,
+                                    tier->route_tail_skip(), g_.n_expert, tier->route_counts(), stream_);
         };
         if (segs_.empty()) drop(0, rows);
-        else   // a session whose window returns no logits runs as it would solo: unfiltered
-            for (const Seg& sg : segs_)
-                if (sg.decode) drop(sg.row0, sg.rows);
+        else   // a session's window on its own
+            for (const Seg& sg : segs_) drop(sg.row0, sg.rows);
     }
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);
@@ -340,7 +339,7 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, bool decode, int only_block) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -379,7 +378,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 // the doorbell's choice-log copy when experts are off the card, otherwise with the latent projection, a
                 // kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait therefore
                 // still covers everything before it
-                moe_route(w, b.moe, w.xr, rows, true, head > 0);   // a window that returns logits is decode; a prompt's has head 0
+                moe_route(w, b.moe, w.xr, rows, true, decode);
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 std::swap(stream_, side_);
@@ -390,7 +389,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {
-                moe_start(w, b.moe, w.xr, rows, true, head > 0);
+                moe_start(w, b.moe, w.xr, rows, true, decode);
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
