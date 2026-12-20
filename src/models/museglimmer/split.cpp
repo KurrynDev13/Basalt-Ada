@@ -202,6 +202,11 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
     }
+    // the streamed cells (--kv-resident) are page-locked host memory: they must fit the host's
+    if (p.why.empty() && ask.host_available && p.host.pinned > ask.host_available)
+        p.why = "museglimmer: the page-locked host memory (" + std::to_string(p.host.pinned >> 20) +
+                " MiB, the streamed KV cells) is past the " + std::to_string(ask.host_available >> 20) +
+                " MiB of host RAM available; raise --kv-resident or lower --max-context";
     p.host.available = ask.host_available;
 }
 

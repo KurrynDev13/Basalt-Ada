@@ -176,6 +176,7 @@ std::vector<int32_t> tokens(const std::string& pack, const char* kv, int64_t kv_
     std::vector<core::ConversationKv> cells;
     need(s.save_cells(cells, 2048 + n), "save_cells");
     check(cells.size() == 13, "a parked conversation holds the 13 global layers' cells" + at_kv);
+    // another prompt: the live cells (the card's, `kept` of them, and the host's) all differ from the parked ones
     std::vector<int32_t> other(2048);
     for (int i = 0; i < (int) other.size(); ++i) other[(size_t) i] = token_at(i + 12345);
     model::PrefillRequest o;

@@ -1,9 +1,9 @@
 // tests/models/museglimmer/attn_parity.cpp - the prompt attention against a CPU reference in double over the same fp16
-// queries and the keys and values as the cache decodes them (fp16, E4M3, int8 with its group scales): 32 query heads
-// over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring of 4128 cells) and a global one, rows
-// that start past the window, the output times sigmoid of the gate. Each case also runs as two calls of other widths
-// and positions and must give the same bits, and a streamed cache (--kv-resident: the cells from `remote` on in
-// page-locked device-mapped host memory, their own stride; kernels.hpp SegKv) must give the all-resident cache's bits
+// queries and the keys and values as the cache decodes them (fp16, E4M3, int8 with its group scales, NVFP4 with its 16-channel
+// E4M3 scales): 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring of 4128 cells)
+// and a global one, rows that start past the window, the output times sigmoid of the gate. Each case also runs as two calls
+// of other widths and positions and must give the same bits, and a streamed cache (--kv-resident: the cells from `remote` on
+// in page-locked device-mapped host memory, their own stride; kernels.hpp SegKv) must give the all-resident cache's bits
 // below sm_90, where both run the same kernel. Exits 77 without a GPU. Cases follow PierpaoloPernici's community port.
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -38,6 +38,22 @@ void ck(cudaError_t e) {
 
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
+// NVFP4 (KvType::N4): the magnitudes of its E2M1 codes 0 .. 7 and the code nearest `v` as kv_fp4.cuh kv4_code picks it
+const double kMag4[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+uint8_t code4(float v) {
+    const float a = std::fabs(v);
+    int m;
+    if (a <= 0.25f) m = 0;
+    else if (a < 0.75f) m = 1;
+    else if (a <= 1.25f) m = 2;
+    else if (a < 1.75f) m = 3;
+    else if (a <= 2.5f) m = 4;
+    else if (a < 3.5f) m = 5;
+    else if (a <= 5.0f) m = 6;
+    else m = 7;
+    return (uint8_t) (m | (std::signbit(v) ? 8 : 0));
+}
+
 // One position's keys or values [KV][HD] into a cell of type t; dec gets the values the kernel reads back.
 void encode(mg::KvType t, const float* x, int kv, int hd, uint8_t* cell, double* dec) {
     if (t == mg::KvType::F16) {
@@ -52,6 +68,25 @@ void encode(mg::KvType t, const float* x, int kv, int hd, uint8_t* cell, double*
             cell[i] = b;
             dec[i] = __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
         }
+    } else if (t == mg::KvType::N4) {   // N4: codes [kv][hd / 2], then an E4M3 scale per 16 channels, padded to 16 bytes
+        constexpr int kStep = mg::kKvGroup4;
+        const int hb = hd / 2;
+        for (int h = 0; h < kv; ++h)
+            for (int g = 0; g < hd / kStep; ++g) {
+                float amax = 0.f;
+                for (int i = 0; i < kStep; ++i) amax = std::max(amax, std::fabs(x[h * hd + g * kStep + i]));
+                // the scale as kv_fp4.cuh kv4_scale_code writes it: amax / 6 to nearest E4M3, at least 2^-9
+                const uint8_t sb = (uint8_t) __nv_cvt_float_to_fp8(std::max(amax, 6.f * 0.001953125f) / 6.f, __NV_SATFINITE, __NV_E4M3);
+                const double s = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sb, __NV_E4M3)));
+                cell[kv * hb + h * (hd / kStep) + g] = sb;
+                for (int i = 0; i < kStep; i += 2) {
+                    const uint8_t c0 = code4(std::max(-6.f, std::min(6.f, (float) (x[h * hd + g * kStep + i] / s))));
+                    const uint8_t c1 = code4(std::max(-6.f, std::min(6.f, (float) (x[h * hd + g * kStep + i + 1] / s))));
+                    cell[h * hb + g * (kStep / 2) + i / 2] = (uint8_t) (c0 | (c1 << 4));
+                    dec[h * hd + g * kStep + i] = ((c0 & 8) ? -1 : 1) * kMag4[c0 & 7] * s;
+                    dec[h * hd + g * kStep + i + 1] = ((c1 & 8) ? -1 : 1) * kMag4[c1 & 7] * s;
+                }
+            }
     } else {   // I8: codes [kv][hd], then an fp16 scale per kKvGroup channels
         __half* scales = reinterpret_cast<__half*>(cell + (size_t) kv * hd);
         for (int g = 0; g < kv * hd / mg::kKvGroup; ++g) {
@@ -210,7 +245,7 @@ int main() {
         std::printf("skip: no GPU\n");
         return 77;
     }
-    for (const mg::KvType t : {mg::KvType::F16, mg::KvType::F8, mg::KvType::I8}) {
+    for (const mg::KvType t : {mg::KvType::F16, mg::KvType::F8, mg::KvType::I8, mg::KvType::N4}) {
         std::printf("-- %s\n", mg::kv_name(t));
         run("sliding window 2048, ring of 4128, rows 3000..3299", t, 2048, 4128, 3000, 300, 0.25, 37);
         run("global, rows 2048..2347 over every key", t, 0, 2048 + 300, 2048, 300, 0.25, 129);

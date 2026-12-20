@@ -6,6 +6,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
 
@@ -83,6 +84,27 @@ int main(int argc, char** argv) {
             o.model = pack;
             check(!a->finish_flags(o).has_value() && o.spec == block && a->planned_spec(o) == block,
                   "a pack with the drafter runs windows of its block (16) by default, one without plain decode");
+            // --kv-resident: the streamed cells are page-locked host memory, so a plan whose streamed cache is past the
+            // host's RAM is refused, and one within it holds (the dry run, model.cpp plan_memory)
+            const auto plan = [&](int64_t kv_resident, uint64_t host) {
+                model::MemoryAsk ask;
+                ask.req.paths = {pack};
+                ask.req.max_context = 8192;
+                ask.req.kv = "nvfp4";
+                ask.req.kv_resident = kv_resident;
+                ask.cards.push_back({0, 0, 64ull << 30, 64ull << 30, 0});
+                ask.host_available = host;
+                ask.kv = "nvfp4";
+                ask.context = 8192;
+                model::MemoryPlan p;
+                a->plan_memory(ask, p);
+                return p;
+            };
+            const model::MemoryPlan hosted = plan(1024, 1ull << 40);
+            check(hosted.why.empty() && hosted.host.pinned > 0, "--kv-resident 1024 fits 1 TiB of host RAM");
+            const model::MemoryPlan short_ = plan(1024, hosted.host.pinned / 2);
+            check(!short_.why.empty() && short_.why.find("page-locked host memory") != std::string::npos,
+                  "--kv-resident 1024 past the host's RAM is refused, not reported as fitting");
         }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

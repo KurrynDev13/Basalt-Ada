@@ -747,6 +747,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.why = model::plan_kv_floor(req.kv_floor, {{shape, budget, budget, (uint64_t) shape.plan.slots * kSessionGraphs, 0}}, laid);
         }
     }
+    // the streamed cells (--kv-resident) and the mapped weights are page-locked host memory: they must fit the host's
+    if (p.why.empty() && ask.host_available && p.host.pinned > ask.host_available)
+        p.why = "museglimmer: the page-locked host memory (" + std::to_string(p.host.pinned >> 20) +
+                " MiB, the streamed KV cells and the mapped weights) is past the " + std::to_string(ask.host_available >> 20) +
+                " MiB of host RAM available; raise --kv-resident or lower --max-context";
     p.cards.push_back(c);
     p.host.available = ask.host_available;
 }
