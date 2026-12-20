@@ -23,7 +23,7 @@ const Kernel& nvfp4_swiglu() {
 // loads, not the products, set a card's power at these widths), the weights staged by tensor copies; past 16 rows two
 // warps split a tile's columns; the same sums in the same order
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
-// Ada (sm_89) has no tensor copies: the same blocks load their weights with plain loads (the same sums)
+// below sm_90 there are no tensor copies: the same blocks load weights with plain loads
 constexpr bool kTM = BASALT_CUDA_CC >= 90;
 const Kernel& nvfp4_wide(int nt) {
     static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, kTM>(),

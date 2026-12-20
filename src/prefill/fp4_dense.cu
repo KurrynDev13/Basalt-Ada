@@ -961,7 +961,7 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
         std::exit(1);
     }
 #if BASALT_CUDA_CC < 100
-    // Ada: the SwiGLU in fp32 into a stream-ordered scratch, then quantize_static's rounding of it (the same values)
+    // below sm_100: SwiGLU in fp32 to scratch, then quantize_static rounds it
     float* f32 = nullptr;
     ck(cudaMallocAsync((void**) &f32, (size_t) tokens * (size_t) rows * sizeof(float), (cudaStream_t) stream),
        "swiglu scratch");

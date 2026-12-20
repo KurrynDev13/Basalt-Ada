@@ -1,11 +1,6 @@
-// src/models/museglimmer/kernels/attn_prompt_sm89.cuh - attn_prompt on Ada Lovelace (sm_89), included by
-// attn_prompt.cu. sm_89 has no tensor copies (cp.async.bulk.tensor) and no transaction mbarriers, so this version
-// drops the producer warp and the stage ring: every warp of the block loads a tile of keys and values (fp16
-// directly, int8, E4M3 and NVFP4 rows converted as they are read) into one shared-memory stage in the same 128-byte
-// swizzle, a block barrier, and the consumer warps then run the same fragment math as the sm_90+ kernel (the same
-// tiles on the same position grid, the same fp16 rounding, fp32 online softmax in base 2, the same output gate), so
-// a row's result does not depend on the call's other rows. Cells past the chunk's end read as zeros, as the
-// tensor map's out-of-bounds fill gives them.
+// attn_prompt below sm_90, included by attn_prompt.cu: without tensor copies or transaction barriers, every warp
+// loads a tile of keys and values into one swizzled stage, then the consumer warps run the sm_90 fragment math, so
+// results match it row for row. Cells past the chunks end read as zeros, like the tensor maps out-of-bounds fill.
 
 template <int KF, int kKeys>
 struct CfgAda {
@@ -40,7 +35,7 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
         const int c = tile * kKeys - kbase;
         return c >= cap ? c - cap : c;
     };
-    // tile `tile` into the stage: 2 * kKeys rows (keys, then values) of HD / 8 pieces of 8 halves, every thread a share
+    // tile `tile` into the stage: keys then values, every thread a share
     const auto load = [&](int tile) {
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
         const int c0 = cell0(tile);
@@ -67,7 +62,7 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
                     const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
                     out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
                                      *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
-                } else {   // int8: the code times its group scale, rounded to fp16 once (as the sm_90+ conversion)
+                } else {   // int8: code times group scale, rounded to fp16 once like the sm_90 path
                     const uint2 w2 = *reinterpret_cast<const uint2*>(crow + (int64_t) h * HD + 8 * c);
                     const __half* scales = reinterpret_cast<const __half*>(crow + scale_at);
                     const __half sc = scales[h * (HD / kKvGroup) + (8 * c) / kKvGroup];

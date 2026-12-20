@@ -492,7 +492,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     else if (p.kv_type == KvType::I8) launch<I8, 32, 4, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::N4) launch<N4, 32, 4, 3>(a, rows, G, st);
     else launch<F8, 48, 3, 2>(a, rows, G, st);
-#else   // Ada: the same tiles of keys (the same position grid), loaded by the whole block (attn_prompt_sm89.cuh)
+#else   // below sm_90: the same key tiles, loaded by the whole block
     if (p.kv_type == KvType::F16) launch_ada<F16, 48>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) launch_ada<I8, 32>(a, rows, G, st);
     else if (p.kv_type == KvType::N4) launch_ada<N4, 32>(a, rows, G, st);
