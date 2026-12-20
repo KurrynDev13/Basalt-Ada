@@ -30,8 +30,9 @@ int CardCut::card_of(int l) const {
 }
 
 model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, const model::GpuCards& cards, uint64_t main_fixed,
-                               uint64_t card_fixed, uint64_t reserve) {
+                               uint64_t card_fixed, uint64_t reserve, int64_t kv_resident) {
     const Geometry& g = pack.geo;
+    const int64_t res = resident_cells(context, kv_resident);
     model::SplitSpec s;
     s.layer.assign((size_t) g.n_layers, 0);
     for (const auto& [name, t] : pack.tensors) {
@@ -41,7 +42,8 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
     }
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
-        s.layer[(size_t) l] += 2 * (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd) * (ring ? (uint64_t) ring_cells(g) : (uint64_t) context);
+        s.layer[(size_t) l] +=
+            2 * (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd) * (ring ? (uint64_t) ring_cells(g) : (uint64_t) res);
     }
     for (size_t i = 0; i < cards.cards.size(); ++i) {
         s.fixed.push_back(card_fixed + (i == 0 ? main_fixed : 0));
@@ -92,7 +94,7 @@ model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
     const int n = std::max(flags_.sessions, 1);
     const bool draft = flags_.draft && pack_.geo.draft.layers > 0;
     return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, split_want_, kv_, n, flags_.vision, draft),
-                         card_fixed_bytes(pack_.geo, split_want_, n, draft), main_reserve(flags_));
+                         card_fixed_bytes(pack_.geo, split_want_, n, draft), main_reserve(flags_), flags_.kv_resident);
 }
 
 bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string&) {
@@ -139,7 +141,8 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
         uint64_t taken = 0;
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c)) taken += floor_shapes_[(size_t) k].plan.conv(want) + (k == 0 ? shared_bytes(g, want, kv_, n_sess, has_drafter()) : later_card_bytes(g, n_sess, has_drafter()));
-        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), gran, cut_.begin(c), cut_.end(c), c == 0);
+        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), gran, cut_.begin(c), cut_.end(c), c == 0,
+                                                  flags_.kv_resident);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess, has_drafter()) + kSessionOwn : later_card_bytes(g, n_sess, has_drafter()) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
@@ -174,17 +177,19 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     const uint64_t reserve = main_reserve(ask.req);
     const bool draft = ask.req.draft && g.draft.layers > 0;
     const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, want, kv, n, ask.req.vision, draft),
-                                                card_fixed_bytes(g, want, n, draft), reserve);
+                                                card_fixed_bytes(g, want, n, draft), reserve, ask.req.kv_resident);
+    const int64_t res = resident_cells(want, ask.req.kv_resident);
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
         const uint64_t cell = (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd);
-        const uint64_t at = 2 * cell * (ring ? (uint64_t) ring_cells(g) : (uint64_t) want);
+        const uint64_t at = 2 * cell * (ring ? (uint64_t) ring_cells(g) : (uint64_t) res);
         sk.layer.push_back(at);
         sk.layer_full.push_back(at);
-        sk.layer_token.push_back(ring ? 0 : 2 * cell);
+        sk.layer_token.push_back(ring || res < want ? 0 : 2 * cell);
     }
     sk.fixed = {(uint64_t) n * pool_fixed_bytes(g, ask.req.draft && g.draft.layers > 0)};
+    p.host.pinned += kv_remote_bytes(g, want, kv, n, ask.req.kv_resident);   // --kv-resident's streamed cells
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
         return;

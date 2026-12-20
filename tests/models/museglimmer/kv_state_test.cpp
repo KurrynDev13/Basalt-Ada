@@ -2,8 +2,10 @@
 // wrapped the window layers' rings, at --kv int8, fp16 and nvfp4: the drafter still offers its block on the wrapped cache, the
 // saved state is running_bytes() long, restored it saves to the same bytes and decodes the same greedy tokens; filled to
 // within 12 positions of the context end, fewer than a drafter block, the drafter offers nothing and the last positions
-// still decode. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either; the
-// drafter's checks need a pack that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
+// still decode. With --kv-resident the global layers' cells past the resident ones live in page-locked host memory: the
+// same prompt, the same greedy tokens as the all-resident session, and the parked cells read back and written again.
+// Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either; the drafter's
+// checks need a pack that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
 #include "models/museglimmer/adapter.hpp"
 
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -72,7 +74,7 @@ bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t 
 
 int32_t token_at(int64_t i) { return 1000 + (int32_t) ((i * 7919) % 100000); }
 
-void run(const std::string& pack, const char* kv, bool drafter) {
+void run(const std::string& pack, const char* kv, bool drafter, int64_t kv_resident = 0) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
     model::LoadRequest req;
@@ -82,12 +84,13 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     req.kv = kv;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
+    req.kv_resident = kv_resident;
     model::Started started;
     need(a->start(req, started), "start");
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
     need(s.kv_back(kContext), "kv_back");
-    const std::string at_kv = std::string(" (--kv ") + kv + ")";
+    const std::string at_kv = std::string(" (--kv ") + kv + (kv_resident > 0 ? ", --kv-resident " + std::to_string(kv_resident) : "") + ")";
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;
@@ -141,6 +144,42 @@ void run(const std::string& pack, const char* kv, bool drafter) {
     check(last.size() == 4 && last[0] >= 0, "the last positions still decode" + at_kv);
 }
 
+// The global layers' cells past `kv_resident` live in page-locked host memory: the prompt and the greedy tokens must be
+// the all-resident session's, and a parked conversation of the streamed state must give them back.
+std::vector<int32_t> tokens(const std::string& pack, const char* kv, int64_t kv_resident, int n) {
+    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    constexpr int kContext = 8192;
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = kContext;
+    req.sessions = 1;
+    req.kv = kv;
+    req.draft = false;
+    req.spec = 0;
+    req.kv_resident = kv_resident;
+    model::Started started;
+    need(a->start(req, started), "start");
+    model::ModelSession& s = *started.sessions.front();
+    need(s.prepare(), "prepare");
+    need(s.kv_back(kContext), "kv_back");
+    std::vector<int32_t> prompt(2048);
+    for (int i = 0; i < (int) prompt.size(); ++i) prompt[(size_t) i] = token_at(i);
+    model::PrefillRequest p;
+    p.tokens = prompt.data();
+    p.n_tokens = (int) prompt.size();
+    p.total_tokens = (int) prompt.size();
+    need(s.prefill_chunk(p), "prefill");
+    std::vector<int32_t> out = greedy(s, prompt.back(), 2048, n);
+    // the streamed cells parked and put back: the same tokens after
+    std::vector<core::ConversationKv> cells;
+    need(s.save_cells(cells, 2048 + n), "save_cells");
+    check(cells.size() == 13, std::string("a parked conversation holds the 13 global layers' cells (--kv ") + kv +
+                                     (kv_resident > 0 ? ", --kv-resident " + std::to_string(kv_resident) : "") + ")");
+    need(s.restore_cells(cells, 2048 + n), "restore_cells");
+    for (int32_t t : greedy(s, out.back(), 2048 + n, 8)) out.push_back(t);
+    return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -156,6 +195,12 @@ int main(int argc, char** argv) {
     const bool drafter = models::museglimmer::make_adapter()->planned_spec(o) > 0;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
     for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter);
+    // --kv-resident: the streamed cells must not change a token, and a parked conversation must read and write them
+    for (const char* kv : {"int8", "nvfp4"}) {
+        const std::vector<int32_t> base_toks = tokens(pack, kv, 0, 8);
+        const std::vector<int32_t> streamed_toks = tokens(pack, kv, 1024, 8);
+        check(base_toks == streamed_toks, std::string("--kv-resident 1024 gives the all-resident session's tokens (--kv ") + kv + ")");
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

@@ -100,6 +100,15 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
 quantized) and a tree window's kept path.
 
+`--kv-resident N` keeps each of the 13 global layers' first N cells on the card and the rest of `--max-context` in
+page-locked (device-mapped) host RAM, read over the bus by every decoded token, so the weights keep the VRAM those cells
+would have taken; the 39 window layers' rings stay in VRAM, and the KV pool's cells stop at the N resident ones. The
+tokens match the all-resident run on the measured arch (Ada, `--kv int8` and `--kv nvfp4`: the same greedy tokens and
+identical logits bits for the cells both paths read); decode slows as the conversation passes N positions. It applies to
+every `--kv` (the streamed cells are the same quantized cells as the resident ones). A streamed prompt chunk reads its
+two regions through the whole-block loader on every arch, so on sm_120 that path has not been measured against the
+all-resident one.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A

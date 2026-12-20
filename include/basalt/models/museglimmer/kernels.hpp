@@ -77,6 +77,11 @@ constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
 
 /// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a global
 /// layer's cap is its context, so the cell is the position).
+///
+/// K/V streaming (--kv-resident): the cells from `remote` on live in page-locked host memory, device-mapped, `fk` and `fv`
+/// their first ones `fcs` bytes apart; a global layer's `k`/`v` then hold its first `remote` cells, which is all the VRAM
+/// it keeps. `remote` is INT64_MAX without it: every cell in `k`/`v`. `fcs` is that layer's own stride: the block holds the
+/// layer's cells alone, not the pool's range of every cache.
 struct SegKv {
     void* k = nullptr;
     void* v = nullptr;
@@ -84,7 +89,25 @@ struct SegKv {
     /// Bytes from one cell to the next in `k` and in `v`: a conversation's caches in one range, a position's cells side by
     /// side (core::PooledKv::add_cells). 0: [cap][n_kv][hd] alone.
     int64_t cs = 0, vcs = 0;
+    void* fk = nullptr;
+    void* fv = nullptr;
+    int64_t fcs = 0;
+    int64_t remote = INT64_MAX;
 };
+/// The region of cell `cell` of a cache, `kind` 0 the keys and 1 the values: its first cell's address, the cell counted
+/// from there and that region's stride. The cells before `remote` are `k`/`v`'s (the card's), the rest `fk`/`fv`'s (host
+/// memory, read over the bus).
+struct KvCell {
+    void* base = nullptr;
+    int64_t cell = 0, cs = 0;
+};
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline KvCell kv_cell(const SegKv& c, int kind, int64_t cell) {
+    if (cell < c.remote) return {kind ? c.v : c.k, cell, kind ? c.vcs : c.cs};
+    return {kind ? c.fv : c.fk, cell - c.remote, c.fcs};
+}
 /// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
 /// (0: end to end).
 #if defined(__CUDACC__)

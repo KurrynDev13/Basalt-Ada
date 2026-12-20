@@ -40,6 +40,19 @@ __device__ __forceinline__ const SegKv& seg_kv(const KvSegs& kv, int row) {
     return kv.c[kv.at.n > 0 ? bk::seg_of(kv.at, row) : 0];
 }
 
+// A cache's cell: the region it is in (the card's before `remote`, the page-locked one from there) as the region's first
+// cell, the cell's index in it and its stride (kernels.hpp kv_cell).
+__device__ __forceinline__ KvCell cell_of(const SegKv& c, int kind, int64_t cell) {
+    const KvCell r = kv_cell(c, kind, cell);
+    return {r.base, r.cell, r.cs};
+}
+
+// The byte address of `off` in the cell of `kind` `cell` of the cache (the address of the region it lives in).
+__device__ __forceinline__ uint8_t* cell_at(const SegKv& c, int kind, int64_t cell, int64_t off) {
+    const KvCell r = cell_of(c, kind, cell);
+    return static_cast<uint8_t*>(r.base) + r.cell * r.cs + off;
+}
+
 // The rotation of a head row held across the warp: lanes 0..15 hold the first half's dims, 16..31 their partners. Dim i
 // (i < rot) becomes x_i cos - x_{i+h} sin, its partner x_{i+h} cos + x_i sin, the angle's cos and sin from the tables.
 __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos, const RopeTab& t) {
@@ -75,16 +88,13 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     if (lo >= pos) return;
     const SegKv& c = seg_kv(p.kv, r);
     const int64_t len = kv_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
-    const int64_t codes = p.kv_type == KvType::N4 ? len : (int64_t) p.sh.n_kv * kHeadDim * (p.kv_type == KvType::F16 ? 2 : 1);
-    const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
     const int L = (int) ((len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
     const int64_t n = (pos - lo) * 2 * L;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const int64_t key = lo + i / (2 * L);
         const int kind = (int) (i / L) & 1, j = (int) (i % L);
-        const int64_t cell = key % c.cap;
         const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
-        const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
+        const uint8_t* a = cell_at(c, kind, key % c.cap, off);
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
     }
 }
@@ -128,10 +138,11 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
         return;
     }
-    const int64_t cs = kind == 2 ? c.vcs : c.cs;
-    uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
+    const KvCell reg = cell_of(c, kind == 2, cell);
+    const int64_t at = reg.cell, cs = reg.cs;
+    uint8_t* base = static_cast<uint8_t*>(reg.base);
     if (p.kv_type == KvType::F16) {
-        __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
+        __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, at, sh.n_kv, head, kHeadDim, 2) + lane * D);
         o[0] = __floats2half2_rn(x[0], x[1]);
         o[1] = __floats2half2_rn(x[2], x[3]);
         return;
@@ -148,12 +159,12 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         uint32_t q[D];
 #pragma unroll
         for (int i = 0; i < D; ++i) q[i] = kv4_code(fminf(fmaxf(__fdiv_rn(x[i], sd), -6.0f), 6.0f));
-        uint8_t* cell0 = base + (cs ? cell * cs : cell * kv_cell_bytes(KvType::N4, sh.n_kv, kHeadDim));
+        uint8_t* cell0 = base + (cs ? at * cs : at * kv_cell_bytes(KvType::N4, sh.n_kv, kHeadDim));
         *reinterpret_cast<uint16_t*>(cell0 + head * rb + lane * 2) = (uint16_t) (q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
         if ((lane & 3) == 0) cell0[sh.n_kv * rb + head * (kHeadDim / kKvGroup4) + (lane >> 2)] = (uint8_t) sb;
         return;
     }
-    uint8_t* codes = base + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 1) + lane * D;
+    uint8_t* codes = base + kv_elem(cs, at, sh.n_kv, head, kHeadDim, 1) + lane * D;
     if (p.kv_type == KvType::F8) {   // unit scale, saturating
         uint32_t w = 0;
 #pragma unroll
@@ -177,7 +188,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     }
     *reinterpret_cast<uint32_t*>(codes) = w;
     if ((lane & 15) == 0) {
-        __half* sc = reinterpret_cast<__half*>(base + kv_elem(cs, cell, sh.n_kv, 0, kHeadDim, 1) + (int64_t) sh.n_kv * kHeadDim);
+        __half* sc = reinterpret_cast<__half*>(base + kv_elem(cs, at, sh.n_kv, 0, kHeadDim, 1) + (int64_t) sh.n_kv * kHeadDim);
         sc[head * (kHeadDim / kKvGroup) + (lane >> 4)] = sh16;
     }
 }
@@ -237,14 +248,13 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
 // grid (layer, k / v): a block copies its cache's cells of the path in order
 __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const SegKv& c = t.c[blockIdx.x];
-    uint8_t* base = static_cast<uint8_t*>(blockIdx.y ? c.v : c.k);
+    const int kind = (int) blockIdx.y;
     const int cb = t.cell_bytes[blockIdx.x];
-    const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : cb;
     const int n4 = cb / 4;
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((t.w0 + k) % c.cap) * stride);
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(cell_at(c, kind, (t.w0 + t.path[k]) % c.cap, 0));
+        uint32_t* dst = reinterpret_cast<uint32_t*>(cell_at(c, kind, (t.w0 + k) % c.cap, 0));
         for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
         __syncthreads();
     }

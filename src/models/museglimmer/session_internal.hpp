@@ -195,6 +195,10 @@ private:
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
                  bool tree = false);
+    /// The streamed cells of a global layer (`positions` past its first `remote`, in page-locked host memory) between a
+    /// parked conversation and the card: `k`/`v` hold them from cell `remote` on, as they hold the card's (session_state.cpp).
+    bool cells_remote(const SegKv& c, int64_t positions, const core::ConversationBuffer& k, const core::ConversationBuffer& v,
+                      bool to_host) const;
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
@@ -236,6 +240,8 @@ private:
     cudaStream_t stream_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
+    std::vector<void*> far_;                 // --kv-resident: the page-locked host memory of the global layers' streamed cells
+    void* far_ptr_ = nullptr;                // its device alias, the caches' `fk`/`fv` pointing into it
     std::vector<SegKv> caches_;              // [layer]
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
     std::shared_ptr<Shared> sh_;
