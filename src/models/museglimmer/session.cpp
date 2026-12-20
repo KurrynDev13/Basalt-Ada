@@ -132,6 +132,7 @@ Session::~Session() {
     split_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
+    for (void* p : far_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
     if (stream_) cudaStreamDestroy(stream_);
@@ -144,6 +145,21 @@ bool Session::init(std::string& err) {
     }
     bool ok = true;
     caches_.assign((size_t) g_.n_layers, SegKv{});
+    // --kv-resident: each global layer keeps its first `kept` cells on the card and the rest in one block of page-locked
+    // host memory, device-mapped, so every decoded token reads them over the bus and the card keeps the weights' room
+    const int64_t kept = m_.resident_cells();
+    if (const uint64_t far_b = m_.session_remote_bytes()) {
+        void* host = nullptr;
+        if (cudaHostAlloc(&host, far_b, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&far_ptr_, host, 0) != cudaSuccess) {
+            if (host) cudaFreeHost(host);
+            cudaGetLastError();
+            err = "out of page-locked memory for the streamed K/V (" + std::to_string(far_b >> 20) +
+                  " MiB); raise --kv-resident or lower --max-context";
+            return false;
+        }
+        far_.push_back(host);
+    }
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
     // while the session holds a conversation. On a split each card's layers from its own pool.
@@ -151,18 +167,19 @@ bool Session::init(std::string& err) {
     pooled_.resize((size_t) m_.cut().cards());
     uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter()), err);
     if (!fixed) return false;
+    uint8_t* far_at = static_cast<uint8_t*>(far_ptr_);
     for (int card = 0; card < m_.cut().cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
         std::vector<void*> full_at, ring_at;
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
+        std::vector<uint64_t> full, ring;
         {
-            std::vector<uint64_t> full, ring;
             pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
-            if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
+            if (!full.empty() && (full_cs = pooled.add_cells(full, kept, full_at, err)) == 0) return false;
             if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
-        size_t full_next = 0, ring_next = 0;
+        size_t full_next = 0, ring_next = 0, full_which = 0;   // full's cache index: two entries a global layer
         for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
             SegKv& c = caches_[(size_t) l];
             if (g_.swa[(size_t) l]) {
@@ -175,6 +192,14 @@ bool Session::init(std::string& err) {
                 c.k = full_at[full_next++];
                 c.v = full_at[full_next++];
                 c.cs = c.vcs = full_cs;
+                if (kept < c.cap) {   // the rest of them past `kept`: this layer's, `fcs` bytes a cell, in the host block
+                    c.remote = kept;
+                    c.fcs = cell_stride((int64_t) full[2 * full_which]);   // its own cell (the pool's range holds every cache's)
+                    c.fk = far_at;
+                    c.fv = far_at + c.fcs * (size_t) (c.cap - kept);
+                    far_at += 2 * c.fcs * (size_t) (c.cap - kept);
+                }
+                ++full_which;
             }
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it

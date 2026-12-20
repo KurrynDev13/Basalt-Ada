@@ -95,6 +95,10 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
+    /// The cells of each global layer a session keeps on the card (--kv-resident; the rest of them are in host memory).
+    int64_t resident_cells() const;
+    /// The page-locked host memory one session's streamed cells take (0 without --kv-resident).
+    uint64_t session_remote_bytes() const;
     int window_rows() const { return museglimmer::window_rows(sessions()); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -178,6 +182,17 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter);
+/// The page-locked (device-mapped) host memory the global layers' cells from `resident_cells` on take for `sessions` slots:
+/// what the start asks for beside the card's, and what a session's own block of it holds.
+uint64_t kv_remote_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, int64_t kv_resident);
+/// The cells of each global layer a session keeps on the card under --kv-resident `kv_resident`: that many, the rest of the
+/// context in page-locked host memory (0, or a context of `kv_resident` cells or fewer: every cell on the card).
+inline int64_t resident_cells(int64_t context, int64_t kv_resident) {
+    return kv_resident > 0 && kv_resident < context ? kv_resident : context;
+}
+/// A cell's bytes rounded up to the pool's 16-byte offset (core::PooledKv::add_cells): the stride of a layer's own block of
+/// cells in the host memory (kernels.hpp SegKv::fcs).
+inline int64_t cell_stride(int64_t cell_bytes) { return (cell_bytes + 15) & ~(int64_t) 15; }
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -197,12 +212,15 @@ void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, uint64_t gran,
-                                  int l0 = 0, int l1 = -1, bool main = true);
+                                  int l0 = 0, int l1 = -1, bool main = true, int64_t kv_resident = 0);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
+/// MuseGlimmerModel's figures of --kv-resident's cells, over the helpers above.
+inline int64_t MuseGlimmerModel::resident_cells() const { return museglimmer::resident_cells(ctx_, flags_.kv_resident); }
+inline uint64_t MuseGlimmerModel::session_remote_bytes() const { return kv_remote_bytes(pack_.geo, ctx_, kv_, 1, flags_.kv_resident); }
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets).
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets);
 

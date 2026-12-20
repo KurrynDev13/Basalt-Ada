@@ -49,11 +49,12 @@ KvType kv_type_of(const std::string& kv) {
 // A cell of a window layer (`window`) or a global one under --kv `kv`
 uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 
-// One conversation's caches and fixed region at `context` positions.
-uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
+// One conversation's caches and fixed region at `res` positions: a global layer's first `res` cells on the card and, past
+// those, page-locked host memory (kv_remote_bytes) instead of more of the card.
+uint64_t conv_bytes(const Geometry& g, KvType kv, bool drafter, int64_t res) {
     uint64_t n = pool_fixed_bytes(g, drafter);
     for (int l = 0; l < g.n_layers; ++l)
-        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
+        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) res);
     return n;
 }
 
@@ -79,6 +80,16 @@ uint64_t pool_fixed_bytes(const Geometry& g, bool drafter) {
     return logits_bytes(g) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0);
 }
 
+// The cells --kv-resident leaves off the card, in page-locked (device-mapped) host memory: the global layers' cells from
+// `res` (resident_cells) on, one conversation's slots of them, each layer's block its own cells (SegKv::fcs).
+uint64_t kv_remote_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, int64_t kv_resident) {
+    const int64_t res = resident_cells(context, kv_resident);
+    uint64_t n = 0;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (!g.swa[(size_t) l]) n += 2 * (uint64_t) cell_stride((int64_t) cell_bytes(g, kv, false)) * (uint64_t) (context - res);
+    return n * (uint64_t) std::max(sessions, 1);
+}
+
 void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
     const uint64_t st = ring_stride(g.draft);
     uint8_t* p = at + logits_bytes(g);
@@ -91,7 +102,7 @@ void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, uint64_t gran, int l0, int l1,
-                                  bool main) {
+                                  bool main, int64_t kv_resident) {
     const Geometry& g = pack.geo;
     std::vector<uint64_t> full, ring;
     int64_t ring_cap = 0;
@@ -102,11 +113,13 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
         return n;
     };
     const uint64_t fixed = main ? pool_fixed_bytes(g, drafter) : 0, full_b = stride(full), ring_b = stride(ring);
+    // --kv-resident: a global layer's cache stops at the cells it keeps on the card, the rest living in host memory
+    const int64_t res = resident_cells(context, kv_resident);
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
     s.plan.conv = [=](int64_t p) {
-        return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
+        return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, res) * full_b, gran) +
                core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
     };
     return s;
@@ -318,6 +331,16 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 }
 
 namespace {
+uint64_t resident_of(int64_t context, const model::LoadRequest& req) {
+    return (uint64_t) resident_cells(context, req.kv_resident);
+}
+
+int n_global_layers(const Geometry& g) {
+    int n = 0;
+    for (int l = 0; l < g.n_layers; ++l) n += g.swa[(size_t) l] ? 0 : 1;
+    return n;
+}
+
 uint64_t card_weights(const Pack& pack, int64_t want, bool drafter) {
     const Geometry& g = pack.geo;
     uint64_t weights = 0;
@@ -359,13 +382,19 @@ uint64_t place_native(const Pack& pack, uint64_t free, uint64_t need, uint64_t b
 }
 
 // Concurrent slots need logits, rings and draft context before they can share the elastic global cache.
-uint64_t slot_room(const Geometry& g, int sessions, KvType kv, bool draft) {
-    return (uint64_t) std::max(0, sessions - 1) * conv_bytes(g, 256, kv, draft);
+uint64_t slot_room(const Geometry& g, int sessions, KvType kv, bool draft, int64_t kv_resident) {
+    return (uint64_t) std::max(0, sessions - 1) * conv_bytes(g, kv, draft, resident_cells(256, kv_resident));
 }
 
 uint64_t mapped_budget(uint64_t available, uint64_t limit) {
     const uint64_t room = available > 4 * kGiB ? available - 4 * kGiB : 0;
     return std::min(room, limit ? limit : 4 * kGiB);
+}
+
+// What the mapped weights may take past the page-locked host memory a session's streamed cells hold there.
+uint64_t weight_budget(uint64_t available, uint64_t limit, uint64_t remote) {
+    const uint64_t budget = mapped_budget(available, limit);
+    return budget > remote ? budget - remote : 0;
 }
 }  // namespace
 
@@ -404,6 +433,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+    const int64_t res = (int64_t) resident_of(want, req);
     if (g.native) {
         const bool draft = req.draft && g.draft.layers > 0;
         size_t free = 0, total = 0;
@@ -411,10 +441,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const auto reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
                                                            models::kMuseglimmerReserve.mib, 0);
         const uint64_t need = shared_bytes(g, want, kv_, std::max(req.sessions, 1), draft) + (uint64_t) reserve.mib * kMiB +
-                              vision_room(pack_, req.vision, draft) + kSessionOwn + conv_bytes(g, want, kv_, draft) +
-                              slot_room(g, req.sessions, kv_, draft);
+                              vision_room(pack_, req.vision, draft) + kSessionOwn + conv_bytes(g, kv_, draft, res) +
+                              slot_room(g, req.sessions, kv_, draft, req.kv_resident);
         uint64_t weights = card_weights(pack_, want, draft);
-        const uint64_t pinned = place_native(pack_, free, need, mapped_budget(platform::available_memory(), req.resident_budget),
+        const uint64_t remote = kv_remote_bytes(g, want, kv_, std::max(req.sessions, 1), req.kv_resident);
+        // the streamed cells are page-locked host memory too: they come out of the mapped budget the weights are placed in
+        const uint64_t pinned = place_native(pack_, free, need, weight_budget(platform::available_memory(), req.resident_budget, remote),
                                              weights, &mapped_);
         if (weights > free || need > free - weights)
             return fail("GGUF weights and context exceed available VRAM and mapped RAM budget; try --spec 0 or a smaller quant");
@@ -512,11 +544,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
-    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess, has_drafter()) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
+    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess, has_drafter()) + spare + vision_extra + kSessionOwn +
+                              conv_bytes(g, kv_, has_drafter(), res);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), gran);
+    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), gran, 0, -1, true, req.kv_resident);
     floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
@@ -530,6 +563,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding "
                       "and head); context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, g.native ? "GGUF" : "NVFP4", (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
+    if (res < want)   // --kv-resident: the VRAM the streamed cells leave, and the host memory they take instead
+        basalt::log::info("basalt museglimmer", "KV resident: %lld of %lld cells of the %d global layers in VRAM, the rest in "
+                          "page-locked host RAM (%.2f GiB a session, read over the bus)",
+                          (long long) res, (long long) want, n_global_layers(g), (double) kv_remote_bytes(g, want, kv_, 1, req.kv_resident) / (double) kGiB);
     return {};
 }
 
@@ -585,10 +622,15 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     if (std::string e; !floors.empty() && !core::check_kv_floors(floors, e)) return {model::Status::Error, e};
     int64_t positions = INT64_MAX;   // the card that fills first
     for (int c = 0; c < cards; ++c)
-        if (const uint64_t pb = position_bytes(c)) positions = std::min(positions, (int64_t) (kv_pool(c).pool.budget() / pb));
+        if (const uint64_t pb = position_bytes(c)) {
+            const int64_t n = (int64_t) (kv_pool(c).pool.budget() / pb);
+            // --kv-resident: the global layers' cells on the card stop at resident_cells(); past them the pool holds the rings alone
+            positions = std::min(positions, resident_cells() < ctx_ ? std::min<int64_t>(n, resident_cells()) : n);
+        }
     basalt::log::info("basalt museglimmer", "KV pool: %.2f GiB%s for the running slots' logits (%.0f MiB each at least), rings and cells, "
-                      "%lld positions in all (%.1f KiB each)", (double) all / (double) kGiB, cards > 1 ? " over the cards" : "",
-                      (double) least_ / (double) kMiB, (long long) (positions == INT64_MAX ? 0 : positions), (double) position_bytes() / 1024.0);
+                      "%lld positions in all (%.1f KiB each%s)", (double) all / (double) kGiB, cards > 1 ? " over the cards" : "",
+                      (double) least_ / (double) kMiB, (long long) (positions == INT64_MAX ? 0 : positions), (double) position_bytes() / 1024.0,
+                      resident_cells() < ctx_ ? ", its cells from there in host RAM" : "");
     return {};
 }
 
@@ -664,17 +706,22 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter);
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
+    const int64_t res = resident_cells(want, req.kv_resident);
+    const uint64_t conv = kSessionOwn + conv_bytes(g, kv, drafter, res);
     uint64_t need = shared + c.reserve + conv;
+    const uint64_t remote = kv_remote_bytes(g, want, kv, (int) n_sess, req.kv_resident);   // --kv-resident's streamed cells
     if (g.native)
-        p.host.pinned = place_native(pack, c.free, need + slot_room(g, req.sessions, kv, drafter),
-                                     mapped_budget(ask.host_available, req.resident_budget), c.weights, nullptr);
+        p.host.pinned = place_native(pack, c.free, need + slot_room(g, req.sessions, kv, drafter, req.kv_resident),
+                                     weight_budget(ask.host_available, req.resident_budget, remote), c.weights, nullptr);
+    p.host.pinned += remote;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
+        if (!g.swa[(size_t) l] && res == want) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
-    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
+    const core::KvFloorShape shape =
+        kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true,
+                       req.kv_resident);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
@@ -700,6 +747,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.why = model::plan_kv_floor(req.kv_floor, {{shape, budget, budget, (uint64_t) shape.plan.slots * kSessionGraphs, 0}}, laid);
         }
     }
+    // the streamed cells (--kv-resident) and the mapped weights are page-locked host memory: they must fit the host's
+    if (p.why.empty() && ask.host_available && p.host.pinned > ask.host_available)
+        p.why = "museglimmer: the page-locked host memory (" + std::to_string(p.host.pinned >> 20) +
+                " MiB, the streamed KV cells and the mapped weights) is past the " + std::to_string(ask.host_available >> 20) +
+                " MiB of host RAM available; raise --kv-resident or lower --max-context";
     p.cards.push_back(c);
     p.host.available = ask.host_available;
 }

@@ -43,11 +43,11 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
             const int row = x / per_row, c = x - row * per_row;
             const int part = row >= kKeys, rr = row - part * kKeys;
             const int64_t cell = (int64_t) c0 + rr;
-            const uint8_t* base = static_cast<const uint8_t*>(part ? cache.v : cache.k);
             const int64_t cs = part ? cache.vcs : cache.cs;
             uint4 out = make_uint4(0u, 0u, 0u, 0u);
             if (cell < cells) {
-                const uint8_t* crow = base + cell * cs;
+                const KvCell reg = kv_cell(cache, part, cell);   // the card's cells before `remote`, the page-locked ones from there
+                const uint8_t* crow = static_cast<const uint8_t*>(reg.base) + reg.cell * (reg.cs ? reg.cs : cs);
                 if constexpr (C::kDirect) {
                     out = *reinterpret_cast<const uint4*>(crow + ((int64_t) h * HD + 8 * c) * 2);
                 } else if constexpr (KF == (int) KvType::N4) {

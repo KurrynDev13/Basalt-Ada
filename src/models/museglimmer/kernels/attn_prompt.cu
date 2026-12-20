@@ -414,8 +414,9 @@ MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint
 
 // The blocks of a chunk: full ones while they fill whole waves of the card's SMs (one block an SM), then the remaining
 // positions in at most one wave of smaller blocks, so the last wave's positions spread over every SM (a consumer alone on
-// its scheduler runs faster than two sharing one).  Every row's arithmetic is the same in any block.
-int shape(PromptArgs& a, int rows, int G) {
+// its scheduler runs faster than two sharing one).  Every row's arithmetic is the same in any block.  Shared with the
+// sm_89 path below (attn_prompt_sm89.cuh), which a streamed cache's chunk runs on every arch.
+inline int shape(PromptArgs& a, int rows, int G) {
     int dev = 0, sms = 1;   // the card it runs on (a split's cards differ)
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
@@ -469,9 +470,13 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
 }
 
-#else
-#include "attn_prompt_sm89.cuh"
 #endif  // BASALT_CUDA_CC >= 90
+
+// A streamed cache's chunk reads through the whole-block loader on every arch: see attn_prompt().
+#include "attn_prompt_sm89.cuh"
+
+// The tensor copies of a chunk read one contiguous region; a streamed cache has two (kernels.hpp SegKv).
+bool streamed(const SegKv& kv) { return kv.fk != nullptr; }
 
 }  // namespace
 
@@ -486,13 +491,22 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0};
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
+    // a streamed cache (--kv-resident: the cells from `remote` on in page-locked host memory) is read by the whole block,
+    // as below sm_90: its two regions are not one tensor copy's
+    const bool split = streamed(p.kv);
     // tiles of 48 keys (32 from an int8 cache, its conversion the slower), as many stages as fit one block an SM
 #if BASALT_CUDA_CC >= 90
-    if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
+    if (split) {
+        if (p.kv_type == KvType::F16) launch_ada<F16, 48>(a, rows, G, st);
+        else if (p.kv_type == KvType::I8) launch_ada<I8, 48>(a, rows, G, st);
+        else if (p.kv_type == KvType::N4) launch_ada<N4, 48>(a, rows, G, st);
+        else launch_ada<F8, 48>(a, rows, G, st);
+    } else if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) launch<I8, 32, 4, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::N4) launch<N4, 32, 4, 3>(a, rows, G, st);
     else launch<F8, 48, 3, 2>(a, rows, G, st);
 #else   // below sm_90: the same key tiles, loaded by the whole block
+    (void) split;
     if (p.kv_type == KvType::F16) launch_ada<F16, 48>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) launch_ada<I8, 32>(a, rows, G, st);
     else if (p.kv_type == KvType::N4) launch_ada<N4, 32>(a, rows, G, st);
