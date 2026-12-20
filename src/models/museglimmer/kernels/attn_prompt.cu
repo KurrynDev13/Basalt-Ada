@@ -59,6 +59,7 @@ __device__ __forceinline__ float ex2(float x) {
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ void bar_init(uint64_t* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(su32(b)), "r"(n));
 }
@@ -87,6 +88,8 @@ __device__ __forceinline__ void tma2(void* dst, const void* map, int c0, int c1,
                  "l"(map), "r"(c0), "r"(c1), "r"(su32(b))
                  : "memory");
 }
+
+#endif  // BASALT_CUDA_CC >= 90
 
 // A tensor map as a kernel argument (as fp4_dense.cu: the bytes at the alignment the hardware needs)
 struct alignas(64) MapArg {
@@ -119,6 +122,7 @@ struct PromptArgs {
 
 constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3)
 
+#if BASALT_CUDA_CC >= 90
 // KF: the cache format (KvType); kKeys keys a tile, kStages fp16 tile stages, kRawStages raw ones (int8, E4M3)
 template <int KF, int kKeys, int kStages, int kRawStages>
 struct Cfg {
@@ -406,6 +410,8 @@ MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint
     return d;
 }
 
+#endif  // BASALT_CUDA_CC >= 90
+
 // The blocks of a chunk: full ones while they fill whole waves of the card's SMs (one block an SM), then the remaining
 // positions in at most one wave of smaller blocks, so the last wave's positions spread over every SM (a consumer alone on
 // its scheduler runs faster than two sharing one).  Every row's arithmetic is the same in any block.
@@ -422,6 +428,7 @@ int shape(PromptArgs& a, int rows, int G) {
     return big + n_kv * ((a.split + a.small - 1) / a.small);
 }
 
+#if BASALT_CUDA_CC >= 90
 template <int KF, int kKeys, int kStages, int kRawStages = 0>
 void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
@@ -462,6 +469,10 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
 }
 
+#else
+#include "attn_prompt_sm89.cuh"
+#endif  // BASALT_CUDA_CC >= 90
+
 }  // namespace
 
 void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
@@ -476,10 +487,17 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
     // tiles of 48 keys (32 from an int8 cache, its conversion the slower), as many stages as fit one block an SM
+#if BASALT_CUDA_CC >= 90
     if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::I8) launch<I8, 32, 4, 3>(a, rows, G, st);
     else if (p.kv_type == KvType::N4) launch<N4, 32, 4, 3>(a, rows, G, st);
     else launch<F8, 48, 3, 2>(a, rows, G, st);
+#else   // Ada: the same tiles of keys (the same position grid), loaded by the whole block (attn_prompt_sm89.cuh)
+    if (p.kv_type == KvType::F16) launch_ada<F16, 48>(a, rows, G, st);
+    else if (p.kv_type == KvType::I8) launch_ada<I8, 32>(a, rows, G, st);
+    else if (p.kv_type == KvType::N4) launch_ada<N4, 32>(a, rows, G, st);
+    else launch_ada<F8, 48>(a, rows, G, st);
+#endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
 }

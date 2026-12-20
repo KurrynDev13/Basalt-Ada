@@ -23,20 +23,22 @@ const Kernel& nvfp4_swiglu() {
 // loads, not the products, set a card's power at these widths), the weights staged by tensor copies; past 16 rows two
 // warps split a tile's columns; the same sums in the same order
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
+// Ada (sm_89) has no tensor copies: the same blocks load their weights with plain loads (the same sums)
+constexpr bool kTM = BASALT_CUDA_CC >= 90;
 const Kernel& nvfp4_wide(int nt) {
-    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
-                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
-                        k4 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 2, true>(),
-                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
+    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, kTM>(),
+                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, kTM>(),
+                        k4 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 2, kTM>(),
+                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, kTM>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
 // a SwiGLU pair: 64-row blocks of both matrices, each 128-row scale line read by two blocks
 const Kernel& nvfp4_swiglu_wide(int nt) {
-    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
-                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, true>(),
-                        k4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2, true>(),
-                        k8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2, true>();
+    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, kTM>(),
+                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, kTM>(),
+                        k4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2, kTM>(),
+                        k8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2, kTM>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 

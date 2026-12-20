@@ -938,6 +938,7 @@ void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const flo
 void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
                 const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream) {
     check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu_f32");
+#if BASALT_CUDA_CC >= 100
     Params p{};
     p.gs = gs;
     p.ws[0] = s_gate;
@@ -945,6 +946,10 @@ void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const
     p.dst = dst;
     p.ld = ld;
     launch<true, false, false, true>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+#else
+    launch_ada<true, false, false, true>(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, dst, ld, nullptr,
+                                         (cudaStream_t) stream);
+#endif
 }
 
 void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows,
@@ -955,6 +960,15 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
         basalt::log::error("basalt", "fp4 dense: swiglu_quantize_static: %lld rows, or its output over its input", (long long) rows);
         std::exit(1);
     }
+#if BASALT_CUDA_CC < 100
+    // Ada: the SwiGLU in fp32 into a stream-ordered scratch, then quantize_static's rounding of it (the same values)
+    float* f32 = nullptr;
+    ck(cudaMallocAsync((void**) &f32, (size_t) tokens * (size_t) rows * sizeof(float), (cudaStream_t) stream),
+       "swiglu scratch");
+    swiglu_f32(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, f32, rows, stream);
+    quantize_static(f32, tokens, rows, rows, input_scale, out, out_gs, stream);
+    ck(cudaFreeAsync(f32, (cudaStream_t) stream), "swiglu scratch");
+#else
     Params p{};
     p.gs = gs;
     p.ws[0] = s_gate;
@@ -965,6 +979,7 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
     p.q_g = input_scale;
     p.q_cols = (int) rows;
     launch<true, false, false, true>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+#endif
 }
 
 }  // namespace basalt::prefill::fp4_dense
