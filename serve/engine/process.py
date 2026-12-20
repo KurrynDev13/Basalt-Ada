@@ -367,7 +367,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             with self.slot_cv:
                 self.proc = proc
         except OSError as e:                            # missing or not executable: nothing started, so this is a start error
-            raise EngineStartError(f"the engine could not be started: {e}", log) from e
+            # Windows CreateProcess errors can omit the executable that failed to launch.
+            reason = str(e) if e.filename else f"{Path(engine_bin).name}: {e}"
+            raise EngineStartError(f"the engine could not be started: {reason}", log) from e
         frame_pipes(proc, sink is not None or bool(stamped))
         if stamped:
             sink = stamped_writer(self.log)

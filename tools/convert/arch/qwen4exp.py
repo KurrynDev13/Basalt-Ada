@@ -169,7 +169,7 @@ class Qwen4Exp(Arch):
             f"{PLE_TENSOR} is {t.type_name}, which the engine cannot read "
             f"(accepted: IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, BF16 or EXL3R_<K>); "
             f"convert a GGUF whose n-gram table uses one of those types, or replace the table "
-            f"from the model's BF16 checkpoint with --splice PACK --ple-q iq4_nl (or q8_0) --checkpoint DIR"
+            f"from the model's BF16 checkpoint with --splice PACK --ple-q iq4_nl (or q8_0, bf16) --checkpoint DIR"
         )
 
     def default_name(self, first_gguf, kv, sections_from=False):

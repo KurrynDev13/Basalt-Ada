@@ -105,7 +105,7 @@
 "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"
 "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
 "                       give VRAM back to other programs between requests and take it back later\n"
-"  --release-vram-commit  --serve, Windows: give back the system commit WDDM charges for every GPU allocation (its eviction backing)\n"
+"  --release-vram-commit  --serve, Windows: release eligible large GPU eviction backing allocations\n"
 "                       once loaded and between requests; if another program then pushes the engine's VRAM out, the engine can hang\n"
 "  --max-running N      --serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n"
 "                       1 is the same as leaving it out).\n"

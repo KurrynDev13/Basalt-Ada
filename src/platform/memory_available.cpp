@@ -342,8 +342,10 @@ struct MemoryWatchdog {
                     std::lock_guard<std::mutex> lk(wait_mu);
                     if (stop) return;
                 }
+                if (crash_in_progress()) return;
                 LoadMemorySample sample{floor_bytes};
                 const uint64_t avail = sample_available_memory(&sample);
+                if (crash_in_progress()) return;
                 if (avail > 0 && avail < floor_bytes) {
                     const auto group = sample.group.string();
                     const uint64_t reserve = ram_reserve();
@@ -356,6 +358,7 @@ struct MemoryWatchdog {
                                        ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
                                                              reserve).c_str());
                     std::fflush(basalt::log::stream());
+                    if (crash_in_progress()) return;
                     hard_exit(1);
                 }
                 std::unique_lock<std::mutex> lk(wait_mu);

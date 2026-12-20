@@ -401,9 +401,8 @@ class EngineProcess(unittest.TestCase):
             script = Path(d) / "fake_engine.py"
             script.write_text(FAKE, encoding="utf-8")
             real = subprocess.Popen
-            with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script)], **kw)):
-                engine = ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))
-                self.addCleanup(engine.close)
+            with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script)], **kw)), \
+                    contextlib.closing(ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))) as engine:
                 stamps = {}
                 before = time.time()
                 self.assertEqual([t for t in engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps)

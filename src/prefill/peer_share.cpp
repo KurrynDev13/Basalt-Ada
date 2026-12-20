@@ -352,8 +352,8 @@ static void layout(const PeerShare::Dims& d, Peer&& peer, Host&& host) {
     }
 }
 
-uint64_t PeerShare::peer_bytes(const Dims& d) {
-    uint64_t sum = 0;
+uint64_t PeerShare::peer_bytes(const Dims& d, int peer_device) {
+    uint64_t sum = core::cuda_malloc_bytes(mmq::Context::fixup_bytes(peer_device));
     layout(d, [&](size_t b) { sum += (b + 255) / 256 * 256; }, [](size_t) {});
     return sum;
 }
@@ -418,8 +418,11 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
             m->w_dev = (float*) pv[i++];
             m->bounds_dev = (int32_t*) pv[i++];
             m->ctx = std::make_unique<mmq::Context>();
-            mmq::iota(m->ident, d.launch_rows, m->s_prod);
-            ok = cudaStreamSynchronize(m->s_prod) == cudaSuccess;
+            ok = m->ctx->reserve_fixup();
+            if (ok) {
+                mmq::iota(m->ident, d.launch_rows, m->s_prod);
+                ok = cudaStreamSynchronize(m->s_prod) == cudaSuccess;
+            }
         }
     }
     {

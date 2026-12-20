@@ -184,8 +184,10 @@ uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budge
     return derived_roof && peer_start ? 0 : budget_lend_room(budget_bytes, complement_bytes);
 }
 
-uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram) {
-    return total_ram > 0 ? std::min(room, total_ram * kPinnedArenaRoofPercent / 100) : room;
+uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram, uint64_t existing) {
+    if (!total_ram) return room;
+    const uint64_t roof = total_ram * kPinnedArenaRoofPercent / 100;
+    return existing >= roof ? 0 : std::min(room, roof - existing);
 }
 
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {

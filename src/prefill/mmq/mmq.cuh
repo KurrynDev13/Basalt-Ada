@@ -915,6 +915,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
+    static_assert(ggml_cuda_mmq_get_I(type, J, fallback) * J <= kMaxFixupElements);
     const bool fixup_needed = !whole && ntiles_dst % nsm != 0;
 
     ggml_cuda_pool & pool = ctx.pool(id);

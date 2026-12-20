@@ -111,8 +111,8 @@ inline constexpr uint64_t kPinnedArenaRoofPercent = 45;
 
 /// The most one page-locked arena may take under the Windows driver model (Windows, and WSL2 through it):
 /// the RAM room the machine offers, capped at kPinnedArenaRoofPercent of its total RAM (0 total: no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count
-/// against it.
-uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram);
+/// against it. A top-up shares the roof with the existing arena.
+uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram, uint64_t existing = 0);
 
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy
 /// (the caller copies out's bytes there).  False, and nothing changed, unless `in` is in the copy and `out` is not.
