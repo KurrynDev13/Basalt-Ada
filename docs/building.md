@@ -20,6 +20,12 @@ where to get it:
 `CMakePresets.json` needs CMake 3.30 or newer (it picks the host's preset file under `cmake/presets/`); a configure by hand
 needs 3.24.
 
+## The GPU architecture
+
+`CMAKE_CUDA_ARCHITECTURES` names the one compute capability a build is for: `89` (Ada Lovelace), `90` (Hopper), `120`
+(discrete Blackwell) or `121` (integrated Blackwell). A Hopper build runs the Ada kernel paths (`mma.sync`); the FP4
+conversions it needs are done in software, and the Blackwell-only `tcgen05` paths are not compiled in.
+
 ## The server's Python environment
 
 The `python_env` target, part of every build, runs `uv sync --locked --inexact` in the source tree: `.venv` there gets the
