@@ -170,12 +170,32 @@ std::vector<int32_t> tokens(const std::string& pack, const char* kv, int64_t kv_
     p.total_tokens = (int) prompt.size();
     need(s.prefill_chunk(p), "prefill");
     std::vector<int32_t> out = greedy(s, prompt.back(), 2048, n);
-    // the streamed cells parked and put back: the same tokens after
+    const std::string at_kv = std::string(" (--kv ") + kv + (kv_resident > 0 ? ", --kv-resident " + std::to_string(kv_resident) : "") + ")";
+    // the streamed cells parked and put back: the live cache overwritten by another prompt first, so a restore that
+    // writes nothing cannot pass, and the restored cells read back as the bytes saved, giving the same tokens after
     std::vector<core::ConversationKv> cells;
     need(s.save_cells(cells, 2048 + n), "save_cells");
-    check(cells.size() == 13, std::string("a parked conversation holds the 13 global layers' cells (--kv ") + kv +
-                                     (kv_resident > 0 ? ", --kv-resident " + std::to_string(kv_resident) : "") + ")");
+    check(cells.size() == 13, "a parked conversation holds the 13 global layers' cells" + at_kv);
+    std::vector<int32_t> other(2048);
+    for (int i = 0; i < (int) other.size(); ++i) other[(size_t) i] = token_at(i + 12345);
+    model::PrefillRequest o;
+    o.tokens = other.data();
+    o.n_tokens = (int) other.size();
+    o.total_tokens = (int) other.size();
+    need(s.prefill_chunk(o), "prefill the other prompt");
+    std::vector<core::ConversationKv> live;
+    need(s.save_cells(live, 2048 + n), "save_cells of the other prompt");
+    bool differ = live.size() == 13 && cells.size() == 13;
+    for (size_t i = 0; differ && i < cells.size(); ++i)
+        if (live[i].k == cells[i].k && live[i].v == cells[i].v) differ = false;
+    check(differ, "another prompt's cells differ from the parked ones" + at_kv);
     need(s.restore_cells(cells, 2048 + n), "restore_cells");
+    std::vector<core::ConversationKv> back;
+    need(s.save_cells(back, 2048 + n), "save_cells of the restored cells");
+    bool same = back.size() == cells.size();
+    for (size_t i = 0; same && i < cells.size(); ++i)
+        if (back[i].k != cells[i].k || back[i].v != cells[i].v) same = false;
+    check(same, "the restored global layers' cells are the bytes saved" + at_kv);
     for (int32_t t : greedy(s, out.back(), 2048 + n, 8)) out.push_back(t);
     return out;
 }
