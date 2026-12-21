@@ -102,3 +102,16 @@ vision tensor of the release is in the pack. A pack with the drafter takes `--dr
 `config.json` are checked against `meta.drafter`, and every drafter tensor byte for byte the same way. It exits 0 when
 everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.
+
+## STQ packs
+
+A dense STQ-Trellis (`PAIR1`) pack stores `attn_qgkv`, `attn_output`, `ffn_gate`, `ffn_up` and `ffn_down` as
+PAIR1 blobs. Each layer's MLP uses one weight format across gate, up and down, with independent PAIR1 rates per matrix.
+The token embedding, output head, norms, vision tower and DFlash 2 drafter use the original release formats.
+
+- **Section & types:** STQ projection tensors live in the `stq` section under the same tensor names (`<name>.weight`)
+  with type IDs `192..212` corresponding to `rate_n = 24..64` (step 2, 1.50 to 4.00 bpw) and shape `[K, rows]`.
+- **Metadata:** `meta.stq` records the STQ format metadata and per-projection layout (`stq.layout`); `attn_qgkv` keeps the
+  same stacked `[q, gate, k, v]` row layout as the NVFP4 pack.
+- **Verification:** `python3 tools/convert/verify_museglimmer_stq.py --pack PACK` checks section hashes, tensor shapes
+  and `STQ_PAIR1` byte lengths. Add `--checkpoint DIR` to compare dequantized projections against the BF16 checkpoint.

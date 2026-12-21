@@ -1,8 +1,17 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
-  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
+  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
+  src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
+  src/models/museglimmer/kernels/stq_prompt.cu)
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC ${_gpu_runtime_target})
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
+  add_library(museglimmer_stq_mxfp8 STATIC src/models/museglimmer/kernels/stq_prompt_mxfp8.cu)
+  set_target_properties(museglimmer_stq_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A} CUDA_STANDARD 20)
+  target_include_directories(museglimmer_stq_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
+  target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8)
+endif()
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/native.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
@@ -16,6 +25,19 @@ include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
 
 if(BUILD_TESTING)
+  add_executable(museglimmer_stq_dense_parity tests/models/museglimmer/stq_dense_parity.cu)
+  target_link_libraries(museglimmer_stq_dense_parity PRIVATE museglimmer_kernels kernels kernels_cpu window_gemm ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_stq_dense_parity COMMAND museglimmer_stq_dense_parity)
+  set_tests_properties(museglimmer_stq_dense_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(museglimmer_stq_prompt_parity tests/models/museglimmer/stq_prompt_parity.cu)
+  target_link_libraries(museglimmer_stq_prompt_parity PRIVATE museglimmer_kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_stq_prompt_parity COMMAND museglimmer_stq_prompt_parity)
+  set_tests_properties(museglimmer_stq_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(museglimmer_stq_pack_test tests/models/museglimmer/stq_pack_test.cpp)
+  target_include_directories(museglimmer_stq_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(museglimmer_stq_pack_test PRIVATE model_museglimmer model_file)
+  basalt_cpu_test(NAME museglimmer_stq_pack COMMAND museglimmer_stq_pack_test)
+  set_tests_properties(museglimmer_stq_pack PROPERTIES SKIP_RETURN_CODE 77)
   # what the adapter answers, and a given pack's metadata (CPU)
   add_executable(museglimmer_adapter_test tests/models/museglimmer/adapter_test.cpp)
   target_include_directories(museglimmer_adapter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

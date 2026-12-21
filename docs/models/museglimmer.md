@@ -11,6 +11,25 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
+### Dense STQ-Trellis
+
+Muse Glimmer can load Basalt dense STQ-Trellis (`PAIR1`) packs. Attention and MLP projections can use per-matrix rates from
+1.50 to 4.00 bits per weight. The token embedding, output head, norms, vision tower and optional drafter use the release
+formats. A layer's three MLP projections use PAIR1 together or use NVFP4 together.
+
+On Ada, decode and prompt use FP16 tensor-core products with on-the-fly trellis decoding. The same pack can run with
+continuous batching, DFlash 2, vision and split GPUs. Single-card fit depends on the pack's rates, context, KV format and
+whether the drafter is loaded. See the [pack format](../model-file/museglimmer.md#stq-packs) and
+[arithmetic](../precision/museglimmer.md#stq-packs).
+
+For a 12 GB card, start with `2.00bpw-Attn2.50` (7.54 GiB of text weights) and an 8K context.
+The `2.50bpw-Attn3.00` pack needs 9.00 GiB for text weights before KV and workspace.
+[Published packs](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt)
+
+```sh
+basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --max-context 8192 --kv int8 --spec 0 --vram-reserve-mib 384
+```
+
 ### GGUF on Ada
 
 Convert a single [Unsloth Glimmer 1.5 30B GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)

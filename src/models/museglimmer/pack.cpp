@@ -5,15 +5,39 @@
 
 #include "basalt/model/pack_json.hpp"
 
+#include <charconv>
+#include <string_view>
+#include <utility>
+
 namespace basalt::models::museglimmer {
 namespace {
 
 using core::Json;
 using namespace basalt::model::pack_json;
 
+bool stq_projection(std::string_view name, const Geometry& g, int64_t& rows, int64_t& K) {
+    if (g.native || !name.starts_with("blk.")) return false;
+    name.remove_prefix(4);
+    int layer = 0;
+    const auto [end, ec] = std::from_chars(name.data(), name.data() + name.size(), layer);
+    // Match the decimal layer index used by the loader's tensor lookup.
+    if (ec != std::errc{} || layer < 0 || layer >= g.n_layers || name[0] == '-' ||
+        (end - name.data() > 1 && name[0] == '0'))
+        return false;
+    name.remove_prefix(end - name.data());
+    const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    if (name == ".attn_qgkv.weight") rows = 2 * qd + 2 * kd, K = g.n_embd;
+    else if (name == ".attn_output.weight") rows = g.n_embd, K = qd;
+    else if (name == ".ffn_gate.weight" || name == ".ffn_up.weight") rows = g.n_ff, K = g.n_embd;
+    else if (name == ".ffn_down.weight") rows = g.n_embd, K = g.n_ff;
+    else return false;
+    return true;
+}
+
 }  // namespace
 
-bool open_pack(const std::string& path, Pack& p, std::string& err) {
+bool open_pack(const std::string& path, Pack& out, std::string& err) {
+    Pack p;
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
@@ -121,6 +145,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
         std::string section = "gguf";
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
+        r.section = section;
         const core::ModelFile::Section* sec = p.file.find(section);
         if (!sec) {
             err = path + ": tensor " + name + " names a missing section " + section;
@@ -132,8 +157,89 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         r.offset = sec->offset + off->u64();
+        int n = 0;
+        if (stq_pair_type(r.type, n)) {
+            if (section != "stq") {
+                err = path + ": STQ_PAIR1 tensor " + name + " must live in section stq, got " + section;
+                return false;
+            }
+            if (r.shape.size() != 2) {
+                err = path + ": STQ_PAIR1 tensor " + name + " needs a 2-D shape [K, rows]";
+                return false;
+            }
+            int64_t rows = 0, K = 0;
+            if (!stq_projection(name, g, rows, K) || K <= 0 || rows <= 0 || K % 128 || rows % 128 ||
+                r.shape[0] != (uint64_t) K || r.shape[1] != (uint64_t) rows) {
+                err = path + ": invalid Muse Glimmer STQ_PAIR1 projection or shape: " + name;
+                return false;
+            }
+            if ((uint64_t) rows > UINT64_MAX / (uint64_t) K / (uint64_t) n) {
+                err = path + ": STQ_PAIR1 tensor " + name + " has a geometry too large to size";
+                return false;
+            }
+            const uint64_t want = stq_pair_blob_bytes(rows, K, n);
+            if (r.bytes != want) {
+                err = path + ": STQ_PAIR1 tensor " + name + " has " + std::to_string(r.bytes) + " bytes, expected " +
+                      std::to_string(want) + " for rate n=" + std::to_string(n);
+                return false;
+            }
+            if (const Json* rn = t.get("rate_n"); rn && (!rn->is_number() || rn->num() != n)) {
+                err = path + ": STQ_PAIR1 tensor " + name + " rate_n does not match type_id rate " + std::to_string(n);
+                return false;
+            }
+            if (off->u64() % 256 != 0) {
+                err = path + ": STQ_PAIR1 tensor " + name + " offset is not 256-byte aligned";
+                return false;
+            }
+            r.rate_n = n;
+            p.has_stq = true;
+        }
         p.tensors.emplace(name, std::move(r));
     }
+    if (p.has_stq) {
+        const Json* sm = meta.get("stq");
+        if (!sm || !sm->is_object()) {
+            err = path + ": STQ pack has no meta.stq";
+            return false;
+        }
+        auto eq = [&](const char* k, const char* want) {
+            const Json* j = sm->get(k);
+            return j && j->is_string() && j->s == want;
+        };
+        if (!eq("format", "stq dense pair1 v1") || !eq("codebook", "pair1-w16-v1") ||
+            !eq("codebook_digest", "c089b4eb") || !eq("tile_order", "pair_major")) {
+            err = path + ": meta.stq does not name dense pair1-w16-v1 / pair_major / c089b4eb";
+            return false;
+        }
+        if (const Json* h = sm->get("hadamard"); !h || !h->is_number() || h->num() != 128) {
+            err = path + ": meta.stq.hadamard must be 128";
+            return false;
+        }
+        if (!p.file.find("stq.layout")) {
+            err = path + ": STQ pack has no stq.layout section";
+            return false;
+        }
+        std::vector<uint8_t> layout;
+        if (!p.file.read("stq.layout", layout, err)) return false;
+        const std::string text((const char*) layout.data(), layout.size());
+        if (text.rfind("# stq dense pair1 v1", 0) != 0 || text.find("codebook=pair1-w16-v1") == std::string::npos ||
+            text.find("tile_order=pair_major") == std::string::npos || text.find("digest=c089b4eb") == std::string::npos) {
+            err = path + ": stq.layout does not carry the dense pair1-w16-v1 header";
+            return false;
+        }
+        // The fused MLP consumes all three projections in the same weight format.
+        for (int l = 0; l < g.n_layers; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            int stq_ffn = 0;
+            for (const char* proj : {"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"})
+                if (const TensorRef* t = p.find(b + proj)) stq_ffn += t->rate_n != 0;
+            if (stq_ffn != 0 && stq_ffn != 3) {
+                err = path + ": " + b + "ffn requires gate, up and down in STQ_PAIR1 when any is in STQ_PAIR1";
+                return false;
+            }
+        }
+    }
+    out = std::move(p);
     return true;
 }
 

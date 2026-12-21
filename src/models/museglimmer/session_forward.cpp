@@ -88,6 +88,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.pos = a.pos + r0;
         g.gate = a.gate + (size_t) r0 * a.ld_gate;
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+        if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
@@ -156,7 +157,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             native_product(w.v, x.act, v, rows, x.ws, st);
             p.k = k, p.v = v, p.ldq = qd, p.ldk = p.ldv = kd;
         } else {
-            product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+            if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+            else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
             p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         }
         p.pos = pos;
@@ -175,17 +177,30 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
-        if (g_.hierarchical && !s.window)
-            zha::attend(m_.hierarchy()[l], {a.pos, a.q, s.n_head, 1.f, nullptr, nullptr, nullptr, nullptr,
-                                             a.gate, a.ld_gate, a.act}, rows, st);
-        else
+        const bool hierarchical = g_.hierarchical && !s.window;
+        if (w.stq_o.blob && !hierarchical) {
+            a.stq_suh = w.stq_o.suh();
+            a.stq_hi = x.stq.act_hi;
+            a.stq_inv = x.stq.act_inv;
+            a.stq_T = rows;
+        }
+        if (hierarchical) {
+            zha::attend(m_.hierarchy()[l], {a.pos, a.q, s.n_head, 1.f, w.stq_o.blob ? x.tmp : nullptr,
+                                           nullptr, nullptr, nullptr, a.gate, a.ld_gate,
+                                           w.stq_o.blob ? nullptr : a.act}, rows, st);
+        } else {
             attn_rows(a, qd, rows, st);
-        product(x, w.o, x.tmp, E, rows, x.act, st);
-        // the post-attention norm and residual, then the MLP's input
+        }
+        if (a.stq_suh) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.tmp, false, x.tmp, E, rows, x.stq, st);
+        else product(x, w.o, x.tmp, E, rows, x.act, st);
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
-        // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
-        if (g_.native) {
+        if (w.stq_gate.blob) {
+            stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
+                          x.stq, st);
+        } else if (g_.native) {
             native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
@@ -196,8 +211,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;
             wg::gemm(c, x.act, rows, x.ws, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
-        product(x, w.down, x.mlp, E, rows, x.act_h, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
