@@ -10,10 +10,14 @@ import argparse
 import base64
 import json
 import mimetypes
+import os
 import pathlib
 import sys
 import time
 import urllib.request
+
+# the server's --api-key, when it runs with one: --key, else BKEY in the environment
+KEY = ""
 
 # name -> (question, words of which every group needs one in the answer; answers are lower-cased)
 CASES = {
@@ -32,7 +36,10 @@ CASES = {
 
 
 def post(base, body, timeout=900):
-    req = urllib.request.Request(base + "/v1/chat/completions", headers={"Content-Type": "application/json"},
+    headers = {"Content-Type": "application/json"}
+    if KEY:
+        headers["Authorization"] = "Bearer " + KEY
+    req = urllib.request.Request(base + "/v1/chat/completions", headers=headers,
                                  data=json.dumps({"model": "m", "temperature": 0, "max_tokens": 700, "reasoning_effort": "low", **body}).encode())
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
@@ -63,7 +70,10 @@ def text_speed(base, warm=1, runs=3):
 def make(d):
     from PIL import Image, ImageDraw, ImageFont
     d.mkdir(parents=True, exist_ok=True)
-    f = lambda s: ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", s)
+    font = next((p for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                              "C:/Windows/Fonts/DejaVuSans-Bold.ttf")
+                 if pathlib.Path(p).is_file()), "DejaVuSans-Bold.ttf")
+    f = lambda s: ImageFont.truetype(font, s)
 
     def new(w=448, h=336, c="white"):
         im = Image.new("RGB", (w, h), c)
@@ -139,10 +149,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base")
     ap.add_argument("--images", required=True)
+    ap.add_argument("--key", default=os.environ.get("BKEY", ""), help="the server's --api-key (default: $BKEY)")
     ap.add_argument("--out")
     ap.add_argument("--make", action="store_true", help="draw the synthetic pictures into --images and stop")
     ap.add_argument("--compare", nargs=2, metavar="JSON")
     a = ap.parse_args()
+    global KEY
+    KEY = a.key
     d = pathlib.Path(a.images)
     if a.make:
         make(d)
