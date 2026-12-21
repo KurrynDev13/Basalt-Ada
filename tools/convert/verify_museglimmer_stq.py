@@ -3,8 +3,9 @@
 Three-stage verification (see Dokumente/Antigravity/museglimmer_stq_implementierungsplan.md § 2.3):
 
   1. Structure / SHA-256: section hashes, alignment, meta.stq header, stq.layout vs meta.tensors,
-     blob byte accounting, fp16 vector finiteness, attn_qgkv 128-row block invariant, and no
-     experts/experts.layout v8 sections.
+     blob byte accounting, fp16 vector finiteness, every projection's name and shape against the
+     geometry in meta.gguf_kv, per-layer all-or-none STQ FFN, attn_qgkv 128-row block invariant,
+     and no experts/experts.layout v8 sections.
   2. Dequant checksum / NMSE: optional `--checkpoint DIR` (BF16 master) dequantizes every STQ tensor
      with tools/convert/stq.py and reports NMSE, cosine, norm ratio and a dequant SHA-256.  If
      meta.stq.tensors[name].dequant_sha256 is present it is compared.
@@ -43,6 +44,7 @@ PAIR1_TYPE_BASE = 192
 PAIR1_N_MIN = 24
 PAIR1_N_MAX = 64
 PROJECTIONS = ("attn_qgkv", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
+FFN_PROJECTIONS = ("ffn_gate", "ffn_up", "ffn_down")
 QGKV_PARTS = {"q": 4096, "gate": 4096, "k": 256, "v": 256}
 N_LAYERS = 52
 TEXT = "model.language_model."
@@ -120,6 +122,52 @@ def _read_slice(mf: ModelFile, section: str, offset: int, size: int) -> bytes:
     return raw
 
 
+def _stq_geometry(meta: dict[str, Any]) -> dict[str, int]:
+    """Muse Glimmer's geometry from meta.gguf_kv -- the loader's own source (src/models/museglimmer/pack.cpp)."""
+    kv = meta.get("gguf_kv")
+    if not isinstance(kv, dict):
+        raise VerifyError("meta.gguf_kv missing")
+
+    def num(key: str) -> int:
+        v = kv.get("museglimmer." + key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise VerifyError(f"meta.gguf_kv lacks museglimmer.{key}")
+        return int(v)
+
+    return {"layers": num("block_count"), "embd": num("embedding_length"), "ff": num("feed_forward_length"),
+            "heads": num("attention.head_count"), "kv_heads": num("attention.head_count_kv"),
+            "hd": num("attention.key_length")}
+
+
+def _stq_name(name: str) -> tuple[int, str]:
+    """Parse `blk.<layer>.<projection>.weight`; reject any other STQ tensor name."""
+    parts = name.split(".")
+    if len(parts) != 4 or parts[0] != "blk" or parts[3] != "weight":
+        raise VerifyError(f"unsupported STQ tensor name {name!r}")
+    try:
+        layer = int(parts[1])
+    except ValueError:
+        raise VerifyError(f"unsupported STQ tensor name {name!r}") from None
+    proj = parts[2]
+    if proj not in PROJECTIONS:
+        raise VerifyError(f"unsupported STQ projection {name!r}")
+    return layer, proj
+
+
+def _expected_rows_K(proj: str, geo: dict[str, int]) -> tuple[int, int]:
+    """A projection's [rows, K] in HF orientation from the pack geometry (mirrors pack.cpp's stq_projection)."""
+    qd, kd = geo["heads"] * geo["hd"], geo["kv_heads"] * geo["hd"]
+    if proj == "attn_qgkv":
+        return 2 * qd + 2 * kd, geo["embd"]
+    if proj == "attn_output":
+        return geo["embd"], qd
+    if proj in ("ffn_gate", "ffn_up"):
+        return geo["ff"], geo["embd"]
+    if proj == "ffn_down":
+        return geo["embd"], geo["ff"]
+    raise VerifyError(f"unsupported STQ projection {proj!r}")
+
+
 def _check_attn_qgkv_invariant(name: str, rows: int, K: int, n: int) -> None:
     if not name.endswith(".attn_qgkv.weight"):
         return
@@ -155,6 +203,7 @@ def _check_layout_and_meta(mf: ModelFile, meta: dict[str, Any]) -> tuple[dict[st
         raise VerifyError("section stq.layout missing")
     if "stq" not in mf.sections:
         raise VerifyError("section stq missing")
+    geo = _stq_geometry(meta)
     layout = parse_dense_layout(mf.read("stq.layout").decode("utf-8"))
     tensors = meta.get("tensors")
     if not isinstance(tensors, dict):
@@ -183,7 +232,18 @@ def _check_layout_and_meta(mf: ModelFile, meta: dict[str, Any]) -> tuple[dict[st
             raise VerifyError(f"{name}: offset {t.get('offset')} != layout {le['offset']}")
         if t.get("how") != "stq_pair1":
             raise VerifyError(f"{name}: how {t.get('how')!r}, expected stq_pair1")
+        layer, proj = _stq_name(name)
+        if layer < 0 or layer >= geo["layers"]:
+            raise VerifyError(f"{name}: layer {layer} outside 0..{geo['layers'] - 1}")
+        erows, eK = _expected_rows_K(proj, geo)
+        if (le["rows"], le["K"]) != (erows, eK):
+            raise VerifyError(f"{name}: geometry {le['rows']}x{le['K']}, expected {erows}x{eK} for {proj}")
         _check_attn_qgkv_invariant(name, le["rows"], le["K"], le["rate_n"])
+    # The fused MLP consumes all three FFN projections in the same format: a layer carries either none or all three.
+    for l in range(geo["layers"]):
+        have = sum(1 for p in FFN_PROJECTIONS if f"blk.{l}.{p}.weight" in layout["tensors"])
+        if have not in (0, 3):
+            raise VerifyError(f"blk.{l}: ffn requires gate, up and down in STQ_PAIR1 when any is in STQ_PAIR1")
     # Dense invariant: no experts section / experts.layout v8.
     if "experts" in mf.sections or "experts.layout" in mf.sections:
         raise VerifyError("dense STQ pack must not carry experts / experts.layout v8 sections")
@@ -306,9 +366,10 @@ def _dequant_tensor(mf: ModelFile, le: dict[str, Any]) -> np.ndarray:
     return np.ascontiguousarray(w.T)  # [rows, K]
 
 
-def _check_dequant(mf: ModelFile, layout: dict[str, Any], checkpoint: pathlib.Path,
+def _check_dequant(mf: ModelFile, layout: dict[str, Any], stq_meta: dict[str, Any], checkpoint: pathlib.Path,
                    max_nmse: float | None) -> list[dict[str, Any]]:
     reader = _SafetensorsReader(checkpoint)
+    meta_tensors = stq_meta.get("tensors") if isinstance(stq_meta.get("tensors"), dict) else {}
     report = []
     for name, le in layout["tensors"].items():
         hf_names = _hf_names_for_pack(name)
@@ -329,6 +390,10 @@ def _check_dequant(mf: ModelFile, layout: dict[str, Any], checkpoint: pathlib.Pa
         if max_nmse is not None and nmse > max_nmse:
             raise VerifyError(f"{name}: NMSE {nmse:.6g} > {max_nmse:.6g}")
         dequant_sha = hashlib.sha256(np.ascontiguousarray(w.astype("<f4")).tobytes()).hexdigest()
+        mt = meta_tensors.get(name)
+        want = mt.get("dequant_sha256") if isinstance(mt, dict) else None
+        if want is not None and dequant_sha != want:
+            raise VerifyError(f"{name}: dequant_sha256 {dequant_sha} != meta.stq.tensors {want}")
         report.append({
             "name": name, "nmse": nmse, "cos": cos, "norm_ratio": norm_ratio,
             "dequant_sha256": dequant_sha,
@@ -401,7 +466,7 @@ def verify(pack: str | pathlib.Path, checkpoint: str | pathlib.Path | None = Non
     if base is not None:
         report["base"] = _check_base_unchanged(mf, meta, pathlib.Path(base))
     if checkpoint is not None:
-        report["dequant"] = _check_dequant(mf, layout, pathlib.Path(checkpoint), max_nmse)
+        report["dequant"] = _check_dequant(mf, layout, stq_meta, pathlib.Path(checkpoint), max_nmse)
     return report
 
 

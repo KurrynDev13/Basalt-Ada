@@ -22,7 +22,7 @@ struct StqDenseMat {
 struct StqDecodeScratch {
     uint16_t* act_hi = nullptr;   ///< tile-major [2][K/16][R][16] fp16 (mma B-fragment order per 16-input tile)
     float* act_inv = nullptr;     ///< coalesced [2][K/128][R] fp32 per-128-block inverse scales
-    float* inner_u = nullptr;     ///< [2][R][max(F, QG)] fp32 pre-Hadamard inner product
+    float* inner_u = nullptr;     ///< [2][R][max(E, F, QG)] fp32 pre-Hadamard inner product
     int max_rows = 0;
     int64_t max_k = 0;
     int64_t max_out = 0;
@@ -44,7 +44,7 @@ struct StqPromptScratch {
 };
 
 /// Bytes of StqDecodeScratch for up to `rows` rows and projection limits (`max_k` = max(2*max(E, qd), F),
-/// `max_out` = max(F, QG)).
+/// `max_out` = max(E, F, QG)).
 size_t stq_decode_scratch_bytes(int rows, int64_t max_k, int64_t max_out);
 /// Carves `s` out of a 256-byte-aligned device buffer `base` of at least stq_decode_scratch_bytes().
 void stq_decode_scratch_init(StqDecodeScratch& s, void* base, int rows, int64_t max_k, int64_t max_out);

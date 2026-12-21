@@ -41,7 +41,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     }
     if (has_stq) {
         const int64_t max_k = std::max<int64_t>(2 * std::max(E, qd), g.n_ff);
-        const int64_t max_out = std::max<int64_t>(g.n_ff, QG);
+        const int64_t max_out = std::max<int64_t>(E, std::max<int64_t>(g.n_ff, QG));
         void* p = a(stq_decode_scratch_bytes((int) R, max_k, max_out));
         stq_decode_scratch_init(s.stq, p, (int) R, max_k, max_out);
     }

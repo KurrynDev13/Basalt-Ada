@@ -1,7 +1,7 @@
-// src/models/museglimmer/kernels/stq_prompt_mxfp8.cu - Blackwell sm_120 MXFP8 (kind::mxf8f6f4.m16n8k32) prompt path
+// src/models/museglimmer/kernels/stq_prompt_mxfp8.cu - sm_120 MXFP8 (kind::mxf8f6f4.m16n8k32) prompt path
 // for Muse Glimmer's dense STQ-Trellis (PAIR1) projections:
-//   - PAIR1 -> MXFP8 (E4M3 + UE8M0 per 32 K) strip dequantization into existing aliased prompt scratch (0 B extra VRAM)
-//   - Row-invariant 128x128x128 double-buffered cp.async.cg MXFP8 tensor-core GEMM (FP32 accum, full 4x Blackwell rate)
+//   - PAIR1 -> MXFP8 (E4M3 + UE8M0 per 32 K) strip dequantization into existing aliased prompt scratch
+//   - Row-invariant 128x128x128 double-buffered cp.async.cg MXFP8 tensor-core GEMM (FP32 accum)
 //     with fused output Hadamard-128 * svh epilogue reusing dead K-loop SMEM (zero extra global round-trip)
 //   - Fused FP32 RMS norm + gate/up input Hadamard-128 + MXFP8 quantization (zero [M][E] normed FP32 write/read)
 //   - SwiGLU + fused down input Hadamard-128 + MXFP8 quantization
@@ -108,22 +108,29 @@ __device__ __forceinline__ void quant128_mxfp8(float v, uint8_t* sbuf, uint8_t* 
 
 // ---- Stage 1a: input Hadamard-128 + MXFP8 quantize (single matrix or dual gate+up) -----------------------------------
 
-__global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_in_kernel(const void* x, bool x_bf16, const uint16_t* suh0,
-                                                                   const uint16_t* suh1, uint8_t* codes,
-                                                                   uint8_t* scales, int K, int M) {
-    __shared__ float sm[kHad];
-    alignas(16) __shared__ uint8_t sbuf[132];
+__device__ __forceinline__ void mxfp8_in_stage(unsigned bx, unsigned by, unsigned tx, float* sm, uint8_t* sbuf,
+                                                const void* x, bool x_bf16, const uint16_t* suh0,
+                                                const uint16_t* suh1, uint8_t* codes, uint8_t* scales, int K,
+                                                int M) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int nb = K / kHad;
-    const int m = (int) blockIdx.x / nb, b = (int) blockIdx.x % nb;
-    const int t = (int) blockIdx.y, i128 = (int) threadIdx.x;
+    const int m = (int) bx / nb, b = (int) bx % nb;
+    const int t = (int) by, i128 = (int) tx;
     const int i = b * kHad + i128;
     const uint16_t* suh = m == 0 ? suh0 : suh1;
     const float xv = load_act(x, x_bf16, (size_t) t * (size_t) K + (size_t) i);
     const float sv = __half2float(__ushort_as_half(suh[i]));
     const float v = fwht128(xv * sv, sm, i128);
     quant128_mxfp8(v, sbuf, codes, scales, (size_t) m * (size_t) M + (size_t) t, K, b, i128);
+}
+
+__global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_in_kernel(const void* x, bool x_bf16, const uint16_t* suh0,
+                                                                   const uint16_t* suh1, uint8_t* codes,
+                                                                   uint8_t* scales, int K, int M) {
+    __shared__ float sm[kHad];
+    alignas(16) __shared__ uint8_t sbuf[132];
+    mxfp8_in_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, sbuf, x, x_bf16, suh0, suh1, codes, scales, K, M);
 }
 
 // ---- Stage 1b (Stage-3 fusion): FP32 RMS norm + gate/up Hadamard-128 + MXFP8 quantize in ONE pass --------------------
@@ -133,17 +140,15 @@ __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_in_kernel(const void* x
 constexpr int kNormMxThreads = 1024;
 constexpr int kNormMxHeld = 8;
 
-__global__ void __launch_bounds__(kNormMxThreads) stq_prompt_norm_mxfp8_in_kernel(
-    const float* x, const float* norm_w, float eps, const uint16_t* suh0, const uint16_t* suh1,
-    uint8_t* codes, uint8_t* scales, int K, int M) {
-    __shared__ float part[kNormMxThreads / 32];
-    __shared__ float inv_s;
-    __shared__ float sm[8][kHad];
-    alignas(16) __shared__ uint8_t sbuf[8][136];
+__device__ __forceinline__ void norm_mxfp8_in_stage(unsigned bx, unsigned tx, float* part, float& inv_s,
+                                                     float (&sm)[8][kHad], uint8_t (&sbuf)[8][136],
+                                                     const float* x, const float* norm_w, float eps,
+                                                     const uint16_t* suh0, const uint16_t* suh1, uint8_t* codes,
+                                                     uint8_t* scales, int K, int M) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
-    const int t = (int) blockIdx.x;
-    const int tid = (int) threadIdx.x;
+    const int t = (int) bx;
+    const int tid = (int) tx;
     const int grp = tid >> 7, i128 = tid & 127;
     const int nb = K / kHad;
     const int n_iter = (nb + 7) >> 3;
@@ -211,6 +216,17 @@ __global__ void __launch_bounds__(kNormMxThreads) stq_prompt_norm_mxfp8_in_kerne
     }
 }
 
+__global__ void __launch_bounds__(kNormMxThreads) stq_prompt_norm_mxfp8_in_kernel(
+    const float* x, const float* norm_w, float eps, const uint16_t* suh0, const uint16_t* suh1,
+    uint8_t* codes, uint8_t* scales, int K, int M) {
+    __shared__ float part[kNormMxThreads / 32];
+    __shared__ float inv_s;
+    __shared__ float sm[8][kHad];
+    alignas(16) __shared__ uint8_t sbuf[8][136];
+    norm_mxfp8_in_stage(blockIdx.x, threadIdx.x, part, inv_s, sm, sbuf, x, norm_w, eps, suh0, suh1, codes, scales,
+                        K, M);
+}
+
 // ---- Stage 2a: PAIR1 -> MXFP8 (E4M3 + UE8M0) strip dequantization ----------------------------------------------------
 
 struct DequantArgs {
@@ -269,24 +285,24 @@ __device__ __forceinline__ void pack_row_mxfp8(uint32_t h0, uint32_t h1, uint32_
 }
 
 template<class Policy>
-__global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArgs a) {
-    alignas(16) __shared__ uint8_t smem_w[4][16][32];   // 2 KiB
-    alignas(4) __shared__ uint8_t smem_s[32][4];        // 128 B
+__device__ __forceinline__ void dequant_pair1_mxfp8_stage(unsigned bx, unsigned by, unsigned tx,
+                                                           uint8_t (&smem_w)[4][16][32], uint8_t (&smem_s)[32][4],
+                                                           const DequantArgs& a) {
     // Wait for any prior strip's GEMM to finish reading w_pool before overwriting w_codes/w_scales.
     bk::pdl_wait();
     using LW = typename Policy::LW;
     const int n = Policy::rate_n(a);
     const int W = n >> 1;
-    const int tx = (int) threadIdx.x, warp = tx >> 5, lane = tx & 31;
+    const int warp = (int) tx >> 5, lane = (int) tx & 31;
     const int gid = lane >> 2, tig = lane & 3;
     const LW lw = Policy::make(lane, n);
 
     const int pb_strip = a.strip_rows / 32;
-    const int m = (int) blockIdx.x / pb_strip;
-    const int pb_local = (int) blockIdx.x % pb_strip;
+    const int m = (int) bx / pb_strip;
+    const int pb_local = (int) bx % pb_strip;
     const int pb_global = (a.row0 >> 5) + pb_local;
     const int kt_n = a.K / 16;
-    const int bk = 4 * (int) blockIdx.y + warp;
+    const int bk = 4 * (int) by + warp;
     const uint32_t* base = (m == 0 ? a.w0 : a.w1) + (size_t) pb_global * (size_t) kt_n * (size_t) n;
     const uint32_t* t0_base = base + (size_t) (2 * bk) * (size_t) n;
     const uint32_t* t1_base = base + (size_t) (2 * bk + 1) * (size_t) n;
@@ -313,11 +329,18 @@ __global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArg
     }
     __syncthreads();
     if (tx < 32) {
-        const size_t dst_row = (size_t) m * (size_t) a.strip_rows + (size_t) (32 * pb_local + tx);
-        *reinterpret_cast<uint32_t*>(a.w_scales + dst_row * (size_t) (a.K >> 5) + (size_t) blockIdx.y * 4) =
+        const size_t dst_row = (size_t) m * (size_t) a.strip_rows + (size_t) (32 * pb_local + (int) tx);
+        *reinterpret_cast<uint32_t*>(a.w_scales + dst_row * (size_t) (a.K >> 5) + (size_t) by * 4) =
             *reinterpret_cast<const uint32_t*>(smem_s[tx]);
     }
     bk::pdl_launch_dependents();
+}
+
+template<class Policy>
+__global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArgs a) {
+    alignas(16) __shared__ uint8_t smem_w[4][16][32];   // 2 KiB
+    alignas(4) __shared__ uint8_t smem_s[32][4];        // 128 B
+    dequant_pair1_mxfp8_stage<Policy>(blockIdx.x, blockIdx.y, threadIdx.x, smem_w, smem_s, a);
 }
 
 // ---- Stage 2b: Row-invariant MXFP8 (mxf8f6f4.m16n8k32) GEMM + fused output Hadamard-128 * svh epilogue ---------------
@@ -334,11 +357,11 @@ struct MxGemmArgs {
     int K, M, row0, strip_rows, n_mat;
 };
 
-__global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxGemmArgs a) {
-    extern __shared__ __align__(1024) uint8_t smem[];
+__device__ __forceinline__ void mxfp8_gemm_stage(unsigned bx, unsigned by, unsigned tx, uint8_t* smem,
+                                                  const MxGemmArgs& a) {
     bk::pdl_wait();
 
-    const int tid = (int) threadIdx.x;
+    const int tid = (int) tx;
     const int warp = tid >> 5, lane = tid & 31;
     const int warp_m = warp >> 2, warp_n = warp & 3;   // 2 token halves (64 tok) x 4 row quarters (32 rows)
     const int group = lane >> 2, tig = lane & 3;
@@ -347,9 +370,9 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
     const int sfa_row = ((lane & 1) << 3) | group;
 
     const int n_tiles = a.strip_rows / kMxBR;
-    const int m = (int) blockIdx.x / n_tiles;
-    const int block_n = (int) blockIdx.x % n_tiles;
-    const int block_m = (int) blockIdx.y;
+    const int m = (int) bx / n_tiles;
+    const int block_n = (int) bx % n_tiles;
+    const int block_m = (int) by;
     const int nkt = a.K / kMxBK;
     const int ks_stride = a.K >> 5;
 
@@ -469,17 +492,22 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
     }
 }
 
+__global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxGemmArgs a) {
+    extern __shared__ __align__(1024) uint8_t smem[];
+    mxfp8_gemm_stage(blockIdx.x, blockIdx.y, threadIdx.x, smem, a);
+}
+
 // ---- Stage 3: SwiGLU (inputs already Hadamard*svh from GEMM epilogue) + fused down Hadamard-128 + MXFP8 quant --------
 
-__global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_swiglu_strip_kernel(
-    const float* g_in, const float* u_in, int row0, int strip_rows, int total_rows, int M,
-    float* y_f32, uint16_t* act_h, const uint16_t* down_suh, uint8_t* down_codes, uint8_t* down_scales) {
-    __shared__ float sm[kHad];
-    alignas(16) __shared__ uint8_t sbuf[132];
+__device__ __forceinline__ void mxfp8_swiglu_stage(unsigned bx, unsigned by, unsigned tx, float* sm, uint8_t* sbuf,
+                                                    const float* g_in, const float* u_in, int row0, int strip_rows,
+                                                    int total_rows, int M, float* y_f32, uint16_t* act_h,
+                                                    const uint16_t* down_suh, uint8_t* down_codes,
+                                                    uint8_t* down_scales) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
-    const int t = (int) blockIdx.y;
-    const int r_local = (int) blockIdx.x * kHad + (int) threadIdx.x;
+    const int t = (int) by;
+    const int r_local = (int) bx * kHad + (int) tx;
     const int r = row0 + r_local;
     const size_t idx_s = (size_t) t * (size_t) strip_rows + (size_t) r_local;
     const float gv = g_in[idx_s];
@@ -488,10 +516,18 @@ __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_swiglu_strip_kernel(
     if (y_f32) y_f32[(size_t) t * (size_t) total_rows + (size_t) r] = h;
     if (act_h) act_h[(size_t) t * (size_t) total_rows + (size_t) r] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
     if (down_suh) {
-        const float dv = fwht128(h * __half2float(__ushort_as_half(down_suh[r])), sm, (int) threadIdx.x);
-        quant128_mxfp8(dv, sbuf, down_codes, down_scales, (size_t) t, total_rows, (row0 / kHad) + (int) blockIdx.x,
-                       (int) threadIdx.x);
+        const float dv = fwht128(h * __half2float(__ushort_as_half(down_suh[r])), sm, (int) tx);
+        quant128_mxfp8(dv, sbuf, down_codes, down_scales, (size_t) t, total_rows, (row0 / kHad) + (int) bx, (int) tx);
     }
+}
+
+__global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_swiglu_strip_kernel(
+    const float* g_in, const float* u_in, int row0, int strip_rows, int total_rows, int M,
+    float* y_f32, uint16_t* act_h, const uint16_t* down_suh, uint8_t* down_codes, uint8_t* down_scales) {
+    __shared__ float sm[kHad];
+    alignas(16) __shared__ uint8_t sbuf[132];
+    mxfp8_swiglu_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, sbuf, g_in, u_in, row0, strip_rows, total_rows, M,
+                       y_f32, act_h, down_suh, down_codes, down_scales);
 }
 
 // ---- Host helpers: dynamic SMEM setup, pool carving, and launchers ---------------------------------------------------

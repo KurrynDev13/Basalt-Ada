@@ -82,6 +82,7 @@ struct Pack {
 
 /// Whether `type_id` is an STQ-PAIR1 dense type (192..212), and its rate n (0 otherwise).
 inline bool stq_pair_type(int type_id, int& n) {
+    n = 0;
     if (type_id < 192 || type_id > 212) return false;
     n = 24 + 2 * (type_id - 192);
     return true;

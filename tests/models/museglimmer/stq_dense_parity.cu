@@ -3,7 +3,8 @@
 //   - all 21 even rates n = 24..64 against double-precision CPU reference and SIMD CPU reference
 //   - all 5 Muse Glimmer geometries (8704x6656, 6656x4096, 19968x6656, 6656x19968, 4096x6656) at n = 40, 48, 56, 64
 //   - bitwise row identity across T = 1, 2, 4, 5, 8, 9, 16, 17, 32, 33, 64 and neighbor row perturbations
-//   - SwiGLU epilogue (BF16 + FP32) and full fused MLP (gate+up+SwiGLU+down) parity and T-invariance
+//   - SwiGLU epilogue (BF16 + FP32) and full fused MLP (gate+up+SwiGLU+down) parity and T-invariance,
+//     at a reduced geometry and at the full model geometry (E = 6656, F = 19968)
 //   - mixed-rate fused MLP (the -v2 packs' gate/up/down rates): dual vs fallback gate+up launches, FP64 parity, T-invariance
 //   - CUDA graph capture and replay bitwise identity
 //   - optional --bench microbenchmark comparing STQ decode GB/s and us/call against NVFP4 wgemm
@@ -335,21 +336,84 @@ void test_mlp_and_graph(const mg::StqDecodeScratch& sc, cudaStream_t st) {
     cudaFree(d_ym);
 }
 
+// The full model geometry (E = 6656, F = 19968) fused MLP against the FP64 reference, plus bitwise row
+// identity across T. The reduced-geometry cases above pin the mechanism; this one pins the geometry scale.
+void test_mlp_full_geometry(const mg::StqDecodeScratch& sc, cudaStream_t st) {
+    constexpr int E = 6656, F = 19968;
+    HostStqMat mgate, mup, mdown;
+    mgate.fill_random(F, E, 48, 6001);
+    mup.fill_random(F, E, 48, 6002);
+    mdown.fill_random(E, F, 40, 6003);
+    mgate.upload();
+    mup.upload();
+    mdown.upload();
+
+    const std::vector<float> x64 = make_inputs(64, E, 6100);
+    std::vector<float> x64_bf;
+    const std::vector<uint16_t> x64_u16 = to_bf16(x64, x64_bf);
+
+    uint16_t* d_x16 = nullptr;
+    float* d_ym = nullptr;
+    need_cuda(cudaMalloc(&d_x16, x64_u16.size() * 2), "malloc full x16");
+    need_cuda(cudaMalloc(&d_ym, (size_t) 64 * E * 4), "malloc full ym");
+    need_cuda(cudaMemcpy(d_x16, x64_u16.data(), x64_u16.size() * 2, cudaMemcpyHostToDevice), "copy full x16");
+
+    // FP64 reference at T = 4: gate and up at rate 48, SwiGLU in f64, down at rate 40 from the f64 activations.
+    std::vector<float> g_ref(4 * F), u_ref(4 * F), h_ref(4 * F), mlp_ref(4 * E);
+    const int tid48 = cpu::kStqPairTypeBase + (48 - 24) / 2;
+    const int tid40 = cpu::kStqPairTypeBase + (40 - 24) / 2;
+    cpu::stq_dense_ref_f64(tid48, mgate.trellis.data(), mgate.suh.data(), mgate.svh.data(), E, F, x64_bf.data(), E, 4,
+                           g_ref.data(), F);
+    cpu::stq_dense_ref_f64(tid48, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, x64_bf.data(), E, 4,
+                           u_ref.data(), F);
+    for (size_t i = 0; i < h_ref.size(); ++i)
+        h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+    cpu::stq_dense_ref_f64(tid40, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(), F, 4,
+                           mlp_ref.data(), E);
+
+    std::vector<float> mlp4(4 * E);
+    mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, 4, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync full mlp4");
+    need_cuda(cudaMemcpy(mlp4.data(), d_ym, mlp4.size() * 4, cudaMemcpyDeviceToHost), "copy full mlp4");
+    const ErrorStats em = compare_vecs(mlp4.data(), mlp_ref.data(), mlp_ref.size());
+    check(em.agg_rel < 1.5e-3,
+          "full-geometry (E=6656, F=19968) stq_dense_mlp fused parity vs f64 (agg_rel=" + std::to_string(em.agg_rel) +
+              ")");
+
+    // Bitwise row identity across T = 1, 4, 16, 64: row t of a larger T equals row t of the smaller ones.
+    std::vector<float> prev;
+    bool t_eq = true;
+    for (int T : {1, 4, 16, 64}) {
+        std::vector<float> yT((size_t) T * E);
+        mg::stq_dense_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x16, true, d_ym, E, T, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync full T");
+        need_cuda(cudaMemcpy(yT.data(), d_ym, yT.size() * 4, cudaMemcpyDeviceToHost), "copy full T");
+        if (!prev.empty() && std::memcmp(prev.data(), yT.data(), prev.size() * 4) != 0) t_eq = false;
+        prev.swap(yT);
+    }
+    check(t_eq, "full-geometry stq_dense_mlp bitwise row identity across T=1, 4, 16, 64");
+
+    cudaFree(d_x16);
+    cudaFree(d_ym);
+}
+
 // Mixed-rate fused MLP (the -v2 packs' gate/up/down rates): a same-bucket pair runs the dual gate+up launch, an
 // across-bucket pair the fallback's one launch per matrix; both against the FP64 reference and across T.
 void test_mixed_rate_mlp(const mg::StqDecodeScratch& sc, cudaStream_t st) {
-    constexpr int E = 512, F = 1024;
     struct Mixed {
         const char* name;
         int gate_n, up_n, down_n;
+        int E, F;
     };
     const Mixed mixed[] = {
-        {"mixed 54/60/60", 54, 60, 60},   // one Dyn bucket: dual gate+up, static down 60
-        {"mixed 40/48/54", 40, 48, 54},   // across buckets: separate gate/up launches, static down 54
+        {"mixed 54/60/60", 54, 60, 60, 512, 1024},    // one Dyn bucket: dual gate+up, static down 60
+        {"mixed 40/48/54", 40, 48, 54, 512, 1024},    // across buckets: separate gate/up launches, static down 54
+        {"full 40/48/54 E=6656 F=19968", 40, 48, 54, 6656, 19968},   // the full model geometry, across buckets
     };
     const int Ts[] = {1, 4, 16, 32, 64};
     for (size_t mi = 0; mi < sizeof(mixed) / sizeof(mixed[0]); ++mi) {
         const Mixed& mx = mixed[mi];
+        const int E = mx.E, F = mx.F;
         HostStqMat mgate, mup, mdown;
         mgate.fill_random(F, E, mx.gate_n, (uint32_t) (4000 + 3 * mi));
         mup.fill_random(F, E, mx.up_n, (uint32_t) (4001 + 3 * mi));
@@ -627,6 +691,7 @@ int main(int argc, char** argv) {
     test_all_rates(sc, st);
     test_geometries_and_t_identity(sc, st);
     test_mlp_and_graph(sc, st);
+    test_mlp_full_geometry(sc, st);
     test_mixed_rate_mlp(sc, st);
     test_attn_merge_stq_fusion(sc, st);
     if (bench) run_bench(sc, st);

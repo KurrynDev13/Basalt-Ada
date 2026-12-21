@@ -4,7 +4,8 @@
 //   - all 5 Muse Glimmer geometries at n = 40, 48, 56, 64
 //   - blocking row-invariance & chunk-split gate: exact 32-bit identity across M = 1, 16, 17, 64, 128, 129, 513, 2048
 //     and across 2048 vs (500 + 1548) chunk splits
-//   - fused stripped gate+up+SwiGLU+down prompt MLP parity and M-invariance
+//   - fused stripped gate+up+SwiGLU+down prompt MLP parity and M-invariance, at a reduced geometry and
+//     at the full model geometry (E = 6656, F = 19968)
 //   - optional --bench microbenchmark (M = 64, 512, 2048, TFLOP/s)
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -306,6 +307,73 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, const char
     cudaFree(d_y);
 }
 
+// The full model geometry (E = 6656, F = 19968) fused norm + MLP against the FP64 reference, plus the
+// bitwise row invariance a solo run shares with a multi-row run. F = 19968 spans nine full kStripRows
+// strips plus a partial tail.
+void test_prompt_mlp_full_geometry(const mg::StqPromptScratch& sc, cudaStream_t st, const char* tag, double tol) {
+    constexpr int E = 6656, F = 19968, kFull = 64;
+    HostStqMat mgate, mup, mdown;
+    mgate.fill_random(F, E, 48, 8201);
+    mup.fill_random(F, E, 48, 8202);
+    mdown.fill_random(E, F, 40, 8203);
+    mgate.upload();
+    mup.upload();
+    mdown.upload();
+
+    const std::vector<float> x = make_inputs(kFull, E, 8300);
+    const std::vector<float> nw = make_inputs(1, E, 8305);
+    float *d_x = nullptr, *d_nw = nullptr, *d_y = nullptr;
+    need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc full x");
+    need_cuda(cudaMalloc(&d_nw, nw.size() * 4), "malloc full nw");
+    need_cuda(cudaMalloc(&d_y, (size_t) kFull * E * 4), "malloc full y");
+    need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy full x");
+    need_cuda(cudaMemcpy(d_nw, nw.data(), nw.size() * 4, cudaMemcpyHostToDevice), "copy full nw");
+
+    constexpr float eps = 1e-6f;
+    mg::stq_prompt_norm_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, d_nw, eps, d_y, E, kFull, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync full mlp");
+    std::vector<float> y_full((size_t) kFull * E);
+    need_cuda(cudaMemcpy(y_full.data(), d_y, y_full.size() * 4, cudaMemcpyDeviceToHost), "copy full mlp");
+
+    // CPU f64 reference on the first 2 rows.
+    const int tid48 = cpu::kStqPairTypeBase + (48 - 24) / 2;
+    const int tid40 = cpu::kStqPairTypeBase + (40 - 24) / 2;
+    std::vector<float> g_ref(2 * F), u_ref(2 * F), h_ref(2 * F), y_ref(2 * E);
+    std::vector<float> xn(2 * E);
+    for (int row = 0; row < 2; ++row) {
+        const float* input = x.data() + row * E;
+        double sum = 0.0;
+        for (int i = 0; i < E; ++i) sum += (double) input[i] * input[i];
+        const double inv = 1.0 / std::sqrt(sum / E + eps);
+        for (int i = 0; i < E; ++i) xn[row * E + i] = (float) (input[i] * inv * nw[i]);
+    }
+    cpu::stq_dense_ref_f64(tid48, mgate.trellis.data(), mgate.suh.data(), mgate.svh.data(), E, F, xn.data(), E, 2,
+                           g_ref.data(), F);
+    cpu::stq_dense_ref_f64(tid48, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, xn.data(), E, 2,
+                           u_ref.data(), F);
+    for (size_t i = 0; i < h_ref.size(); ++i)
+        h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+    cpu::stq_dense_ref_f64(tid40, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(), F, 2,
+                           y_ref.data(), E);
+    const ErrorStats error = compare(y_full.data(), y_ref.data(), y_ref.size());
+    report("full-geometry fused norm + MLP vs f64", error);
+    check(error.agg_rel < tol,
+          std::string("[") + tag + "] full-geometry (E=6656, F=19968) stq_prompt_norm_mlp parity vs f64 (agg_rel=" +
+              std::to_string(error.agg_rel) + ")");
+
+    // Row invariance: row 0 of the multi-row run equals a solo M=1 run bit-for-bit.
+    std::vector<float> y1(E);
+    mg::stq_prompt_norm_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, d_nw, eps, d_y, E, 1, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync full mlp m1");
+    need_cuda(cudaMemcpy(y1.data(), d_y, E * 4, cudaMemcpyDeviceToHost), "copy full mlp m1");
+    check(std::memcmp(y1.data(), y_full.data(), E * 4) == 0,
+          std::string("[") + tag + "] full-geometry stq_prompt_norm_mlp bitwise row invariance (M=1 vs M=64)");
+
+    cudaFree(d_x);
+    cudaFree(d_nw);
+    cudaFree(d_y);
+}
+
 void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
     std::printf("\n=== Dense STQ PAIR1 Prompt GEMM Microbenchmark ===\n");
     struct Case {
@@ -388,6 +456,7 @@ int main(int argc, char** argv) {
     test_all_rates(sc, st, mode, gemm_tol);
     test_row_and_chunk_invariance(sc, st, mode, gemm_tol);
     test_prompt_mlp(sc, st, mode, mlp_tol);
+    test_prompt_mlp_full_geometry(sc, st, mode, mlp_tol);
     if (bench) run_bench(sc, st);
 
     cudaFree(sc_buf);

@@ -184,7 +184,7 @@ __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws32_kernel(De
 
 template<class Kernel>
 void launch_ws_grid(Kernel kernel, dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
-    // Same Blackwell sub-wave PDL load-imbalance guard as stq_dense.cu (launch_t8_grid): grids smaller than 1 full
+    // Same sub-wave PDL load-imbalance guard as stq_dense.cu (launch_t8_grid): grids smaller than 1 full
     // wave (sm_count * blk_per_sm) launch plain so all SMs receive an even share of blocks.
     const unsigned wave = (unsigned) current_device_sm_count() * (unsigned) blk_per_sm;
     if (grd.x * grd.y < wave) {

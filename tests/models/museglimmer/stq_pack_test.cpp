@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
     check(mg::stq_pair_type(192, n) && n == 24, "type 192 is rate 24");
     check(mg::stq_pair_type(200, n) && n == 40, "type 200 is rate 40");
     check(mg::stq_pair_type(212, n) && n == 64, "type 212 is rate 64");
+    check(!mg::stq_pair_type(191, n) && n == 0, "unsupported id 191 after supported 212 leaves n zero");
     check(!mg::stq_pair_type(191, n) && !mg::stq_pair_type(213, n), "types outside 192..212 are not PAIR1");
     check(mg::stq_pair_blob_bytes(6656, 4096, 24) == (uint64_t) (6656ull * 4096ull * 24 / 128 + 2 * (4096 + 6656)),
           "blob bytes formula");

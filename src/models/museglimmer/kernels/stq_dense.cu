@@ -294,10 +294,9 @@ __global__ void __launch_bounds__(kHad) stq_dense_swiglu_kernel(const float* ug,
 
 template<class Kernel>
 void launch_t8_grid(Kernel kernel, dim3 grd, dim3 blk, cudaStream_t st, const DenseRowsArgs& a) {
-    // Sub-wave grids (< 1 full wave = sm_count * 6 blk/SM, e.g. ffn_down/attn_o = 208, attn_qgkv = 272 on 70 SMs)
-    // suffer severe CTA load imbalance under PDL when scheduled onto SMs still draining the preceding kernel
-    // (+50 us/layer on ffn_down). Plain launches distribute sub-wave CTAs evenly across all SMs while preserving
-    // post-K-loop pdl_launch_dependents() for the following stage.
+    // Sub-wave grids (< 1 full wave = sm_count * 6 blk/SM) suffer severe CTA load imbalance under PDL when
+    // scheduled onto SMs still draining the preceding kernel. Plain launches distribute sub-wave CTAs evenly
+    // across all SMs while preserving post-K-loop pdl_launch_dependents() for the following stage.
     const unsigned wave = (unsigned) current_device_sm_count() * 6u;
     if (grd.x < wave) {
         (void) bk::pdl_consume_plain();
