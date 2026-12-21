@@ -54,6 +54,12 @@ Eight prompts: the first 101 tokens through the prompt path, then the next 601 r
 
 Rounding the attention's projections too moves the rows after the prompt three to four times as far.
 
+On sm_89 the W4A4 products sum each group of 16 doubled E2M1 codes exactly on the int8 tensor cores and apply the group's two
+scales once in fp32. Over quality suite v2 with each conversation's opening read as a prompt (up to the first assistant row)
+and the assistant rows scored by decode, 417 conversations and 322,164 rows, `--kv int8`, `--spec 0`, paired against the
+earlier fp16 products: mean KLD 0.04927 against 0.04931 (difference -0.00004 +- 0.00008), top-1 93.08% against 93.06%
+(+0.02 +- 0.02 points), PPL ratio 1.0706 against 1.0709.
+
 ## GGUF packs on Ada
 
 The NVFP4 measurements above do not cover GGUF. The single-card GGUF path uses Q8_1 activations
