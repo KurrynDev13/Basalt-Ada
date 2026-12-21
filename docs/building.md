@@ -4,6 +4,8 @@
 environment into `.venv` (the [README](../README.md)'s quick start). The rest of this page is for builds of your own:
 some models, the tests, another generator. Windows: [platforms](platforms.md).
 
+For a concise Windows x64 setup and build command, see [Windows build](windows-build.md).
+
 ## What a build needs
 
 The configure checks these before anything compiles, and stops with one line naming what is missing, what it found and
