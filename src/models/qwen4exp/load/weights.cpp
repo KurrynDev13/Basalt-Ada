@@ -5,6 +5,7 @@
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "lora.hpp"
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
@@ -199,6 +200,20 @@ int weights(Context& context) {
             return 1;
         }
         basalt::log::info("basalt generate", "dense_i8: %.0f MiB of int8 projections", (double) bytes / 1048576.0);
+    }
+
+    // --lora: the PEFT LoRA merges into the int8 copies just placed - the main card's, so a layer split or stage run
+    // would leave other stages' copies unmerged; refuse those until the merge follows the placement.
+    if (!o.lora_path.empty()) {
+        if (multi_gpu || o.gpu_stages) {
+            err = "--lora merges the main card's int8 projections and does not support layer splits or stage runs yet; drop them, or start without --lora";
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        if (!apply_lora(o.lora_path, wt, g, err)) {
+            basalt::log::error("basalt lora", "%s", err.c_str());
+            return 1;
+        }
     }
 
     // The fused hyper-connection read needs the layout where R lags by one pending write; the per-stage measurement
