@@ -370,12 +370,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
                             s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
                         }
-                        const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         unsigned h0[8], h1[8];
-                        e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
-                        e2m1x8_bf16x2_scaled(w0.y, sc0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
-                        e2m1x8_bf16x2_scaled(w1.x, sc1, *reinterpret_cast<unsigned(*)[4]>(h1));
-                        e2m1x8_bf16x2_scaled(w1.y, sc1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+                        e2m1x16_bf16x2_scaled(w0, s0, h0);
+                        e2m1x16_bf16x2_scaled(w1, s1, h1);
 #pragma unroll
                         for (int s = 0; s < 4; ++s) {
                             a0[s] = h0[2 * s];
