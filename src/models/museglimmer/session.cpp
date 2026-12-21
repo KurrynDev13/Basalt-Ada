@@ -23,7 +23,9 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.qg = f(R * QG), s.qp = f(R * qd);
     s.act = a((size_t) std::max<int64_t>(R, kRows) * std::max<int64_t>(E, qd) * 2);
     s.act_h = a((size_t) std::max<int64_t>(R, kRows) * g.n_ff * 2);
-    s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
+    const int64_t attn_scratch = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);
+    // ZHA can use the split-attention scratch for PAIR1's FP32 input rows.
+    s.attn_scr = f(g.hierarchical && has_stq ? std::max(attn_scratch, R * qd) : attn_scratch);
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);

@@ -185,14 +185,14 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             a.stq_T = rows;
         }
         if (hierarchical) {
-            zha::attend(m_.hierarchy()[l], {a.pos, a.q, s.n_head, 1.f, w.stq_o.blob ? x.tmp : nullptr,
+            zha::attend(m_.hierarchy()[l], {a.pos, a.q, s.n_head, 1.f, w.stq_o.blob ? x.attn_scr : nullptr,
                                            nullptr, nullptr, nullptr, a.gate, a.ld_gate,
                                            w.stq_o.blob ? nullptr : a.act}, rows, st);
         } else {
             attn_rows(a, qd, rows, st);
         }
         if (a.stq_suh) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
-        else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.tmp, false, x.tmp, E, rows, x.stq, st);
+        else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.attn_scr, false, x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         if (w.stq_gate.blob) {
