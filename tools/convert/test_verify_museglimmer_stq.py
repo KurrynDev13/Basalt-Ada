@@ -162,6 +162,13 @@ class VerifyMuseglimmerStqTest(unittest.TestCase):
             with self.assertRaises(V.VerifyError):
                 V.verify(p)
 
+    def test_noncanonical_layer_index_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "p.basalt"
+            make_pack(p, specs=[("blk.00.attn_output.weight", ROWS, K, N)])
+            with self.assertRaises(V.VerifyError):
+                V.verify(p)
+
     def test_projection_shape_enforced(self):
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td) / "p.basalt"

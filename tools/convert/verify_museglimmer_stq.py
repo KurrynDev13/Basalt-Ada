@@ -148,6 +148,8 @@ def _stq_name(name: str) -> tuple[int, str]:
         layer = int(parts[1])
     except ValueError:
         raise VerifyError(f"unsupported STQ tensor name {name!r}") from None
+    if parts[1] != str(layer):
+        raise VerifyError(f"unsupported STQ tensor name {name!r}: non-canonical layer index")
     proj = parts[2]
     if proj not in PROJECTIONS:
         raise VerifyError(f"unsupported STQ projection {name!r}")
