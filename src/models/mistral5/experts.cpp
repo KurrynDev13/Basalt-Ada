@@ -397,7 +397,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 bool TierExperts::off_card() const { return impl_->off; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
-bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
+bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
@@ -405,7 +405,8 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     // When experts spill to disk (reads_open()), learn() starts async SSD->RAM refills that overwrite victim slots
     // in ram_[] in place. Running it here after log_done (inside learn()) guarantees the prior window's doorbell
     // thread is done reading p.blob[], and ready() settles those reads and rebuilds p.blob[] before the next window.
-    if (p.tier->reads_open() && !p.learn(err)) {
+    // Skip on draft windows so a mixed batch's non-drafting sessions still record settle_rows() before learn() clears h_log.
+    if (!draft && p.tier->reads_open() && !p.learn(err)) {
         p.fail(err);
         return false;
     }
