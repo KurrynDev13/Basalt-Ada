@@ -187,7 +187,11 @@ class TestMistral5Pack(unittest.TestCase):
         self.assertEqual(t["output"]["type"], "MXFP8")
         self.assertEqual(t["token_embd"]["type"], "BF16")
         self.assertEqual(t["blk.0.attn_norm"]["type"], "F32")
-        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "BF16")
+        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "Q8_0")
+        self.assertEqual(t["v.merger"]["type"], "Q8_0")
+        self.assertEqual(t["v.adapter_out"]["type"], "Q8_0")
+        self.assertEqual(t["v.patch_embd"]["type"], "BF16")
+        self.assertEqual(t["v.ln_pre"]["type"], "F32")
         for name, e in t.items():
             self.assertEqual(e["offset"] % M.TENSOR_ALIGN, 0, name)
 

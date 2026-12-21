@@ -19,6 +19,26 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import mistral5_reference as R  # noqa: E402
 
 
+def q8_0_dequant(raw: np.ndarray, rows: int, cols: int) -> torch.Tensor:
+    """A Q8_0 tower matrix (ggml blocks of 32: an fp16 scale, then 32 int8 codes) as float32."""
+    b = torch.from_numpy(raw.reshape(rows, cols // 32, 34).copy())
+    d = b[:, :, :2].view(torch.float16).squeeze(-1).to(torch.float32)
+    q = b[:, :, 2:].view(torch.int8).to(torch.float32)
+    return (q * d[..., None]).reshape(rows, cols)
+
+
+class TowerWeights(R.PackWeights):
+    """PackWeights that also reads the vision tower's Q8_0 matrices (a pack made after the tower was quantized)."""
+
+    def get(self, name: str) -> torch.Tensor:
+        t = self.tens.get(name)
+        if t is None or t["type"] != "Q8_0":
+            return super().get(name)
+        shape = list(reversed(t["shape"]))
+        raw = np.asarray(self.gmap[self.goff + t["offset"]:self.goff + t["offset"] + t["bytes"]])
+        return q8_0_dequant(raw, shape[0], int(np.prod(shape[1:])))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--pack", required=True)
@@ -30,7 +50,7 @@ def main():
     if a.threads:
         torch.set_num_threads(a.threads)
     torch.set_grad_enabled(False)
-    ref = R.Reference(R.PackWeights(a.pack), fp8_kv=True)
+    ref = R.Reference(TowerWeights(a.pack), fp8_kv=True)
     bad = 0
     for f in sorted(glob.glob(a.dir + "/img*.planar.npy"), key=lambda p: int(pathlib.Path(p).name[3:].split(".")[0])):
         mine = np.load(f.replace(".planar.", ".rows."))

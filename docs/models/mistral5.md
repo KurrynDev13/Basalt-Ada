@@ -30,8 +30,9 @@ python3 tools/convert/convert.py \
 - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
   indexer's queries, the MTP input projection): MXFP8 with those scales, one rounding from BF16. The DeltaProduct
   projections and the output head: MXFP8 with the smallest power-of-two scale per 32 values, one rounding from BF16.
-- Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding and
-  the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
+- Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding,
+  the vision tower's patch embedding: BF16 as stored. Vision tower matrices (layers, merger, adapter): Q8_0 (int8 codes,
+  an fp16 scale per 32 values), one rounding from BF16. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
 ### NemoChonk GGUF on Ada
@@ -154,8 +155,9 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 ## Vision
 
-`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
-page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (1.66 GiB of
+Q8_0 matrices, 3.11 GiB in a pack made before they were quantized) staged in
+page-locked RAM; a picture borrows up to 0.88 GiB of the card from the expert copies while it is encoded and gives them back
 when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.

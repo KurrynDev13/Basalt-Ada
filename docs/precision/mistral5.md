@@ -13,7 +13,7 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Attention, shared experts, dense MLPs, the indexer's queries, the MTP input projection | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values) under the scales the release stores, rounded once from BF16 |
 | DeltaProduct projections, output head | MXFP8 with the smallest power-of-two scale per 32 values that brings the largest magnitude within 448, rounded once from BF16 |
 | Routers, latent projections, decay and beta projections, the indexer's keys and head weights, token embedding | BF16 as stored |
-| Vision tower, merger, adapter | BF16 as stored |
+| Vision tower matrices (layers, merger, adapter) | Q8_0 (int8 codes, an fp16 scale per 32 values), one rounding from BF16; the patch embedding stays BF16 |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
 | Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
@@ -35,10 +35,13 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
-- **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
-  same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
-  the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
-  Single rows of small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision).
+- **Vision:** the encoder's matrices are Q8_0 in the pack and decoded to BF16 when a layer is staged on the card; the
+  activations are BF16 with FP32 accumulation, so the products read BF16 values of the Q8_0 weights. The encoder's
+  page-locked host copy is 1.66 GiB rather than 3.11 GiB; a pack made before the matrices were quantized still loads (its
+  matrices are BF16 as stored). Against a float32 reference of the same tower on the CPU, the rows' cosine averages 0.994 to
+  0.998 over a picture (relative L2 error 0.06 to 0.14, growing with the number of patches), within a few thousandths of
+  the BF16 path. Single rows of small norm sit lower than the mean. The answers to pictures are in
+  [vision](../models/mistral5.md#vision).
 
 ## Quality against the reference
 
