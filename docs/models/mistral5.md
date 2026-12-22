@@ -166,10 +166,11 @@ pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 
 Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
 turns later; decode speed after the pictures is within a few percent of what it was before them. `tools/mistral5_vision_gate.py`
-runs them against a server; the encoder's rows against a float32 reference of the tower
+runs them against a server; the encoder's rows against one common float32 reference of the tower
 ([precision](../precision/mistral5.md#where-each-stage-rounds)) with `tools/mistral5_vision_parity.py`: over three pictures the
-BF16 pack's cosine is 0.9953 to 0.9971 (relative L2 error 0.064 to 0.126) and the Q8_0 pack's 0.9942 to 0.9984 (0.063 to
-0.135), one picture over the tool's default `--max-rel 0.1` with both packs.
+BF16 pack's cosine averages 0.9961 to 0.9986 (relative L2 error 0.036 to 0.109) and the Q8_0 pack's 0.9960 to 0.9972
+(0.068 to 0.086), and the two packs' own rows differ by 0.081 to 0.116 relative L2. No image KLD is quoted: the quality
+suite is text-only and refuses an image.
 
 ## Long prompts
 

@@ -227,8 +227,11 @@ def _bf16_raw(ck, name, shape=None):
 class Plan:
     """The gguf section: (name, type, shape [rows, cols] or [n], byte producer)."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool):
+    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool, vision_type: str = "Q8_0"):
+        if vision_type not in ("Q8_0", "BF16"):
+            raise S.ConvertError(f"vision matrices: {vision_type!r}, expected Q8_0 or BF16")
         self.ck, self.g = ck, g
+        self.vision_type = vision_type
         self.items: list[tuple[str, str, list[int], object, str]] = []
         H = g.n_embd
         conv_q, conv_k, conv_v = g.gdp_heads * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_v
@@ -361,20 +364,22 @@ class Plan:
         ps = int(ve["patch_size"])
         self.bf16("v.patch_embd", "vision_encoder.patch_conv.weight", [W, 3, ps, ps])
         self.f32("v.ln_pre", "vision_encoder.ln_pre.weight", [W])
+        # a pack made before the tower was quantized holds its matrices BF16; --verify follows the pack's type
+        mat = self.q8_0_cat if self.vision_type == "Q8_0" else self.bf16_cat
         for l in range(int(ve["num_hidden_layers"])):
             p, b = f"vision_encoder.transformer.layers.{l}.", f"v.blk.{l}."
             self.f32(b + "attn_norm", p + "attention_norm.weight", [W])
             self.f32(b + "ffn_norm", p + "ffn_norm.weight", [W])
-            self.q8_0_cat(b + "attn_qkv", [p + "attention.wq.weight", p + "attention.wk.weight",
-                                           p + "attention.wv.weight"], [W, W, W], W)
-            self.q8_0_cat(b + "attn_out", [p + "attention.wo.weight"], [W], W)
-            self.q8_0_cat(b + "ffn_gate_up", [p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"], [F, F], W)
-            self.q8_0_cat(b + "ffn_down", [p + "feed_forward.w2.weight"], [W], F)
+            mat(b + "attn_qkv", [p + "attention.wq.weight", p + "attention.wk.weight",
+                                 p + "attention.wv.weight"], [W, W, W], W)
+            mat(b + "attn_out", [p + "attention.wo.weight"], [W], W)
+            mat(b + "ffn_gate_up", [p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"], [F, F], W)
+            mat(b + "ffn_down", [p + "feed_forward.w2.weight"], [W], F)
         m = int(ve["spatial_merge_size"])
         self.f32("v.pre_proj_norm", "pre_mm_projector_norm.weight", [W])
-        self.q8_0_cat("v.merger", ["patch_merger.merging_layer.weight"], [W], W * m * m)
-        self.q8_0_cat("v.adapter_in", ["vision_language_adapter.w_in.weight"], [self.g.n_embd], W)
-        self.q8_0_cat("v.adapter_out", ["vision_language_adapter.w_out.weight"], [self.g.n_embd], self.g.n_embd)
+        mat("v.merger", ["patch_merger.merging_layer.weight"], [W], W * m * m)
+        mat("v.adapter_in", ["vision_language_adapter.w_in.weight"], [self.g.n_embd], W)
+        mat("v.adapter_out", ["vision_language_adapter.w_out.weight"], [self.g.n_embd], self.g.n_embd)
 
     # ---- bytes
     @staticmethod

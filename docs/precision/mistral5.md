@@ -40,13 +40,15 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   page-locked host copy (`host_bytes` in `vision.cpp`) is 1,777,876,992 B (1.656 GiB) for a Q8_0 pack and 3,341,893,632 B
   (3.112 GiB) for a pack made before the matrices were quantized, which still loads (its matrices are BF16 as stored). The
   device region a picture borrows rises from 0.853 GiB (BF16) to 0.878 GiB (Q8_0): the staging is still BF16 and the
-  packed bytes are decoded through one raw buffer. Against a float32 reference of the same tower on the CPU, over three
-  pictures, the BF16 pack's rows' cosine is 0.9953 to 0.9971 and its relative L2 error 0.064 to 0.126; the Q8_0 pack's are
-  0.9942 to 0.9984 and 0.063 to 0.135, so the two paths stay within a few thousandths of each other and the range moves in
-  both directions rather than down. Both ranges are dominated by the same picture (relative L2 error grows with the number of
-  patches), which is also the one picture over `tools/mistral5_vision_parity.py`'s default `--max-rel 0.1` with the BF16
-  pack too. Single rows of small norm sit lower than the mean. The answers to pictures are in
-  [vision](../models/mistral5.md#vision).
+  packed bytes are decoded through one raw buffer. Against one common float32 reference of the tower (the BF16 pack's
+  weights), over three pictures: the BF16 pack's rows' cosine averages 0.9961 to 0.9986 and its relative L2 error is 0.036
+  to 0.109; the Q8_0 pack's averages 0.9960 to 0.9972 and 0.068 to 0.086. The two packs' own rows differ by 0.081 to
+  0.116 relative L2 and mean cosine 0.994 to 0.997. `tools/mistral5_vision_parity.py` scores a pack against `--ref-pack`'s
+  weights and compares two runs' rows with `--pair`, so both packs are held against the same reference. Single rows of
+  small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision). The quality
+  suite scores text only and refuses a request with an image, so no KLD, top-1 or PPL number is quoted for the image
+  path; the end-to-end check is the picture gate (`tools/mistral5_vision_gate.py`), which asks the same pictures of both
+  packs and saves both answers for `--compare`.
 
 ## Quality against the reference
 
