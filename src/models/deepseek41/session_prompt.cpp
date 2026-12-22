@@ -71,7 +71,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int64_t stop = r.rows_after >= 0 ? r.pos + r.n_tokens + r.rows_after : -1;
             const int yl = prefill_->skip_layer();
             const int64_t from = yl > 0 && stop >= 0
-                ? prefillp::replay_from(stop, m_.tiers().prompt_replay, kWindowSlots - kWindow,
+                ? prefillp::replay_from(stop, m_.tiers().prompt_replay ? kWindow : 0, kWindowSlots - kWindow,
                                         prefillp::far_below(stop, g_.n_layers, yl, kWindow)) : 0;
             if (yl > 0) replay_layer_ = yl;
             prefill_->set_replay_from(from);
