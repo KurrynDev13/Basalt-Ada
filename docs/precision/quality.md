@@ -14,7 +14,8 @@ Numerics changes: report these next to the previous build's, with the paired err
 
 ## Lossy routing flags
 
-Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
+Two opt-in flags on the mixture-of-experts models trade accuracy for fewer experts that no GPU holds (Mistral 5 Nano
+takes only `--route-tail-skip`, on one card). Each one given is named in
 the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `basalt-bench` marks the run LOSSY and `--community`
 refuses it.
 

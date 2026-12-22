@@ -195,6 +195,12 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--route-tail-skip [R]`: **changes output**, off by default, named in one start warning. In a decode window an expert that is not on
+  the card is neither copied nor computed when every entry naming it ranks R or lower by router weight in its token (R is 1 to 9 of
+  the 10 routed experts; the flag alone is 9). A dropped entry gets weight 0 and the others keep the router's weights. Every decode window is filtered, whether or not it returns logits. The rule looks at
+  the whole window, drafted rows included, so with the flag an accepted token can depend on what was drafted. The MTP block's
+  own routing is not filtered. The expert tier's final `TIER` line counts what was
+  dropped, as on the other models. One card only: a second card is refused (multi-card implementation and testing is left for future work). What the flag does on every MoE model: [quality](../precision/quality.md#lossy-routing-flags).
 
 ## Speed
 
@@ -221,8 +227,3 @@ about 5% between two runs.
 
 The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the drafter and 80 / 143 / 79 with it, and reads a
 16K prompt at 3,899 tok/s.
-- `--route-tail-skip [R]`: **changes output**, off by default, named in one start warning. In a decode window an expert that is not on
-  the card is neither copied nor computed when every entry naming it ranks R or lower by router weight in its token (R is 1 to 9 of
-  the 10 routed experts; the flag alone is 9). A dropped entry gets weight 0 and the others keep the router's weights. Every decode window is filtered, whether or not it returns logits. The MTP block's
-  own routing is not filtered. The expert tier's final `TIER` line counts what was
-  dropped, as on the other models. One card only: a second card is refused (multi-card implementation and testing is left for future work). What the flag does on every MoE model: [quality](../precision/quality.md#lossy-routing-flags).

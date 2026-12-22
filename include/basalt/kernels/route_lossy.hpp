@@ -30,7 +30,7 @@ struct ResidentTabs {
 
 /// The most window entries (tokens x k) one route_tail_skip call takes.
 constexpr int kRouteTailSkipMax = 128;
-/// The window a caller may ask for with max_entries (a Mistral 5 window of 16 rows of 10 experts).
+/// The window a caller may ask for with max_entries: a decode window of 16 rows of up to 16 experts each.
 constexpr int kRouteTailSkipWide = 256;
 
 /// The rank (0-based) of entry i by router weight among its token's k entries: the heavier first, a tie to the lower slot.
