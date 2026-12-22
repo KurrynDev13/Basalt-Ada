@@ -101,6 +101,17 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
   chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
 - State is saved or resumed only at a read's end.
 
+### Prompt replay
+
+`--prompt-replay N` (off by default, **changes output**) shortens the prompt skip: layers 20 to 39 run only a read's last N
+positions, and 8 more that the window rings can step back, with their windows clipped there. Every earlier row stops at layer
+20's compressor. DeepSeek's technical report replays 128 positions in its own prefill and simulates that in post-training;
+128 is the recommended value and the smallest taken. At 2,660 or more it is the exact prompt skip.
+
+- State is saved or resumed only within 9 positions of a replayed read's end (one window back with `N` of 248 or more).
+- The drafter's features of a replayed read come from the same rows at every layer it taps; its window holds only replayed rows.
+- Its quality and speed cost is not measured on this engine yet.
+
 ## Verify windows
 
 `--spec` runs up to 8 rows at once (the default is 6). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at

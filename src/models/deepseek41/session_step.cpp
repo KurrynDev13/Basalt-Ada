@@ -217,6 +217,7 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
 // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
 bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                         const std::function<bool()>& stop, std::string& err) {
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));   // these rows run every layer, from pos on
     const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
                          (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
     const int wmax = can_win ? kMaxWindow : 1;
@@ -287,6 +288,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
     if (pos == 0) {
         whole_from_ = 0;
+        set_replay_floor(0);
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
     }
