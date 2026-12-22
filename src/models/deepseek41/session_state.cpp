@@ -170,8 +170,7 @@ void Session::kv_trim(int64_t positions) {
     kv_valid_ = std::min(kv_valid_, keep);
     if ((int64_t) hist_.size() > keep) {
         hist_.resize((size_t) keep);
-        if (keep < whole_from_) whole_from_ = 0;
-        if (keep < replay_floor_) set_replay_floor(0);
+        if (keep < whole_from_ && !replay_floor_) whole_from_ = 0;   // a floor's rows stay unwritten past a trim
         feat_n_ = 0;
         staged_ = false;
         last_drawn_.drawn = false;

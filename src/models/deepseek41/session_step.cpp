@@ -284,9 +284,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));   // 0 at the start of a conversation
     if (pos == 0) {
         whole_from_ = 0;
-        set_replay_floor(0);
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
     }

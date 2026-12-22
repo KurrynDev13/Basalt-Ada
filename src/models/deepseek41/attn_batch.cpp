@@ -61,7 +61,7 @@ Sizes sizes(CacheFormat f) {
     return z;
 }
 // per token of the chunk: positions, window bounds, both visible-row limits, top-k ids and count, candidates and count
-constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
+constexpr size_t kTokenBytes = 4 * (7 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:

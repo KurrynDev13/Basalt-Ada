@@ -54,9 +54,10 @@ inline int64_t replay_from(int64_t stop, int64_t rows, int64_t rewind, int64_t e
 /// The floor of those layers' windows after a piece at `pos0` that skips up to `from` (0 or not past pos0: it skips nothing).
 /// The rows behind a floor were never written, so no window may reach back over it.
 inline int64_t replay_floor(int64_t floor, int64_t pos0, int64_t from) { return from > pos0 ? from : std::min(floor, pos0); }
-/// whole_from() of a read with a floor: a resume needs a full window at or past it.
-inline int64_t whole_from(int64_t stop, int window, int64_t floor) {
-    return std::max(whole_from(stop, window), floor > 0 ? floor + window - 1 : 0);
+/// whole_from() of a read with a floor: a resume needs a full window past it, and the `rewind` positions a restored
+/// state's rings may step back.
+inline int64_t whole_from(int64_t stop, int window, int64_t floor, int64_t rewind) {
+    return std::max(whole_from(stop, window), floor > 0 ? floor + window - 1 + rewind : 0);
 }
 /// `held`: the positions read. Forward and the start need nothing behind them.
 inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }

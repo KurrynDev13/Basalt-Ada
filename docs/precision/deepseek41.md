@@ -103,7 +103,8 @@ positions (their window), and 8 more that the window rings can step back, with t
 stops at layer 20's compressor. DeepSeek's technical report replays 128 positions in its own prefill and simulates that in
 post-training.
 
-- State is saved or resumed only within 9 positions of a replayed read's end.
+- State is saved or resumed only at a replayed read's end or one position before it, so that a restored state's window
+  rings can still step back.
 - The drafter's features of a replayed read come from the same rows at every layer it taps; its window holds only replayed rows.
 - Cost, one card at 450 W, engine defaults, against the same build without the flag. The tokens generated after a read, 24 prompts
   of 1K to 6K tokens (3,798 rows): KL 0.0045 and the same top-1 on 97.7 to 97.8% of rows, where two runs without the flag give

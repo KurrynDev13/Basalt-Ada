@@ -829,8 +829,8 @@ private:
             const int r0 = yl > 0 && il > yl ? cut : 0;
             const int r1 = yl > 0 && il >= yl ? cut : 0;
             const int Ta = T - r0, Tf = T - r1;
-            // a replay start can fall among a chunk's last rows: every tapped layer then takes the same rows
-            if (layer_tap) layer_tap(il, cd.x + (size_t) (replayed_ ? 0 : r0) * 4 * n, replayed_ ? T : Ta, st);
+            // a replay start can fall among a chunk's last rows: every tapped layer then takes the same, computed rows
+            if (const int t0 = replayed_ ? cut : r0; layer_tap) layer_tap(il, cd.x + (size_t) t0 * 4 * n, T - t0, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                             wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);

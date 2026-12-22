@@ -48,10 +48,7 @@ bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& e
 
 bool Session::batch_reserve_stage1(const model::DecodeRequest& r, std::string& err) {
     core::OnDevice on1(cs_[(size_t) head_].dev);
-    if (r.pos == 0) {
-        set_replay_floor(0);
-        op_[(size_t) head_]->reset();
-    }
+    if (r.pos == 0) op_[(size_t) head_]->reset();
     if (!prepare_draw(r, err)) return false;
     std::string se;
     if (!op_[(size_t) head_]->stage_token(r.pos, r.n_tokens, stream_on(head_), se)) {
@@ -183,9 +180,9 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
     const int c_end = card0_only ? 1 : nc_;
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));   // 0 at the start of a conversation
     if (pos == 0) {
         whole_from_ = 0;
-        set_replay_floor(0);
         for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
     }

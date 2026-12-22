@@ -42,8 +42,8 @@ int main() {
         CHECK(replay_floor(from, from + 40, from) == from);      // a later piece of the read keeps it
         CHECK(replay_floor(from, from - 40, 0) == from - 40);    // rows run from before the floor lower it: nothing behind them
         CHECK(replay_floor(0, 500, 0) == 0 && replay_floor(from, 0, 0) == 0);
-        CHECK(whole_from(kStop, kWin, from) == kStop - 9);       // a full window past the floor
-        CHECK(whole_from(kStop, kWin, 0) == whole && whole_from(kStop, kWin, cut) == whole);
+        CHECK(whole_from(kStop, kWin, from, 8) == kStop - 1);    // a full window and the rewind past the floor
+        CHECK(whole_from(kStop, kWin, 0, 8) == whole && whole_from(kStop, kWin, cut, 8) == whole);
     }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
