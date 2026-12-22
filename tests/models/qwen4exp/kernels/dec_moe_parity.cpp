@@ -79,11 +79,12 @@ int main(int argc, char** argv) {
         fmt[0] = {12, 13}; fmt[1] = {23, 13}; fmt[2] = {12, 14}; fmt[3] = {13, 14}; fmt[4] = {14, 14}; fmt[5] = {8, 8};
         fmt[6] = {23, 12}; fmt[7] = {12, 12}; fmt[8] = {14, 12}; fmt[9] = {13, 12}; fmt[10] = {13, 13};
         fmt[11] = {20, 12}; fmt[12] = {20, 13}; fmt[13] = {21, 12}; fmt[14] = {21, 13}; fmt[15] = {22, 12}; fmt[16] = {22, 13};
+        fmt[17] = {10, 23}; fmt[18] = {11, 23}; fmt[19] = {12, 23}; fmt[20] = {23, 23}; fmt[21] = {11, 12};   // the GSQ-RCO Q4_K_S mixes
         for (int i = 0; i < (int) fmt.size() && fmt[i].first >= 0; ++i) {
             auto_layers.push_back(i);
             const auto [gt, dt] = fmt[i];
-            // Q4_K and Q5_K down require whole 256-value blocks on every path.
-            if (dt != GGML_TYPE_Q4_K && dt != GGML_TYPE_Q5_K) continue;
+            // Q4_K, Q5_K and IQ4_XS down require whole 256-value blocks on every path.
+            if (dt != GGML_TYPE_Q4_K && dt != GGML_TYPE_Q5_K && dt != GGML_TYPE_IQ4_XS) continue;
             if (K::dec_moe_formats_ok(gt, dt, 2560, 640, -1, true) ||
                 K::dec_moe_formats_ok(gt, dt, 2560, 640, -1, false) ||
                 K::dec_moe_glue_ok(K::native_expert_layout(gt, dt, 2560, 640))) {
@@ -138,7 +139,7 @@ int main(int argc, char** argv) {
         std::printf("layer %d: gate/up type %d, down type %d, %lld wide, %lld-wide experts, %.2f MB per expert, formats %s\n",
                     l, gt, dt, (long long) H, (long long) FF, L.bytes / 1e6,
                     peer_ok ? "covered" : tail_ok ? "covered on CUDA0 (no peer kernel)" : "NOT COVERED");
-        const bool a3b_k_down = a3b_kq && (dt == GGML_TYPE_Q4_K || dt == GGML_TYPE_Q5_K);
+        const bool a3b_k_down = a3b_kq && (dt == GGML_TYPE_Q4_K || dt == GGML_TYPE_Q5_K || dt == GGML_TYPE_IQ4_XS);
         if (!tail_ok || ((!a3b || a3b_k_down) && !peer_ok)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
