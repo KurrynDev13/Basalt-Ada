@@ -139,11 +139,13 @@ private:
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
     void* xq_lat_ = nullptr;
-    // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
+    // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of the layers ahead's experts off
+    // the card (two when the card has room, one when it does not)
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    int stage_layers_ = 2;   // staging rings: 2 overlaps a layer's copies with the layer before, 1 when memory is short
     struct Staged {
         int k;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
