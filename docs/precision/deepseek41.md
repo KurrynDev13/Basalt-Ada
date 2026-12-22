@@ -105,7 +105,11 @@ post-training.
 
 - State is saved or resumed only within 9 positions of a replayed read's end.
 - The drafter's features of a replayed read come from the same rows at every layer it taps; its window holds only replayed rows.
-- Its quality and speed cost is not measured on this engine yet.
+- Cost, one card at 450 W, engine defaults, against the same build without the flag. The tokens generated after a read, 24 prompts
+  of 1K to 6K tokens (3,798 rows): KL 0.0045 and the same top-1 on 97.7 to 97.8% of rows, where two runs without the flag give
+  0.0037 and 98.3%. 30 of 30 planted facts recalled. Longer prompts are not scored.
+- Speed, `basalt-bench -p 1024,4096,16384`: prompt reads go from 321 to 415 t/s (+29%), 912 to 1,261 t/s (+38%) and 2,352 to
+  2,814 t/s (+20%). Decode does not change.
 
 ## Verify windows
 
