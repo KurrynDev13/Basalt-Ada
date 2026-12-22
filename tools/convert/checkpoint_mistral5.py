@@ -319,6 +319,8 @@ class Plan:
 
     def q8_0_cat(self, name, srcs, rows, cols):
         """Q8_0 (ggml blocks of 32: an fp16 scale then 32 int8 codes, 34 bytes) from BF16 rows, one rounding."""
+        if cols % 32:
+            raise S.ConvertError(f"{name}: {cols} columns, Q8_0 needs a multiple of 32")
         for s, r in zip(srcs, rows):
             self.ck.need(s, "BF16", [r, cols])
 

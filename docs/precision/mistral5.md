@@ -37,10 +37,15 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
 - **Vision:** the encoder's matrices are Q8_0 in the pack and decoded to BF16 when a layer is staged on the card; the
   activations are BF16 with FP32 accumulation, so the products read BF16 values of the Q8_0 weights. The encoder's
-  page-locked host copy is 1.66 GiB rather than 3.11 GiB; a pack made before the matrices were quantized still loads (its
-  matrices are BF16 as stored). Against a float32 reference of the same tower on the CPU, the rows' cosine averages 0.994 to
-  0.998 over a picture (relative L2 error 0.06 to 0.14, growing with the number of patches), within a few thousandths of
-  the BF16 path. Single rows of small norm sit lower than the mean. The answers to pictures are in
+  page-locked host copy (`host_bytes` in `vision.cpp`) is 1,777,876,992 B (1.656 GiB) for a Q8_0 pack and 3,341,893,632 B
+  (3.112 GiB) for a pack made before the matrices were quantized, which still loads (its matrices are BF16 as stored). The
+  device region a picture borrows rises from 0.853 GiB (BF16) to 0.878 GiB (Q8_0): the staging is still BF16 and the
+  packed bytes are decoded through one raw buffer. Against a float32 reference of the same tower on the CPU, over three
+  pictures, the BF16 pack's rows' cosine is 0.9953 to 0.9971 and its relative L2 error 0.064 to 0.126; the Q8_0 pack's are
+  0.9942 to 0.9984 and 0.063 to 0.135, so the two paths stay within a few thousandths of each other and the range moves in
+  both directions rather than down. Both ranges are dominated by the same picture (relative L2 error grows with the number of
+  patches), which is also the one picture over `tools/mistral5_vision_parity.py`'s default `--max-rel 0.1` with the BF16
+  pack too. Single rows of small norm sit lower than the mean. The answers to pictures are in
   [vision](../models/mistral5.md#vision).
 
 ## Quality against the reference

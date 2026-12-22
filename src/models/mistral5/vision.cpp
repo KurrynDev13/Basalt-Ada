@@ -141,11 +141,12 @@ struct GlobalSlices {
 struct ImageEncoder::Impl {
     int W = 0, F = 0, heads = 0, hd = 0, patch = 0, image = 0, layers = 0, E = 0;
     float theta = 1e4f, eps = 1e-5f, text_eps = 1e-5f;
-    int mtype = kTypeBF16;         // the type the pack stores the tower's dense matrices in: Q8_0 or BF16
+    int mtype;                     // the type the pack stores the tower's dense matrices in: Q8_0 or BF16
     bool quantized = false;        // the matrices are Q8_0: the card decodes them into its BF16 staging
     LayerSlices ls, lh;            // a layer in the card's staging and in the host buffer
     GlobalSlices gs, gh;           // the globals in the card's staging and in the host buffer
     uint64_t g_bytes = 0, g_host = 0, raw_bytes = 0;   // the staging globals, the host globals, the packed staging
+    uint64_t g_host_plain = 0;     // the patch embedding and both norms: the head of the host globals, copied as stored
     uint8_t* host = nullptr;   // page-locked: globals then every layer's slices
     uint64_t host_bytes = 0;
 
@@ -271,6 +272,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     gh.ad_out = slice(mb(E, E));
     gh.bytes = o;
     m->g_host = o;
+    m->g_host_plain = gh.merger - gh.patch;
     o = 0;
     LayerSlices& lh = m->lh;
     lh.qkv = slice(mb(3 * W, W));
@@ -298,6 +300,11 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
         return true;
     };
     auto read_matrix = [&](const std::string& name, uint64_t rows, uint64_t cols, uint8_t* dst) {
+        const TensorRef* t = pack.find(name);
+        if (t && t->type != mt) {
+            err = name + ": a mixed vision tower, a matrix is not the type v.merger has";
+            return false;
+        }
         return read(name, mt, mb(rows, cols), dst);
     };
     {
@@ -405,7 +412,8 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     };
     const uint8_t* host_layers = m.host + m.g_host;
     // a packed matrix of the host buffer staged on the card and decoded into the BF16 values the products read (the copy
-    // stream orders the raw staging's uses)
+    // stream orders the raw staging's uses). r.raw is one scratch buffer for all matrices, so a second layer's prefetch
+    // waits behind the first layer's decodes on that stream; the packed copy is small beside the decoded staging.
     auto load_matrix = [&](const uint8_t* src, int rows_, int cols_, uint8_t* out) {
         if (!ok) return;
         ok = cuda_ok(cudaMemcpyAsync(r.raw, src, matrix_bytes(m.mtype, (uint64_t) rows_, (uint64_t) cols_),
@@ -435,7 +443,7 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 ok = cuda_ok(cudaMemcpyAsync(r.globals, m.host, m.g_bytes, cudaMemcpyHostToDevice, s), "the encoder's weights", err);
             } else {
                 // the patch embedding (fp32) and the norms as stored; the matrices decoded through the raw staging
-                ok = cuda_ok(cudaMemcpyAsync(r.globals + m.gs.patch, m.host + m.gh.patch, m.gh.merger - m.gh.patch,
+                ok = cuda_ok(cudaMemcpyAsync(r.globals + m.gs.patch, m.host + m.gh.patch, m.g_host_plain,
                                              cudaMemcpyHostToDevice, s), "the encoder's weights", err);
                 load_matrix(m.host + m.gh.merger, W, 4 * W, r.globals + m.gs.merger);
                 load_matrix(m.host + m.gh.ad_in, E, W, r.globals + m.gs.ad_in);

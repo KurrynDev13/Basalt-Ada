@@ -155,9 +155,10 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 ## Vision
 
-`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (1.66 GiB of
-Q8_0 matrices, 3.11 GiB in a pack made before they were quantized) staged in
-page-locked RAM; a picture borrows up to 0.88 GiB of the card from the expert copies while it is encoded and gives them back
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights staged in
+page-locked RAM, 1,777,876,992 B (1.656 GiB) for a Q8_0 pack and 3,341,893,632 B (3.112 GiB) for a pack made before the
+matrices were quantized; a picture borrows up to 0.88 GiB of the card from the expert copies while it is encoded and gives
+them back
 when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
@@ -166,7 +167,9 @@ Checked on a short set of pictures (shapes and colours, printed text, a chart, a
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
 turns later; decode speed after the pictures is within a few percent of what it was before them. `tools/mistral5_vision_gate.py`
 runs them against a server; the encoder's rows against a float32 reference of the tower
-([precision](../precision/mistral5.md#where-each-stage-rounds)) with `tools/mistral5_vision_parity.py`.
+([precision](../precision/mistral5.md#where-each-stage-rounds)) with `tools/mistral5_vision_parity.py`: over three pictures the
+BF16 pack's cosine is 0.9953 to 0.9971 (relative L2 error 0.064 to 0.126) and the Q8_0 pack's 0.9942 to 0.9984 (0.063 to
+0.135), one picture over the tool's default `--max-rel 0.1` with both packs.
 
 ## Long prompts
 
