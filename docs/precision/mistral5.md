@@ -73,8 +73,8 @@ card in the same way as the main card's.
 ## Route tail skip
 
 `--route-tail-skip [R]` (**changes output**, off by default, one card) drops an expert no GPU holds when no row of a decode
-window ranks it among its top R ([what it does](quality.md#lossy-routing-flags)). On the same reference, assistant rows, each
-value paired with the flag off on the same rows (the off row is this comparison's own run):
+window ranks it among its top R ([what it does](quality.md#lossy-routing-flags)). On the same reference, assistant rows, the two
+change columns paired with the flag off on the same rows (the off row is this comparison's own run):
 
 | R | KLD mean | Top-1 | PPL ratio | KLD increase | Top-1 change, points | Entries dropped |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -84,9 +84,12 @@ value paired with the flag off on the same rows (the off row is this comparison'
 | 4 | 0.01793 ± 0.00051 | 95.57% | 1.0196 | +0.01187 ± 0.00042 | -1.75 ± 0.05 | 9.1% |
 | 2 | 0.03959 ± 0.00124 | 93.67% | 1.0431 | +0.03354 ± 0.00121 | -3.65 ± 0.09 | 13.8% |
 
-What is dropped depends on which experts the card holds, so on the drafter and the context length, not only on R. The suite
-scores without a drafter; serving runs with one, at R = 4, dropped 13% to 14% of all entries against 9.1% here, so the cost
-there can be higher than this table's. The flag alone (R = 9) is not scored.
+What is dropped depends on which experts the card holds and on how wide the windows are, so on the drafter and the context
+length, not only on R. The suite scores without a drafter; serving runs with one, at R = 4, dropped 13.4% to 14.1% of all
+entries against 9.1% here, so the cost there can be higher than this table's. The flag alone (R = 9) is not scored.
+
+Decode at R = 4 against the flag off (`basalt-bench -t conv,struct,prose -p 16384,65536 -r 2 --seed 1`, A B B A, 187 of 512
+experts a layer on the card): conv 1.26x, struct 1.09x, prose 1.12x; prompt reads unchanged. Other values of R are not timed.
 
 ## Reproduce
 

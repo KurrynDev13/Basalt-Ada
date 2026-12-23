@@ -29,7 +29,7 @@ refuses it.
   DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ.
 
 "Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing (Mistral 5 Nano's MTP block is not filtered either), and off when
-every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,
+every expert is held by a GPU (nothing to skip). DeepSeek, Hy4 and Mistral 5 Nano read which experts are held at the start of each decode window,
 so a copy that lands during a window counts from the next one. Routing then follows placement, and placement follows history, so
 the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` dropped.
 Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags),

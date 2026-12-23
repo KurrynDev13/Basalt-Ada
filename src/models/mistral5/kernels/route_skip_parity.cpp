@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <numeric>
 #include <random>
 #include <utility>
 #include <vector>
@@ -78,7 +79,7 @@ void test_latent_combine_dropped() {
                     w3[(size_t) r * K3 + j] = 0.f;
                     for (int i = 0; i < L3; ++i) e3[((size_t) r * K3 + j) * L3 + i] = std::nanf("");
                 }
-        float *d_e3 = dev(e3), *d_w3 = dev(w3), *d_n3 = dev(n3), *d_o3 = zeros<float>((size_t) R * L3);
+        float *d_e3 = dev(e3), *d_w3 = dev(w3), *d_n3 = dev(n3), *d_o3 = dev(std::vector<float>((size_t) R * L3, 1.f));
         latent_combine(d_e3, d_w3, R, K3, L3, d_n3, eps, d_o3, nullptr);
         std::vector<double> ref((size_t) R * L3);
         for (int r = 0; r < R; ++r) {
@@ -131,7 +132,7 @@ void test_route_tail_skip() {
                 }
             }
             std::vector<int32_t> tab(n_expert);
-            for (auto& t : tab) t = g() % 2 ? 3 : -1;
+            for (auto& t : tab) t = g() % 2 ? (int32_t) (g() % 4) : -1;
 
             std::vector<uint8_t> tail(n);
             for (int i = 0; i < n; ++i) {
@@ -171,12 +172,14 @@ void test_route_tail_skip() {
             skip_window(d_ids, d_w, d_tab, n, k, R, n_expert, nullptr);
             expect(host(d_ids, n) == want_ids && host(d_w, n) == want_w, "route_tail_skip without counts");
 
-            // a rank outside 1..k-1 leaves the window as it is
-            for (const int bad : {0, k}) {
+            // a rank outside 1..k-1 leaves the window as it is, and the counters too
+            for (const int bad : {-1, 0, k}) {
                 cudaMemcpy(d_ids, ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice);
                 cudaMemcpy(d_w, w.data(), n * sizeof(float), cudaMemcpyHostToDevice);
-                skip_window(d_ids, d_w, d_tab, n, k, bad, n_expert, nullptr);
-                expect(host(d_ids, n) == ids && host(d_w, n) == w, "route_tail_skip leaves an out-of-range rank alone");
+                cudaMemset(d_c, 0, 3 * sizeof(unsigned long long));
+                skip_window(d_ids, d_w, d_tab, n, k, bad, n_expert, d_c);
+                expect(host(d_ids, n) == ids && host(d_w, n) == w && host(d_c, 3) == std::vector<unsigned long long>(3),
+                       "route_tail_skip leaves an out-of-range rank alone");
             }
             cudaFree(d_ids);
             cudaFree(d_w);
@@ -186,22 +189,37 @@ void test_route_tail_skip() {
     }
     expect(dropped > 0 && kept_off > 0, "route_tail_skip test drops some entries and keeps some off the card");
 
-    // more entries than a window has: left as it is
-    {
-        const int n = basalt::kernels::kRouteTailSkipWide + 1;
+    // the limit is max_entries (kRouteTailSkipMax unless the caller asks for more) and never past kRouteTailSkipWide
+    const auto limit = [&](int n, bool wide, bool runs) {
         std::vector<int32_t> ids(n);
-        for (int i = 0; i < n; ++i) ids[(size_t) i] = i % 2;   // expert 1 ranks last in every token: droppable if it ran
-        std::vector<float> w(n, 0.5f);
-        std::vector<int32_t> tab(8, -1);
+        for (int i = 0; i < n; ++i) ids[(size_t) i] = i % 2;   // expert 1 ranks last in every token of 2: dropped if it runs
+        const std::vector<float> w(n, 0.5f);
+        const std::vector<int32_t> tab(8, -1);
         int32_t* d_ids = dev(ids);
         float* d_w = dev(w);
         int32_t* d_tab = dev(tab);
-        skip_window(d_ids, d_w, d_tab, n, 2, 1, 8, nullptr);
-        expect(host(d_ids, n) == ids && host(d_w, n) == w, "route_tail_skip leaves an oversized window alone");
+        unsigned long long* d_c = zeros<unsigned long long>(3);
+        basalt::kernels::ResidentTabs held;
+        held.add(d_tab);
+        if (wide)
+            basalt::kernels::route_tail_skip(d_ids, d_w, held, n, 2, 1, 8, d_c, nullptr, basalt::kernels::kRouteTailSkipWide);
+        else
+            basalt::kernels::route_tail_skip(d_ids, d_w, held, n, 2, 1, 8, d_c, nullptr);
+        const std::vector<unsigned long long> want =
+            runs ? std::vector<unsigned long long>{(unsigned long long) n, (unsigned long long) n, (unsigned long long) n / 2}
+                 : std::vector<unsigned long long>(3);
+        char label[96];
+        std::snprintf(label, sizeof label, "route_tail_skip limit: %d entries, %s", n, wide ? "wide" : "default");
+        expect(host(d_c, 3) == want && (runs || (host(d_ids, n) == ids && host(d_w, n) == w)), label);
         cudaFree(d_ids);
         cudaFree(d_w);
         cudaFree(d_tab);
-    }
+        cudaFree(d_c);
+    };
+    limit(basalt::kernels::kRouteTailSkipMax, false, true);
+    limit(basalt::kernels::kRouteTailSkipMax + 2, false, false);
+    limit(basalt::kernels::kRouteTailSkipWide, true, true);
+    limit(basalt::kernels::kRouteTailSkipWide + 2, true, false);
 
     // a decode window of 16 rows
     const int rows = 16, n = rows * k;

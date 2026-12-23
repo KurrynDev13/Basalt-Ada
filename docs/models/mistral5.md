@@ -196,11 +196,11 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--route-tail-skip [R]`: **changes output**, off by default, named in one start warning. In a decode window an expert that is not on
-  the card is neither copied nor computed when every entry naming it ranks R or lower by router weight in its token (R is 1 to 9 of
+  the card is neither copied nor computed when no row of the window ranks it among its top R by router weight (R is 1 to 9 of
   the 10 routed experts; the flag alone is 9). A dropped entry gets weight 0 and the others keep the router's weights. Every decode window is filtered, whether or not it returns logits. The rule looks at
-  the whole window, drafted rows included, so with the flag an accepted token can depend on what was drafted. The MTP block's
+  the whole window, drafted rows included, so with the flag an accepted token can depend on what was drafted. In a batch each session's window is filtered on its own. The MTP block's
   own routing is not filtered. The expert tier's final `TIER` line counts what was
-  dropped, as on the other models. One card only: a second card is refused (multi-card implementation and testing is left for future work). What the flag does on every MoE model: [quality](../precision/quality.md#lossy-routing-flags).
+  dropped, as on the other models. One card only: a second card is refused (multi-card implementation and testing is left for future work). What the flag does on the MoE models that take it: [quality](../precision/quality.md#lossy-routing-flags).
 
 ## Speed
 
