@@ -88,6 +88,11 @@ What is dropped depends on which experts the card holds and on how wide the wind
 length, not only on R. The suite scores without a drafter; serving runs with one, at R = 4, dropped 13.4% to 14.1% of all
 entries against 9.1% here, so the cost there can be higher than this table's. The flag alone (R = 9) is not scored.
 
+A card that holds fewer experts drops far more at the same R, and loses far more for it. On an 8 GB card, which holds 18 of
+512 experts a layer (the table's card held 189), a slice of 21 conversations (26,133 rows) scored mean KLD 0.0054 with the
+flag off, 0.0103 at R = 8, 0.024 at R = 6 and 0.057 at R = 4, dropping 8%, 18% and 30% of all entries, for a decode gain of
+1.06x, 1.17x and 1.24x.
+
 Decode at R = 4 against the flag off (`basalt-bench -t conv,struct,prose -p 16384,65536 -r 2 --seed 1`, A B B A, 187 of 512
 experts a layer on the card): conv 1.26x, struct 1.09x, prose 1.12x; prompt reads unchanged. Other values of R are not timed.
 
