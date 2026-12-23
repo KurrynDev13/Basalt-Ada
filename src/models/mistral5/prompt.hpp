@@ -3,7 +3,7 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
+// card's from the tier, the others copied from the RAM tier into a staging ahead of the products. The squared ReLU of the MLPs
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -43,9 +44,11 @@ struct ExpertBufs {
 /// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
 /// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
 /// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
+/// [e0, e1) limits the call to those experts (e1 < 0: all). The call with e0 = 0 sorts the pairs; the calls for the later
+/// experts read that sort from the buffers, so they follow it with the same ids, rows and buffers.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st);
+                     int64_t max_pairs, float* out, cudaStream_t st, int e0 = 0, int e1 = -1);
 
 class PromptPath {
 public:
@@ -88,7 +91,7 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    /// The first two MoE layers' staging copies, at a chunk's start.
+    /// The first staging copies (two units; one with a single ring), at a chunk's start.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
@@ -103,7 +106,7 @@ public:
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// The routed experts of MoE layer `l` on latent rows `lat` with choices `ids` [rows][k] into
-    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
+    /// `out` [rows * k][n_latent] (row r * k + slot); then each unit's ring is free for the unit that reuses it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
@@ -111,7 +114,7 @@ private:
                  cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    void issue(int l);
+    void issue(int u);   // units_[u]'s copies into its ring
     void iq_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     bool selective_ = false;   // native text layers, without peer homes
     uint8_t* file_buf_ = nullptr;   // pinned [2][stage_n_] for the settled tier's SSD reader
@@ -140,14 +143,24 @@ private:
     ExpertBufs eb_;
     void* xq_lat_ = nullptr;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of the layers ahead's experts off
-    // the card (two when the card has room, one when it does not)
+    // the card (two rings; one for a second card or mixed experts when memory is short)
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
     int stage_layers_ = 2;   // staging rings: 2 overlaps a layer's copies with the layer before, 1 when memory is short
+    // With no room for a whole layer's experts off the card, each layer is staged and multiplied in slices of kSlice of them,
+    // one ring a slice, and a pass takes one chunk (a layer's experts are not all there for the next one).
+    static constexpr int kSlice = 64;
+    bool sliced_ = false;
+    struct Unit {
+        int l, k0, k1;   // its layer and the layer's staged experts [k0, k1) of ram_
+        int e0, e1;      // the experts it multiplies (those on the card among them)
+    };
+    std::vector<Unit> units_;          // in layer order; a whole layer each unless sliced_
+    std::vector<int> first_unit_;      // [n_moe + 1]
     struct Staged {
-        int k;
+        int k;           // its slot in its unit's ring
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
         const uint8_t* peer = nullptr;
