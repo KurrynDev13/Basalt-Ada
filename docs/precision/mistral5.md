@@ -35,6 +35,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
+  With `--route-tail-skip` this does not hold: what a decode window drops depends on all its rows, drafted ones included
+  ([below](#route-tail-skip)).
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
@@ -67,6 +69,23 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+
+## Route tail skip
+
+`--route-tail-skip [R]` (**changes output**, off by default, one card) drops an expert no GPU holds when no row of a decode
+window ranks it among its top R ([what it does](quality.md#lossy-routing-flags)). On the same reference, assistant rows, each
+value paired with the flag off on the same rows (the off row is this comparison's own run):
+
+| R | KLD mean | Top-1 | PPL ratio | KLD increase | Top-1 change, points | Entries dropped |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | 0.00605 ± 0.00016 | 97.32% | 1.0053 | | | 0 |
+| 8 | 0.00748 ± 0.00019 | 97.04% | 1.0069 | +0.00142 ± 0.00005 | -0.28 ± 0.02 | 2.6% |
+| 6 | 0.01071 ± 0.00028 | 96.49% | 1.0105 | +0.00465 ± 0.00016 | -0.83 ± 0.03 | 5.6% |
+| 4 | 0.01793 ± 0.00051 | 95.57% | 1.0196 | +0.01187 ± 0.00042 | -1.75 ± 0.05 | 9.1% |
+| 2 | 0.03959 ± 0.00124 | 93.67% | 1.0431 | +0.03354 ± 0.00121 | -3.65 ± 0.09 | 13.8% |
+
+The suite scores one row a window, where the rule drops the most: a drafted window keeps an expert that any of its rows ranks
+among its top R. The flag alone (R = 9) is not scored.
 
 ## Reproduce
 

@@ -33,7 +33,7 @@ every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which exp
 so a copy that lands during a window counts from the next one. Routing then follows placement, and placement follows history, so
 the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` dropped.
 Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags),
-[DeepSeek](deepseek41.md#lossy-routing-flags), [Hy4-flash](hy4-flash.md#lossy-routing-flags).
+[DeepSeek](deepseek41.md#lossy-routing-flags), [Hy4-flash](hy4-flash.md#lossy-routing-flags), [Mistral 5 Nano](mistral5.md#route-tail-skip).
 
 ## Greedy identity
 
