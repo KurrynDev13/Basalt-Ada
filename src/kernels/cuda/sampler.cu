@@ -160,7 +160,7 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
 // non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.
 __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
                                     float* __restrict__ probs) {
-    __shared__ float part[8];
+    __shared__ float part[32];
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
     const float m = l[ids[t]];
@@ -171,7 +171,7 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     __syncthreads();
     if (threadIdx.x == 0) {
         float tot = 0.0f;
-        for (int w = 0; w < 8; ++w) tot += part[w];
+        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) tot += part[w];
         probs[t] = 1.0f / tot;
     }
 }
@@ -183,7 +183,7 @@ __global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, 
 
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
     if (n_rows <= 0 || n_vocab <= 0) return;
-    row_top_prob_kernel<<<n_rows, 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         basalt::log::error("basalt", "row_top_prob launch: %s", cudaGetErrorString(e));
         std::exit(1);
@@ -192,7 +192,7 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
 
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
     if (n <= 0) return;
-    map_ids_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, table, n);
+    map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         basalt::log::error("basalt", "map_ids launch: %s", cudaGetErrorString(e));
         std::exit(1);
