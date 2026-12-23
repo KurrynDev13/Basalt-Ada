@@ -93,9 +93,14 @@ __device__ __forceinline__ uint32_t e2m1_e4m3x4(uint32_t x) {
     return __byte_perm(0x3C383000u, 0x4C484440u, sel) | ((x & 0x08080808u) << 4);
 }
 
-__device__ __forceinline__ float ue8m0_f(unsigned u) {
-    if (u == 0xFFu) return 0.0f;
-    return u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+/// Scale byte KS of `w` (UE8M0, 2^(u - 127)) as a float: its bits moved into the exponent, without a branch. 0 is
+/// 2^-127, the NaN byte 0xFF is 0.
+template <int KS>
+__device__ __forceinline__ float ue8m0_at(unsigned w) {
+    unsigned e;
+    if constexpr (KS == 3) e = (w >> 1) & 0x7F800000u;
+    else e = (w << (23 - 8 * KS)) & 0x7F800000u;
+    return __uint_as_float(e == 0x7F800000u ? 0u : max(e, 0x00400000u));
 }
 #endif
 
@@ -449,8 +454,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 float fa0[4], fa1[4];
 #pragma unroll
                 for (int mt = 0; mt < 4; ++mt) {
-                    fa0[mt] = ue8m0_f((sfa_lo[mt] >> (KS * 8)) & 0xFFu);
-                    fa1[mt] = ue8m0_f((sfa_hi[mt] >> (KS * 8)) & 0xFFu);
+                    fa0[mt] = ue8m0_at<KS>(sfa_lo[mt]);
+                    fa1[mt] = ue8m0_at<KS>(sfa_hi[mt]);
                 }
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
@@ -466,8 +471,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                         b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
                         b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
                     }
-                    const float fb0 = ue8m0_f((sfb0[r] >> (KS * 8)) & 0xFFu);
-                    const float fb1 = ue8m0_f((sfb1[r] >> (KS * 8)) & 0xFFu);
+                    const float fb0 = ue8m0_at<KS>(sfb0[r]);
+                    const float fb1 = ue8m0_at<KS>(sfb1[r]);
 #pragma unroll
                     for (int mt = 0; mt < 4; ++mt) {
                         float d[4] = {};

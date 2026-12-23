@@ -70,6 +70,9 @@ void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
     for (int64_t i = 0; i < rows * cols / 32; ++i) {
         x ^= x << 13; x ^= x >> 7; x ^= x << 17;
         blk[i].e = (uint8_t) (118 + (x % 5));
+#if BASALT_CUDA_CC < 100
+        if (i % 97 == 13) blk[i].e = i / 97 / 4 % 2 ? 255 : 0;
+#endif
         for (int k = 0; k < 16; ++k) {
             x ^= x << 13; x ^= x >> 7; x ^= x << 17;
             blk[i].qs[k] = (uint8_t) (x >> 32);
@@ -323,6 +326,11 @@ int main(int argc, char** argv) {
         fill_blocks(tmp, 100 + j);
         std::memcpy(hw.data() + j * stride, tmp.data(), tmp.size());
     }
+#if BASALT_CUDA_CC < 100
+    // the scale bytes the exponent bits alone do not give, 0 (2^-127) and NaN (read as 0), each in every sub-block
+    for (size_t i = 0; i < (size_t) n * stride / sizeof(block_mxfp8); i += 5)
+        reinterpret_cast<block_mxfp8*>(hw.data())[i].d[i / 5 % 4] = i / 20 % 2 ? 255 : 0;
+#endif
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 0.5f);
     std::vector<float> hx((size_t) tokens * E);
