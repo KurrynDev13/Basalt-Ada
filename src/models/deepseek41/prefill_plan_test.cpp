@@ -43,6 +43,9 @@ int main() {
         CHECK(replay_floor(from, from - 40, 0) == from - 40);    // rows run from before the floor lower it: nothing behind them
         CHECK(replay_floor(0, 500, 0) == 0 && replay_floor(from, 0, 0) == 0);
         CHECK(whole_from(kStop, kWin, from, 8) == kStop - 1);    // a full window and the rewind past the floor
+        CHECK(may_resume(from, kStop, kStop - 1, from) && may_resume(kStop - 2, kStop, kStop - 1, from));   // a rewind in place
+        CHECK(!may_resume(from - 1, kStop, kStop - 1, from) && !may_resume(from, kStop, kStop - 1, 0));
+        CHECK(whole_from(0, kWin, from - 40, 8) == from - 40 + kWin + 7);   // where a lowered floor lets a state be saved
         CHECK(whole_from(kStop, kWin, 0, 8) == whole && whole_from(kStop, kWin, cut, 8) == whole);
     }
     Dims d;
