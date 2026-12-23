@@ -56,6 +56,7 @@ struct Product {
     int n = 0;                          ///< number of experts (<= 1024)
     const void* act = nullptr;          ///< MXFP8 activation planes (act_bytes(act_rows, w_cols))
     int64_t act_rows = 0;               ///< rows in `act` (tokens for GATHER, pairs otherwise)
+    const int32_t* act_base = nullptr;  ///< without ids: *act_base is the pair `act`'s first row holds (null: 0)
     const int32_t* bounds = nullptr;    ///< [n + 1] expert row bounds
     const int32_t* blk_off = nullptr;   ///< [n + 1] from plan_blocks (128-row GEMM blocks per expert)
     int64_t blocks = 0;                 ///< max GEMM blocks (max_blocks(pairs, n))
@@ -74,6 +75,7 @@ struct Product {
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
+    const int32_t* relu2_base = nullptr;   ///< *relu2_base is the row relu2_act's first row holds (null: 0)
     float relu2_cap = 0.0f;
 };
 

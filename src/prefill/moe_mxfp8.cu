@@ -231,7 +231,7 @@ struct GemmArgs {
     size_t stride, w_off;
     const uint8_t* a_codes;
     const uint8_t* a_scales;
-    const int32_t *bounds, *blk_off, *ids, *dst_ids;
+    const int32_t *bounds, *blk_off, *ids, *dst_ids, *act_base, *relu2_base;
     float* dst;
     uint16_t* dst_f16;
     int64_t ld_dst;
@@ -309,6 +309,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     const size_t row_bytes = (size_t) nkt * (W4 ? kB4Row : kBlockBytes);
     const uint8_t* w_src = (a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride) + a.w_off;
     const int brow0 = a.bounds[j] + first;
+    const int abase = !GATHER && a.act_base ? *a.act_base : 0;   // the pair the activations' first row holds
 
     if constexpr (GATHER) {
         if ((int) threadIdx.x < ntiles * kTileTokens)
@@ -340,14 +341,14 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
-            load_stage<GATHER, SWIGLU, W4>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
+            load_stage<GATHER, SWIGLU, W4>(s0, s0, smem, tok_s, ntiles, brow0 - abase, cnt, first, a.a_codes, a.a_scales, a.w_cols,
                                        w_src, row_bytes, rb, a.half);
         cp_commit();
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
         if (kt + NS - 1 < nkt)
-            load_stage<GATHER, SWIGLU, W4>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0, cnt, first,
+            load_stage<GATHER, SWIGLU, W4>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0 - abase, cnt, first,
                                        a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
         cp_commit();
         cp_wait<NS - 1>();
@@ -565,7 +566,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                     sb = (uint8_t) (e + 127);
                     inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
                 }
-                const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
+                const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr]
+                                                  : (int64_t) (brow0 + lr) - (a.relu2_base ? *a.relu2_base : 0);
                 uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
 #pragma unroll
                 for (int r = 0; r < 4; ++r)
@@ -745,6 +747,8 @@ void run(const Product& p, void* stream) {
     a.blk_off = p.blk_off;
     a.ids = p.ids;
     a.dst_ids = p.dst_ids;
+    a.act_base = p.ids ? nullptr : p.act_base;
+    a.relu2_base = p.relu2_base;
     a.dst = p.dst;
     a.dst_f16 = p.dst_f16;
     a.ld_dst = p.ld_dst;
