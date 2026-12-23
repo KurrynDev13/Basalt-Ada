@@ -164,6 +164,13 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream);
 
+// The pick's softmax probability, one float per row (the sum as sample_greedy_top_prob's kernel sums it): the
+// non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.
+void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream);
+
+// ids[i] = table[ids[i]] for i < n: the draft map's remap of a pick, as sample_greedy_top_prob applies it.
+void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
+
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
 // `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the

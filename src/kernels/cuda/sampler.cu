@@ -156,6 +156,49 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
     return true;
 }
 
+// The pick's softmax probability, one float per row, summed as sampler_greedy_top_prob_cluster_kernel sums it: the
+// non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.
+__global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
+                                    float* __restrict__ probs) {
+    __shared__ float part[8];
+    const int t = blockIdx.x;
+    const float* l = logits + (size_t) t * n_vocab;
+    const float m = l[ids[t]];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n_vocab; i += blockDim.x) s += __expf(l[i] - m);
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += part[w];
+        probs[t] = 1.0f / tot;
+    }
+}
+
+__global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) ids[i] = table[ids[i]];
+}
+
+void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0) return;
+    row_top_prob_kernel<<<n_rows, 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        basalt::log::error("basalt", "row_top_prob launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
+    if (n <= 0) return;
+    map_ids_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(ids, table, n);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        basalt::log::error("basalt", "map_ids launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream) {
     sample_tokens_probe(logits, n_tokens, n_vocab, history, history_len, p, out, nullptr, 0, nullptr, stream);
