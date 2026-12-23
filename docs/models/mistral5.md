@@ -94,11 +94,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   once for the pass while each chunk keeps its own residual streams and positions. When the card has no room for two
   layers' staging at the minimum chunk width, the read runs as decode windows. With `--prompt-tight-staging`
   ([quality cost](../precision/mistral5.md#tight-staging)), such a read stays in chunks where the smaller staging fits (not for a pack
-  without MXFP4 experts on one card): with more than 64 of a layer's experts off one
-  card, all MXFP4, each layer's experts are staged in slices of 64, one chunk a pass, as wide as fits in steps of 512 rows;
-  otherwise (64 or fewer, a second card, or experts that are not MXFP4) it stages one layer at a time. Where slices apply (the
-  first case) only they are tried: a read whose slices do not fit runs as windows, though one layer's staging (under 128 experts)
-  might have fitted.
+  without MXFP4 experts on one card): with
+  more than 64 of a layer's experts off one card, all MXFP4, each layer's experts are staged in slices, and a pass takes up
+  to 48 narrow chunks: each block runs every chunk up to its routed experts, each slice is copied once and multiplied for
+  all the chunks' rows in one product (their weights are read once), then every chunk merges its own. The plan is the one
+  with the fewest passes over the read, then the widest slice (64, 32 or 16 experts), then the widest chunk (steps of 512
+  rows, up to the widest that fits beside the widest slices). Otherwise (64 or fewer, a second card, or experts that are
+  not MXFP4) it stages one layer at a time.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run

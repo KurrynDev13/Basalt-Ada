@@ -75,7 +75,7 @@ struct Product {
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
-    const int32_t* relu2_base = nullptr;   ///< *relu2_base is the row relu2_act's first row holds (null: 0)
+    const int32_t* relu2_base = nullptr;   ///< without dst_ids: *relu2_base is the row relu2_act's first row holds (null: 0)
     float relu2_cap = 0.0f;
 };
 

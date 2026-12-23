@@ -19,10 +19,11 @@ constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
-bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
+bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, bool& windows,
+                           std::string& err) {
     const int E = g_.n_embd;
     const bool tail = rows <= chunk_from();
-    if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+    if (!windows && !tail && !prompt_->begin(stream_, rows, left, windows, err)) return false;
     if (windows || tail) {
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
@@ -65,10 +66,25 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     break;
                 }
             }
-            for (int s = 0; s < S; ++s) {
-                prompt_->use(s);
-                prompt_->hold(s + 1 < S);
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
+            const BlockWeights& b = m_.blocks()[(size_t) bi];
+            const auto run = [&](int half) {
+                for (int s = 0; s < S; ++s) {
+                    prompt_->use(s);
+                    prompt_->hold(s + 1 < S);
+                    body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, half);
+                }
+            };
+            if (prompt_->sliced() && b.b.kind != Kind::Mlp && b.moe.layer >= 0) {
+                std::vector<int> n((size_t) S);
+                for (int s = 0; s < S; ++s) n[(size_t) s] = n_of(s);
+                prompt_->defer(true);
+                run(1);
+                prompt_->defer(false);
+                prompt_->hold(false);
+                prompt_->experts_pass(b.moe.layer, n.data(), S, stream_);
+                run(2);
+            } else {
+                run(0);
             }
         }
         prompt_->hold(false);
@@ -101,6 +117,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         prompt_->use(0);
     } catch (const std::exception& e) {
         prompt_->hold(false);
+        prompt_->defer(false);
         err = e.what();
         return false;
     }
@@ -163,7 +180,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, r.n_tokens - t0, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
@@ -248,7 +265,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     for (int t0 = 0; t0 < n_rows;) {
         int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err))
+        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, n_rows - t0, pos + t0, windows, err))
             return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;

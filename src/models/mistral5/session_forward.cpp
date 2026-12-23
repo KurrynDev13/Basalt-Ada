@@ -326,7 +326,7 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int half) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -355,6 +355,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 mx8(w, b.down, w.ffh, rows, w.upd, false);
             }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+            continue;
+        }
+        if (half == 2) {
+            moe_finish(w, b.moe, rows, true, w.routed);
+            pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
             continue;
         }
         if (b.moe.layer >= 0) {
@@ -387,6 +392,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
+        if (half == 1) continue;
         if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
         const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
@@ -394,7 +400,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     if (only_block >= 0) {
-        step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
+        if (half != 1) step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
         return;
     }
     step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);

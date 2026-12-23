@@ -5,6 +5,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -107,6 +108,45 @@ int main() {
         const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
         std::printf("%zu slices: %s\n", cuts.size() - 1, same ? "identical" : "FAIL differs");
         failed += !same;
+    }
+    // The hidden rows counted from each range's first pair, in the front of a buffer too small for all the pairs (a pass of
+    // several chunks): the caller sorts, reads the bounds back and cuts the experts into ranges whose pairs fit, and nothing
+    // is written past the pairs given. Then again with one expert chosen by every row, which alone fills a buffer of R pairs.
+    std::vector<int32_t> bounds((size_t) NE + 1);
+    for (const bool popular : {false, true}) {
+        if (popular) {
+            for (int r = 0; r < R; ++r) {
+                bool has = false;
+                for (int k = 0; k < K; ++k) has = has || ids[r * K + k] == 5;
+                if (!has) ids[r * K] = 5;
+            }
+            CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
+            if (!run({0, NE}, whole)) return std::fprintf(stderr, "the whole product failed\n"), 1;
+        }
+        for (const int cap : {R, 2 * R, P / 3}) {   // R: one expert's pairs at most
+            const size_t given = mx::act_bytes(cap, F), held = mx::act_bytes(P, F);
+            if (cudaMemset(d_out, 0, n_out * 4) != cudaSuccess || cudaMemset(b.xq_h, 0xA5, held) != cudaSuccess) return 1;
+            basalt::kernels::moe_sort(d_ids, R, K, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, nullptr);
+            CHECK(cudaMemcpy(bounds.data(), b.bounds, bounds.size() * 4, cudaMemcpyDeviceToHost));
+            if (popular && bounds[6] - bounds[5] != R) return std::fprintf(stderr, "FAIL expert 5 has not every row\n"), 1;
+            int ranges = 0;
+            for (int e0 = 0, e1 = 0; e0 < NE; e0 = e1) {
+                while (e1 < NE && bounds[(size_t) e1 + 1] - bounds[(size_t) e0] <= cap) ++e1;
+                if (e1 == e0) return std::fprintf(stderr, "FAIL expert %d alone does not fit %d pairs\n", e0, cap), 1;
+                if (bounds[(size_t) e1] == bounds[(size_t) e0]) continue;
+                expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, cap, d_out, nullptr, e0, e1, true);
+                ++ranges;
+            }
+            sliced.resize(n_out);
+            CHECK(cudaMemcpy(sliced.data(), d_out, n_out * 4, cudaMemcpyDeviceToHost));
+            std::vector<uint8_t> past(held - given);
+            CHECK(cudaMemcpy(past.data(), (const uint8_t*) b.xq_h + given, past.size(), cudaMemcpyDeviceToHost));
+            const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
+            const bool inside = std::all_of(past.begin(), past.end(), [](uint8_t v) { return v == 0xA5; });
+            std::printf("%d ranges of at most %d pairs%s: %s\n", ranges, cap, popular ? ", one expert in every row" : "",
+                        !inside ? "FAIL wrote past the pairs given" : same ? "identical" : "FAIL differs");
+            failed += !same || !inside;
+        }
     }
     return failed ? 1 : 0;
 }
