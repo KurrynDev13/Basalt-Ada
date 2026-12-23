@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <iterator>
+#include <numeric>
 
 namespace basalt::program::serve {
 
@@ -258,9 +259,20 @@ bool Runtime::batch_round() {
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
-                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                std::vector<double>& mine = joint[(size_t) i];
                 double all = 1.0;
-                for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) mine.push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                // the text's own continuation, where slot_window_begin would take it: a copied passage is worth its whole
+                // window whatever the drafter states
+                if (!sl.sfx || !sl.pend.empty()) continue;
+                const int found = sl.sfx->propose(most - 1, sl.sbuf);
+                if (found <= 0 || (sl.n_dr > 0 && sl.sbuf[0] != sl.dr[0])) continue;
+                const double q = bpolicy->lookup_rate(sl.sfx->last_match());
+                std::vector<double> copied;
+                all = 1.0;
+                for (int k = 0; k < found; ++k) copied.push_back(all *= q);
+                if (std::accumulate(copied.begin(), copied.end(), 0.0) > std::accumulate(mine.begin(), mine.end(), 0.0)) mine = std::move(copied);
             }
             const std::vector<int> share = dcost.shares(joint, most, cap);
             per_slot_cap = most;
