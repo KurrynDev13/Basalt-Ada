@@ -157,11 +157,10 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
 }
 
 // The pick's softmax probability, one float per row, summed as sampler_greedy_top_prob_cluster_kernel sums it: the
-// non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.
-__global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
-                                    float* __restrict__ probs) {
-    __shared__ float part[32];
-    const int t = blockIdx.x;
+// non-cluster half of sample_greedy_top_prob, for devices without thread-block clusters.  Block t takes row t; part is
+// its scratch, one float per warp.
+__device__ __forceinline__ void row_top_prob_stage(int t, const float* __restrict__ logits, int n_vocab,
+                                                   const int32_t* __restrict__ ids, float* __restrict__ probs, float* part) {
     const float* l = logits + (size_t) t * n_vocab;
     const float m = l[ids[t]];
     float s = 0.0f;
@@ -176,9 +175,19 @@ __global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_voca
     }
 }
 
-__global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
-    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+__global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
+                                    float* __restrict__ probs) {
+    __shared__ float part[32];
+    row_top_prob_stage((int) blockIdx.x, logits, n_vocab, ids, probs, part);
+}
+
+__device__ __forceinline__ void map_ids_stage(int block, int32_t* ids, const int32_t* __restrict__ table, int n) {
+    const int i = block * (int) blockDim.x + (int) threadIdx.x;
     if (i < n) ids[i] = table[ids[i]];
+}
+
+__global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
+    map_ids_stage((int) blockIdx.x, ids, table, n);
 }
 
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
