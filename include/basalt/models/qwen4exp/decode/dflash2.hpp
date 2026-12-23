@@ -327,6 +327,7 @@ private:
     std::vector<BatchGraph> batch_graphs_;
     std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
     bool graphs_ = true;
+    unsigned long long* gstamp_ = nullptr;   // --profile: start/end globaltimer stamps of a solo draft
 };
 
 }  // namespace basalt::core

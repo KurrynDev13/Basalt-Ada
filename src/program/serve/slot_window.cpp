@@ -559,6 +559,10 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.swap.clear();
     sl.swap_state.clear();
     sl.active = false;
+    if (!batch_on()) {
+        if (const std::string pr = slot_session(b).take_profile_report(); !pr.empty())
+            basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
+    }
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = !was_swapped && o.prompt_cache > 0;
     if (!sl.cached) drop_slot(b);

@@ -67,6 +67,7 @@ std::string Verifier::profile_report() {
     }
     dg.v2d = dg.d2v = dg.draft_gpu = 0;
     dg.n_v2d = dg.n_d2v = 0;
+    dg.hlast = {};
     for (auto& r : prof_sum_) for (double& d : r) d = 0;
     prof_windows_ = 0;
     return out;
@@ -279,12 +280,16 @@ void Verifier::collect_profile() {
     prof_sum_[0][26] += gap(at(L, 1), at(L, 0));
     prof_graph0_ += gap(at(0, 0), at(L, 2));
     DecodeGaps& dg = decode_gaps();
+    const bool fresh_commit = dg.verify_prev_end != 0 && at(L, 3) >= dg.verify_prev_end && at(L, 4) >= at(L, 3);
+    if (fresh_commit) {
+        dg.hms[28] += gap(at(L, 4), at(L, 3)) / 1e6;             // the commit's GPU span
+        dg.hms[30] += gap(at(L, 3), dg.verify_prev_end) / 1e6;   // the window's end to the commit's start
+    }
     if (dg.draft_end != 0 && at(0, 0) > dg.draft_end) {
         dg.d2v += (double) (at(0, 0) - dg.draft_end);
         ++dg.n_d2v;
-        dg.hms[28] += gap(at(L, 4), at(L, 3)) / 1e6;          // the commit's GPU span
-        dg.hms[29] += gap(at(L, 4), dg.draft_end) / 1e6;      // the commit still running after the draft
-        dg.hms[30] += gap(at(L, 3), dg.verify_prev_end) / 1e6;   // the window's end to the commit's start
+        if (fresh_commit && at(L, 4) > dg.draft_end)
+            dg.hms[29] += gap(at(L, 4), dg.draft_end) / 1e6;     // the commit still running after the draft
     }
     dg.verify_prev_end = at(L, 1);
     dg.draft_end = 0;

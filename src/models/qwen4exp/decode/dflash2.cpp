@@ -18,6 +18,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <algorithm>
@@ -578,6 +579,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     kernels::RopeSpec rope;
     rope.rot = c_.head_dim;
     rope.theta = c_.theta;
+    if (gstamp_ != nullptr) kernels::gpu_stamp(gstamp_, 0, s);
     for (int l = 0; l < c_.layers; ++l) {
         run_part(l, s);
         // attention, between the convolution's two halves: the session's rings and the position, so outside the graphs
@@ -603,6 +605,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // a sampled draft draws per request, so its head runs outside the graphs
     if (draw_in != nullptr && draw_in->temperature > 0.0f) part(c_.layers, s, draw_in);
     else run_part(c_.layers, s);
+    if (gstamp_ != nullptr) kernels::gpu_stamp(gstamp_, 1, s);
     if (!draft_ok(cudaMemcpyAsync(h_ids_, solo_ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s), err) ||
         !draft_ok(cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s), err)) return false;
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
@@ -926,6 +929,18 @@ bool Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n, 
     out_n = 0;
     scratch_in_flight_ = false;
     if (!draft_ok(cudaStreamSynchronize(s), err)) return false;
+    if (gstamp_ != nullptr) {   // --profile: the GPU's idle time before the round and the draft's span
+        unsigned long long st[2] = {0, 0};
+        if (cudaMemcpy(st, gstamp_, 16, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            DecodeGaps& dg = decode_gaps();
+            if (dg.verify_end != 0 && st[0] > dg.verify_end && st[1] > st[0]) {
+                dg.v2d += (double) (st[0] - dg.verify_end);
+                dg.draft_gpu += (double) (st[1] - st[0]);
+                ++dg.n_v2d;
+            }
+            dg.draft_end = st[1];
+        }
+    }
     const int n = std::min(drafts(), max_n);
     std::copy(h_ids_, h_ids_ + n, ids);
     std::copy(h_conf_, h_conf_ + n, conf);

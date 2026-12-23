@@ -261,7 +261,10 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         q += T;
         if (r.progress) r.progress((int) (q - a));
     }
-    return ver.wait_commit(e);
+    if (!ver.wait_commit(e)) return false;
+    // Discard prompt-folding window samples so --profile decode reports reflect decode windows only.
+    (void) ver.profile_report();
+    return true;
 }
 
 bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {
