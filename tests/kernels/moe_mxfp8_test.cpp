@@ -64,6 +64,17 @@ double e2m1_d(unsigned c) {
 }
 
 // Random MXFP4 rows: `rows` x `cols` (cols a multiple of 32) of block_mxfp4.
+// Uniform in [-1, 1) from mt19937's raw output: a standard distribution differs between libraries.
+float uniform(std::mt19937& rng) { return (float) (int32_t) rng() * (1.0f / 2147483648.0f); }
+
+// FNV-1a over the outputs' bytes, both sections'.
+uint64_t g_hash = 1469598103934665603ull;
+template <class T>
+void hash_outputs(const std::vector<T>& v) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(v.data());
+    for (size_t i = 0; i < v.size() * sizeof(T); ++i) g_hash = (g_hash ^ b[i]) * 1099511628211ull;
+}
+
 void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
     uint64_t x = seed * 0x9E3779B97F4A7C15ull + 1;
     auto* blk = reinterpret_cast<block_mxfp4*>(dst);
@@ -91,9 +102,8 @@ int mxfp4_section() {
     std::vector<uint8_t> hw((size_t) n * stride + 64, 0);
     for (int j = 0; j < n; ++j) fill_mxfp4(hw.data() + j * stride, R, C, 300 + j);
     std::mt19937 rng(9);
-    std::normal_distribution<float> nd(0.0f, 0.5f);
     std::vector<float> hx((size_t) tokens * C);
-    for (float& v : hx) v = nd(rng);
+    for (float& v : hx) v = uniform(rng);
     std::vector<int32_t> hb = {0, counts[0], counts[0] + counts[1], pairs};
     std::vector<int32_t> hids(pairs), hdst(pairs);
     for (int i = 0; i < pairs; ++i) { hids[i] = (i * 17 + 3) % tokens; hdst[i] = pairs - 1 - i; }
@@ -171,6 +181,8 @@ int mxfp4_section() {
     ck(cudaDeviceSynchronize(), "relu2 product");
     std::vector<uint8_t> hh(mx::act_bytes(pairs, R));
     ck(cudaMemcpy(hh.data(), dh, hh.size(), cudaMemcpyDeviceToHost), "copy");
+    hash_outputs(hout);
+    hash_outputs(hh);
     const size_t hsoff = ((size_t) pairs * R + 15) & ~(size_t) 15;
     int64_t code_off = 0, code_far = 0, scale_off_n = 0;
     for (int i = 0; i < pairs; ++i)
@@ -332,9 +344,8 @@ int main(int argc, char** argv) {
         reinterpret_cast<block_mxfp8*>(hw.data())[i].d[i / 5 % 4] = i / 20 % 2 ? 255 : 0;
 #endif
     std::mt19937 rng(7);
-    std::normal_distribution<float> nd(0.0f, 0.5f);
     std::vector<float> hx((size_t) tokens * E);
-    for (float& v : hx) v = nd(rng);
+    for (float& v : hx) v = uniform(rng);
     std::vector<int32_t> hb = {0, counts[0], counts[0] + counts[1], pairs};
     std::vector<int32_t> hids(pairs), hdst(pairs);
     for (int i = 0; i < pairs; ++i) { hids[i] = (i * 17 + 3) % tokens; hdst[i] = pairs - 1 - i; }
@@ -379,6 +390,8 @@ int main(int argc, char** argv) {
     ck(cudaMemcpy(hah.data(), da_h, ah_bytes, cudaMemcpyDeviceToHost), "copy hah");
     ck(cudaMemcpy(hh16.data(), dh16, hh16.size() * 2, cudaMemcpyDeviceToHost), "copy hh16");
     ck(cudaMemcpy(hout.data(), dout, hout.size() * 4, cudaMemcpyDeviceToHost), "copy hout");
+    hash_outputs(hh16);
+    hash_outputs(hout);
 
     const size_t ax_soff = ((size_t) tokens * E + 15) & ~(size_t) 15;
     const size_t ah_soff = ((size_t) pairs * F + 15) & ~(size_t) 15;
@@ -465,6 +478,13 @@ int main(int argc, char** argv) {
         std::printf("FAIL MXFP4 weights!\n");
         return 1;
     }
+#if BASALT_CUDA_CC < 100
+    // A change that must not move a bit leaves this as it is: the outputs of the kernel that decoded the scales by
+    // branches, on these fixtures.
+    constexpr uint64_t kFrozen = 0x9859bdae0ee927aeull;
+    std::printf("moe_mxfp8 outputs hash: %016llx (%s)\n", (unsigned long long) g_hash, g_hash == kFrozen ? "identical" : "DIFFERENT");
+    if (g_hash != kFrozen) return 1;
+#endif
     mxfp4_bench();
     std::printf("moe_mxfp8_test: PASS\n");
     return 0;
