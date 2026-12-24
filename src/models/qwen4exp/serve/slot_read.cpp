@@ -234,7 +234,11 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         W = solo_enter(self.slot(), a) ? ver.solo_max_t() : basalt::kernels::kSegMaxT;
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
-        if (r.stop && r.stop()) { e = "cancelled"; return false; }
+        if (r.stop && r.stop()) {
+            if (q > a) (void) ver.profile_report();
+            e = "cancelled";
+            return false;
+        }
         const int T = (int) std::min<int64_t>(W, b - q);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];

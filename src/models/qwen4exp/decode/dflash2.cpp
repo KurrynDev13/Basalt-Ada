@@ -913,6 +913,7 @@ void Dflash2Drafter::collect_gstamp() const {
     unsigned long long st[2] = {0, 0};
     if (cudaMemcpy(st, gstamp_, 16, cudaMemcpyDeviceToHost) == cudaSuccess) {
         DecodeGaps& dg = decode_gaps();
+        std::lock_guard<std::mutex> lk(dg.mu);
         if (dg.verify_end != 0 && st[0] > dg.verify_end && st[1] > st[0]) {
             dg.v2d += (double) (st[0] - dg.verify_end);
             dg.draft_gpu += (double) (st[1] - st[0]);

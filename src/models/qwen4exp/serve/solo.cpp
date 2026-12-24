@@ -247,7 +247,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
     if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
-    if (ver.profile_windows() >= 256) {
+    if (ver.profile_windows() >= 256 && !drive.d.prompt) {
         if (const std::string pr = ver.profile_report(); !pr.empty())
             basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
     }
