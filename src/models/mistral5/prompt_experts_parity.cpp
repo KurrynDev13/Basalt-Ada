@@ -102,14 +102,30 @@ int main() {
     }
     if (nonzero < n_out / 2) return std::fprintf(stderr, "FAIL the whole product wrote only %zu of %zu values\n", nonzero, n_out), 1;
     int failed = 0;
-#if BASALT_CUDA_CC < 100
     // the whole-layer product's bits against those of the kernel before the planes could start at a pair (FNV-1a); that
     // kernel is checked against double precision by moe_mxfp8_test, and every run below is checked against this one
-    uint64_t hash = 1469598103934665603ull;
-    for (size_t i = 0; i < n_out * 4; ++i) hash = (hash ^ reinterpret_cast<const uint8_t*>(whole.data())[i]) * 1099511628211ull;
-    std::printf("frozen hash %016llx: %s\n", (unsigned long long) hash, hash == 0xc5761d288e3bba07ull ? "identical" : "FAIL differs");
-    failed += hash != 0xc5761d288e3bba07ull;
+    const auto frozen = [&](const char* what, uint64_t want) {
+#if BASALT_CUDA_CC < 100
+        uint64_t hash = 1469598103934665603ull;
+        for (size_t i = 0; i < n_out * 4; ++i) hash = (hash ^ reinterpret_cast<const uint8_t*>(whole.data())[i]) * 1099511628211ull;
+        std::printf("frozen hash, %s, %016llx: %s\n", what, (unsigned long long) hash, hash == want ? "identical" : "FAIL differs");
+        failed += hash != want;
 #endif
+    };
+    frozen("routes as drawn", 0xc5761d288e3bba07ull);
+    // a row's bits do not depend on where it stands or on how many rows are beside it
+    for (const auto& [first, n] : {std::pair<int, int>{0, 100}, {333, 200}, {699, 1}}) {
+        void* xq_n = alloc<uint8_t>(mx::act_bytes(n, LT));
+        mx::quantize_tokens(d_lat + (size_t) first * LT, n, LT, LT, xq_n, nullptr);
+        if (cudaMemset(d_out, 0, n_out * 4) != cudaSuccess) return 1;
+        expert_products(g, b, d_up, d_dn, xq_n, n, d_ids + (size_t) first * K, n, n * K, d_out, nullptr, 0, NE);
+        sliced.resize((size_t) n * K * LT);
+        CHECK(cudaMemcpy(sliced.data(), d_out, sliced.size() * 4, cudaMemcpyDeviceToHost));
+        const bool same = std::memcmp(whole.data() + (size_t) first * K * LT, sliced.data(), sliced.size() * 4) == 0;
+        std::printf("rows %d..%d alone: %s\n", first, first + n - 1, same ? "identical" : "FAIL differs");
+        failed += !same;
+        cudaFree(xq_n);
+    }
     for (const std::vector<int>& cuts : {std::vector<int>{0, 64, NE}, {0, 1, 2, 9, 40, 48, 95, NE}, {0, 17, 34, 51, 68, 85, NE}}) {
         if (!run(cuts, sliced)) return std::fprintf(stderr, "a sliced product failed\n"), 1;
         const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
@@ -129,6 +145,7 @@ int main() {
             }
             CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
             if (!run({0, NE}, whole)) return std::fprintf(stderr, "the whole product failed\n"), 1;
+            frozen("one expert in every row", 0xb66d782b8bde5714ull);
         }
         for (const int cap : {R, 2 * R, P / 3}) {   // R: one expert's pairs at most
             const size_t given = mx::act_bytes(cap, F), held = mx::act_bytes(P, F);
