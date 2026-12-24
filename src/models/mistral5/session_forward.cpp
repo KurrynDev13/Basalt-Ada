@@ -149,9 +149,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     } else {
         gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
-#if BASALT_CUDA_CC >= 90
         gdp_gram(w.conv, ab, lab, rows, s, stream_);
-#endif
         gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
     }
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, prompt_rows(rows) ? nullptr : w.xq, stream_);

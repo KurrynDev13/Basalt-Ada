@@ -177,7 +177,8 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
               const GdpShape& s, float* out, void* stream);
 /// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
 /// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the rows gdp_prep left in `conv`, in 16 floats at
-/// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).
+/// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n); it
+/// and heads * (1 + n) multiples of 4).
 void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
 /// gdp_scan of a prompt slice from the inner products gdp_gram wrote: the same recurrence, each row's dots with the state
 /// reduced together in one pass and the steps' coupling from the inner products, so a row costs one reduction chain rather

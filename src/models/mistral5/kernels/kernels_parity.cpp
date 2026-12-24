@@ -262,8 +262,9 @@ void test_residual() {
 }
 
 // ---- 2. the DeltaProduct --------------------------------------------------------------------------------------------
-void test_gdp() {
+void test_gdp(int steps) {
     GdpShape s;
+    s.n = steps;
     s.heads = 4;   // the release's 24 heads are 24 of these; fewer keep the host reference short
     const int R = 37, C = s.conv_cols(), H = s.heads, N = s.n, ABW = H * (1 + N);
     const int64_t ld = C + 64;
@@ -423,7 +424,19 @@ void test_gdp() {
         gdp_scan_prompt(d_conv, d_abw, LW, d_S2, d_S2, R, s, d_o2, nullptr);
         expect(rel_err(host(d_o2, oref.size()), oref, 1e-2) < 1e-3, "gdp_scan_prompt output");
         expect(rel_err(host(d_S2, S.size()), S, 1e-2) < 1e-3, "gdp_scan_prompt state");
-        std::printf("gdp_scan vs FP64: output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", rel_err(out, oref, 1e-2),
+        const auto whole = host(d_o2, oref.size());
+        const auto whole_S = host(d_S2, S.size());
+        for (int first : {1, 2, 3, 4, 5, R - 1}) {   // slices shorter and longer than the ring: a row's bits do not depend on the cut
+            float* d_S3 = dev(S0);
+            float* d_o3 = zeros<float>(oref.size());
+            gdp_scan_prompt(d_conv, d_abw, LW, d_S3, d_S3, first, s, d_o3, nullptr);
+            gdp_scan_prompt(d_conv + (size_t) first * C, d_abw + (size_t) first * LW, LW, d_S3, d_S3, R - first, s,
+                            d_o3 + (size_t) first * H * kGdpV, nullptr);
+            expect(host(d_o3, oref.size()) == whole && host(d_S3, S.size()) == whole_S, "gdp_scan_prompt in two slices is bitwise the call");
+            cudaFree(d_S3);
+            cudaFree(d_o3);
+        }
+        std::printf("gdp %d steps vs FP64: gdp_scan output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", N, rel_err(out, oref, 1e-2),
                     rel_err(host(d_S, S.size()), S, 1e-2), rel_err(host(d_o2, oref.size()), oref, 1e-2),
                     rel_err(host(d_S2, S.size()), S, 1e-2));
         cudaFree(d_abw), cudaFree(d_S2), cudaFree(d_o2);
@@ -455,8 +468,13 @@ void test_gdp() {
             for (int v = 0; v < kGdpV; ++v) yref[((size_t) r * H + h) * kGdpV + v] = t[v] / std::sqrt(ss / kGdpV + 1e-5) * gw[h * kGdpV + v];
         }
     expect(rel_err(host(d_y, yref.size()), yref, 1e-2) < 1e-4, "gdp_gate_norm");
+    for (void* p : {(void*) d_proj, (void*) d_w, (void*) d_st0, (void*) d_ab, (void*) d_al, (void*) d_dt, (void*) d_conv,
+                    (void*) d_S, (void*) d_out, (void*) d_S1, (void*) d_o1, (void*) d_g, (void*) d_gw, (void*) d_y})
+        cudaFree(p);
+}
 
-    // microbench: a 2,048-row chunk of the release's 24 heads
+// a 2,048-row chunk of the release's 24 heads
+void bench_gdp() {
     GdpShape full;
     const int RB = 2048, CB = full.conv_cols(), AB = full.heads * (1 + full.n);
     float *b_conv = dev(rnd((size_t) RB * CB, -1, 1, 30)), *b_ab = dev(rnd((size_t) RB * AB, -2, 2, 31));
@@ -477,9 +495,7 @@ void test_gdp() {
                     time_us([&] { gdp_scan_prompt(b_conv, b_abw, LW, b_S, b_S, RB, full, b_o, nullptr); }, 5));
         cudaFree(b_abw);
     }
-    for (void* p : {(void*) d_proj, (void*) d_w, (void*) d_st0, (void*) d_ab, (void*) d_al, (void*) d_dt, (void*) d_conv,
-                    (void*) d_S, (void*) d_out, (void*) d_S1, (void*) d_o1, (void*) d_g, (void*) d_gw, (void*) d_y,
-                    (void*) b_conv, (void*) b_ab, (void*) b_al, (void*) b_dt, (void*) b_S, (void*) b_o})
+    for (void* p : {(void*) b_conv, (void*) b_ab, (void*) b_al, (void*) b_dt, (void*) b_S, (void*) b_o})
         cudaFree(p);
 }
 
@@ -957,7 +973,8 @@ int main() {
     }
     try {
         test_residual();
-        test_gdp();
+        for (int n = 1; n <= 4; ++n) test_gdp(n);
+        bench_gdp();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_topk_split();
