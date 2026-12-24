@@ -61,10 +61,10 @@ inline int64_t replay_floor(int64_t floor, int64_t pos0, int64_t from) { return 
 inline int64_t whole_from(int64_t stop, int window, int64_t floor, int64_t rewind) {
     return std::max(whole_from(stop, window), floor > 0 ? floor + window - 1 + rewind : 0);
 }
-/// `held`: the positions read. Forward and the start need nothing behind them; nor, under a floor, does a rewind in place
-/// to any row from it on, since every one of those was computed (and is still held until decoding overwrites the ring).
-inline bool may_resume(int64_t pos, int64_t held, int64_t whole, int64_t floor = 0) {
-    return pos == 0 || pos >= held || pos >= whole || (floor > 0 && pos >= floor);
+/// `held`: the furthest position written. Forward and the start need nothing behind them. Under a floor a step back in place
+/// goes no further than the floor and `deepest`: before that the unclipped layers' rings hold later rows.
+inline bool may_resume(int64_t pos, int64_t held, int64_t whole, int64_t floor = 0, int64_t deepest = 0) {
+    return pos == 0 || pos >= held || pos >= (floor > 0 ? std::max(floor, deepest) : whole);
 }
 
 // A direct read can land in a pinned slot if both ends round out inside the expert

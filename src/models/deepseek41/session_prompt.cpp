@@ -4,7 +4,7 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
-    if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_, replay_floor_)) return {model::Status::Error, kSkippedRows};
+    if (!may_go(r.pos)) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
     {
@@ -77,7 +77,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             prefill_->set_replay_from(from);
             set_replay_floor(prefillp::replay_floor(replay_floor_, r.pos, from));
             const bool ran = prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n);
-            if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(stop, kWindow, replay_floor_, kWindowSlots - kWindow);   // also a failed read's
+            if (prefill_->left_rows() && (ran || replay_floor_ > 0))
+                whole_from_ = prefillp::whole_from(stop, kWindow, replay_floor_, kWindowSlots - kWindow);   // under a floor also a failed read's
             if (!ran) return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();
             if (!r.more) {
@@ -227,7 +228,7 @@ void Session::images_done() {
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_, replay_floor_)) return {model::Status::Error, kSkippedRows};
+    if (!may_go(pos)) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
     std::string err;

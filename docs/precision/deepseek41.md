@@ -109,7 +109,8 @@ stops at layer 20's compressor. DeepSeek's technical report replays 128 position
 post-training.
 
 - State is saved only from one position before a replayed read's end on, so that a restored state's window rings can still
-  step back. Within a session, a rewind can go back to the replay's start, until decoding overwrites those rows of the rings.
+  step back. Within a session, a rewind can step back up to 8 positions from the furthest one written, not past the replay's
+  start.
 - Conversations saved on disk with the flag are not resumed by a server without it, nor the other way round.
 - The drafter's features of a replayed read come from the same rows at every layer it taps; its window holds only replayed rows.
 - Cost, one card at 450 W, engine defaults, against the same build without the flag. The tokens generated after a read, 24 prompts
@@ -122,6 +123,7 @@ post-training.
   rest through decode. KL 0.3545 without the flag and 0.3568 with it (paired difference +0.0023 ± 0.0007), top-1 81.25% and
   81.19% (-0.07 ± 0.06 points), PPL 3.1808 and 3.1977 (ratio up 0.0062 ± 0.0013). The base is the 1017 BF16 one, so only
   the differences measure the flag.
+- The chat-conversation quality suite has not been run with the flag.
 - Speed, `basalt-bench -p 1024,4096,16384`: prompt reads go from 321 to 415 t/s (+29%), 912 to 1,261 t/s (+38%) and 2,352 to
   2,814 t/s (+20%). Decode does not change.
 
