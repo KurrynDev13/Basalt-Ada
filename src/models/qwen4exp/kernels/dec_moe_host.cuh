@@ -254,7 +254,9 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_MIX_OK
             default: break;
         }
-        return mix && ((n_ff == 640 && n_embd == 2560) || (n_ff == 512 && n_embd == 2048)) &&
+        // the mixed kernels take the grouped path's shapes: whole blocks of the down format on every path
+        return mix && native_expert_supported(gu_type, d_type, n_embd, n_ff, up_type) &&
+               ((n_ff == 640 && n_embd == 2560) || (n_ff == 512 && n_embd == 2048)) &&
                !iq_old_kernels() && !native_grouped_v1();
     }
     bool gu = false, d = false;

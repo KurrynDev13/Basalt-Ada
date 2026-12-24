@@ -142,7 +142,7 @@ struct DecodeRequest {
     const kernels::SamplerParams* sampling = nullptr;   ///< how next_token is drawn (null: greedy)
     const int32_t* history = nullptr; ///< per row, the last `history_len` tokens the pick follows (host), for the penalties
     int history_len = 0;
-    bool prompt_rows = false;         ///< the rows are a prompt's, read as a window: --route-tail-skip on Mistral 5 leaves them exact
+    bool prompt_rows = false;         ///< the rows are a prompt's, read as a window: a lossy routing flag may leave them exact
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
@@ -667,6 +667,9 @@ public:
     /// The file names under data/profiles the engine ships for the pack `key` ("<arch>-<layers>x<experts>") names; the
     /// start refuses when one is missing. Empty for a pack the engine ships no profile for.
     virtual std::vector<std::string> shipped_profiles(const std::string& /*key*/) const { return {}; }
+    /// Every how many layers one has full attention, when the file does not say (`full_attention_interval`); 0 for a model
+    /// without such a pattern. It tells the next-token layers from the model's own in the pack key.
+    virtual uint64_t default_full_attention_interval() const { return 0; }
     virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
     virtual TokenizerSpec tokenizer_spec() const = 0;
     /// A model with its own start and serving runs them here to the exit code; nullopt: the shared server runs start()'s sessions.
