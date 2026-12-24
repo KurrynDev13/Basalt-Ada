@@ -53,6 +53,7 @@ using prefillp::kStageExperts;
 constexpr int kReadThreads = 8;     // concurrent blob reads
 constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
+constexpr int kStqCpuRows = 24;     // ... of a trellis-coded pack, in jobs of up to MAXT rows
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
 constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
@@ -136,6 +137,7 @@ private:
         prefill::PeerShare* peer_share = nullptr;
         void* peer_stream = nullptr;
         std::thread cpu_thread;
+        bool cpu_ok = true;                      // the thread's copy of the inputs, valid once joined
         void join() {
             if (cpu_thread.joinable()) cpu_thread.join();
         }
@@ -291,6 +293,8 @@ private:
     std::vector<const uint8_t*> primed_;
     bool acquire_bank(size_t bank, std::string& err);
     const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads);
+    /// A short read's CPU share: takes experts with few rows off the bus (prefillp::stq_cpu_take) and starts the CPU on them.
+    void plan_share_stq(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<uint8_t>& taken, Share& s);
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

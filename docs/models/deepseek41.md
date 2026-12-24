@@ -153,6 +153,10 @@ modes it runs.
   bandwidth: largest on multi-channel workstations (quad- or octa-channel DDR5 with dual x16 PCIe links and ample VRAM headroom),
   and smaller on dual-channel desktop systems or x8+x8 split topologies where host RAM or shared PCIe root bandwidth caps
   concurrent expert streaming.
+- On one card with a pack whose experts are all STQ, a prompt chunk below the prefetch size keeps experts with up to 24 rows
+  on the CPU (`prefillp::stq_cpu_take`): the pool computes them while the card copies and computes the others. For
+  the same experts on the card, row counts and the worker count decide, not timings. The rule's constant fits 16 workers beside
+  a PCIe 4 x16 card.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
