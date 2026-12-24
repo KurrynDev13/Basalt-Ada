@@ -76,8 +76,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   for all the chunks' rows in one product (its weights are read once), then every chunk merges its own. The plan is the one
   with the fewest passes over the read, then the widest slice (64, 32 or 16 experts), then the widest chunk (steps of 512
   rows, up to the widest that fits beside the widest slices). Otherwise (64 or fewer, a second card, or experts that are
-  not MXFP4) it stages one layer at a time. Where slices apply (the first case) only they are tried: a read whose slices do
-  not fit runs as windows. The flag has no effect with `--gpu-mode tensor`.
+  not MXFP4) it stages one layer at a time, and keeps to that where it fits even if making room for it takes a layer past
+  64. Where slices apply (the first case) only they are tried: a read whose slices do not fit runs as windows. The flag has
+  no effect with `--gpu-mode tensor`.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.

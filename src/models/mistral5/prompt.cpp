@@ -435,7 +435,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         const bool slices = can_slice && most > kSlice;
         if (!lent && most > 0 && prompt_tight_staging() && !selective_ && !sliced_ && (slices || stage_rings_ > 1)) {
             // a layer in slices, where that applies: the staging no longer grows with the experts; else one ring instead of two
-            // (lending for the one ring can take a layer past kSlice experts: slices then)
+            // (lending for the one ring can take a layer past kSlice experts: slices then, unless the ring
+            // fits by that round: a fit is kept)
             if (slices) sliced_ = true, stage_rings_ = 2;
             else stage_rings_ = 1;
             rows_ = want, fit_ = kMaxChunk;   // the new mode's widest is still to be found
