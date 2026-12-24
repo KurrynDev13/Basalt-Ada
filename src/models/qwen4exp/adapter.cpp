@@ -28,6 +28,7 @@ constexpr const char* kPrefix = "qwen4exp.";
 class Adapter final : public model::ModelAdapter {
 public:
     const char* arch() const override { return "qwen4exp"; }
+    uint64_t default_full_attention_interval() const override { return 4; }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 

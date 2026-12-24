@@ -276,9 +276,21 @@ void test_gdp() {
         report_error("prompt scan state", host(d_S2, S.size()), S);
         expect(rel_err(host(d_o2, oref.size()), oref, 1e-2) < 1e-3, "gdp_scan_prompt output");
         expect(rel_err(host(d_S2, S.size()), S, 1e-2) < 1e-3, "gdp_scan_prompt state");
+        const auto whole = host(d_o2, oref.size());
+        const auto whole_S = host(d_S2, S.size());
+        for (int first : {1, 2, 3, 4, 5, R - 1}) {   // slices shorter and longer than the ring: a row's bits do not depend on the cut
+            float* d_S3 = dev(S0);
+            float* d_o3 = zeros<float>(oref.size());
+            gdp_scan_prompt(d_conv, C, d_abw, LW, d_S3, d_S3, first, s, d_o3, nullptr);
+            gdp_scan_prompt(d_conv + (size_t) first * C, C, d_abw + (size_t) first * LW, LW, d_S3, d_S3, R - first, s,
+                            d_o3 + (size_t) first * H * kGdpV, nullptr);
+            expect(host(d_o3, oref.size()) == whole && host(d_S3, S.size()) == whole_S,
+                   "gdp_scan_prompt in two slices is bitwise the call");
+            cudaFree(d_S3);
+            cudaFree(d_o3);
+        }
         std::printf("gdp_scan vs FP64: output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", rel_err(out, oref, 1e-2),
-                    rel_err(host(d_S, S.size()), S, 1e-2), rel_err(host(d_o2, oref.size()), oref, 1e-2),
-                    rel_err(host(d_S2, S.size()), S, 1e-2));
+                    rel_err(host(d_S, S.size()), S, 1e-2), rel_err(whole, oref, 1e-2), rel_err(whole_S, S, 1e-2));
         cudaFree(d_abw), cudaFree(d_S2), cudaFree(d_o2);
     }
 

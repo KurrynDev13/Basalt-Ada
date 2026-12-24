@@ -139,6 +139,11 @@ if(BUILD_TESTING)
   target_link_libraries(moe_fp4_tma_test PRIVATE prefill_fp4 ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME moe_fp4_tma_test COMMAND moe_fp4_tma_test)
   set_tests_properties(moe_fp4_tma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the NVFP4 expert product below sm_100: every scale and code, a double reference, frozen bits, rows at any chunk length
+  add_executable(moe_fp4_ada_test tests/kernels/moe_fp4_ada_test.cpp)
+  target_link_libraries(moe_fp4_ada_test PRIVATE prefill_fp4 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_fp4_ada_test COMMAND moe_fp4_ada_test)
+  set_tests_properties(moe_fp4_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the SwiGLU epilogue's branch-free SiLU quotient against the plain expression on every float (built as the product is)
   add_executable(silu_parity tests/kernels/silu_parity.cu)
   set_target_properties(silu_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
@@ -221,7 +226,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
-  basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant and IQ4_XS pairs of Qwen4-35B-A3B GGUFs, CUDA0's tail
   # the peer window kernel's tensor-core experts (the f16 rows CUDA0 publishes) bitwise vs the main card's tile call
   add_executable(dec_moe_peer_tile_parity tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp)
   target_include_directories(dec_moe_peer_tile_parity PRIVATE ${_gpu_include_directories})
