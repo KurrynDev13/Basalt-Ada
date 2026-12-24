@@ -10,6 +10,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -362,9 +363,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             continue;
         }
         const bool slices = can_slice && most > kSlice;
-        if (!lent && prompt_tight_staging() && !selective_ && !sliced_ && stage_rings_ > 1) {
+        if (!lent && prompt_tight_staging() && !selective_ && !sliced_ && (slices || stage_rings_ > 1)) {
             // a layer in slices, where that applies: the staging no longer grows with the experts; else one ring instead of two
-            if (slices) sliced_ = true;
+            // (lending for the one ring can take a layer past kSlice experts: slices then)
+            if (slices) sliced_ = true, stage_rings_ = 2;
             else stage_rings_ = 1;
             rows_ = want, fit_ = kMaxChunk;   // the new mode's widest is still to be found
             own = work_bytes(rows_) + kMargin;
@@ -868,7 +870,14 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const int NE = g.n_expert, LT = g.n_latent;
     const auto* up = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
     const bool mx4 = layer.gu_type == kTypeMxfp4 && layer.d_type == kTypeMxfp4;
-    if (mx4) mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    // Every row's latent is quantized before the first product: the products' rows can cover the latents (lay_work).
+    const size_t q8_row = bk::native_q8_1_bytes(LT);
+    if (mx4) {
+        mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    } else {
+        for (int r = 0; r < rows; r += 256)
+            bk::native_quantize_q8_1(lat + (size_t) r * LT, (uint8_t*) w_->exq + r * q8_row, LT, std::min(256, rows - r), st);
+    }
     const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down(), dn_sectors = m_.tier() && m_.tier()->fmt(l).down_sectors;
     // a layer's units in turn (one unless sliced_), each waiting for its ring's copies
     for (int u = first_unit_[(size_t) l]; u < first_unit_[(size_t) l + 1]; ++u) {
@@ -880,7 +889,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         } else {
             // The native products use one window of scratch, even for a much longer staged prompt.
             for (int r = 0; r < rows; r += kRows)
-                grouped_experts(*w_, g, layer, up, lat + (size_t) r * LT, ids + (size_t) r * g.n_used,
+                grouped_experts(*w_, g, layer, up, (const uint8_t*) w_->exq + r * q8_row, ids + (size_t) r * g.n_used,
                                 std::min(kRows, rows - r), out + (size_t) r * g.n_used * LT, st);
         }
         if (staging_ && !hold_) {

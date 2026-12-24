@@ -71,9 +71,9 @@ struct Work {
 };
 
 struct PromptBuffers;
-/// Grouped gateless products for a decode window or one slice of staged prompt rows.
+/// Grouped gateless products for one window of staged prompt rows, their latents already in Q8_1 (xq_lat).
 void grouped_experts(Work& w, const Geometry& g, const ExpertLayer& layer, const unsigned long long* table,
-                     const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+                     const void* xq_lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 /// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);

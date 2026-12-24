@@ -362,12 +362,11 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
 }
 
 void grouped_experts(Work& w, const Geometry& g, const ExpertLayer& layer, const unsigned long long* table,
-                     const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+                     const void* xq_lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const int pairs = rows * g.n_used;
-    bk::native_quantize_q8_1(lat, w.exq, g.n_latent, rows, st);
     bk::moe_plan(ids, rows, g.n_used, g.n_expert, table, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, st);
     bk::native_expert_grouped(layer.layout, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g.n_expert),
-                              pairs, w.exq, w.ex_scr, out, st);
+                              pairs, xq_lat, w.ex_scr, out, st);
 }
 
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {

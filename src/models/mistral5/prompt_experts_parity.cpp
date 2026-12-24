@@ -81,6 +81,7 @@ int main() {
 
     const size_t n_out = (size_t) P * LT;
     auto* d_out = alloc<float>(n_out);
+    bool colmajor = false, sectors = false;   // how the products read the down weights: the tier's stored layouts
     const auto run = [&](const std::vector<int>& cuts, std::vector<float>& out) {
         if (cudaMemset(d_out, 0, n_out * 4) != cudaSuccess) return false;
         // junk in everything a run writes before it reads, so a slice that skips a write cannot pass on the last run's data
@@ -89,24 +90,42 @@ int main() {
                                        {b.dst, (size_t) P * 4}, {b.xq_h, mx::act_bytes(P, F)}})
             if (cudaMemset(p, 0xA5, bytes) != cudaSuccess) return false;
         for (size_t i = 0; i + 1 < cuts.size(); ++i)
-            expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, P, d_out, nullptr, false, false, nullptr, cuts[i], cuts[i + 1]);
+            expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, P, d_out, nullptr, colmajor, sectors, nullptr, cuts[i], cuts[i + 1]);
         out.resize(n_out);
         return cudaMemcpy(out.data(), d_out, n_out * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
     };
     std::vector<float> whole, sliced;
-    if (!run({0, NE}, whole)) return std::fprintf(stderr, "the whole product failed: %s\n", cudaGetErrorString(cudaGetLastError())), 1;
-    size_t nonzero = 0;
-    for (float v : whole) {
-        if (!std::isfinite(v)) return std::fprintf(stderr, "FAIL the whole product wrote a value that is not finite\n"), 1;
-        nonzero += v != 0.0f;
-    }
-    if (nonzero < n_out / 2) return std::fprintf(stderr, "FAIL the whole product wrote only %zu of %zu values\n", nonzero, n_out), 1;
     int failed = 0;
-    for (const std::vector<int>& cuts : {std::vector<int>{0, 64, NE}, {0, 1, 2, 9, 40, 48, 95, NE}, {0, 17, 34, 51, 68, 85, NE}}) {
-        if (!run(cuts, sliced)) return std::fprintf(stderr, "a sliced product failed\n"), 1;
-        const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
-        std::printf("%zu slices: %s\n", cuts.size() - 1, same ? "identical" : "FAIL differs");
-        failed += !same;
+    for (const bool skewed : {false, true}) {
+        if (skewed) {   // experts 5 and 70 on every row: many blocks of rows an expert, in two different slices
+            for (int r = 0; r < R; ++r)
+                for (int k = 0; k < K; ++k) {
+                    int32_t& e = ids[r * K + k];
+                    if (k < 2) e = k ? 70 : 5;
+                    else if (e == 5 || e == 70) e = -1;
+                }
+            CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
+        }
+        for (const char* layout : {"rows", "columns", "sectors"}) {
+            colmajor = !std::strcmp(layout, "columns"), sectors = !std::strcmp(layout, "sectors");
+            if (!run({0, NE}, whole))
+                return std::fprintf(stderr, "the whole product failed: %s\n", cudaGetErrorString(cudaGetLastError())), 1;
+            size_t nonzero = 0;
+            for (float v : whole) {
+                if (!std::isfinite(v)) return std::fprintf(stderr, "FAIL the whole product wrote a value that is not finite\n"), 1;
+                nonzero += v != 0.0f;
+            }
+            if (nonzero < n_out / 2)
+                return std::fprintf(stderr, "FAIL the whole product wrote only %zu of %zu values\n", nonzero, n_out), 1;
+            for (const std::vector<int>& cuts :
+                 {std::vector<int>{0, 64, NE}, {0, 1, 2, 9, 40, 48, 95, NE}, {0, 17, 34, 51, 68, 85, NE}}) {
+                if (!run(cuts, sliced)) return std::fprintf(stderr, "a sliced product failed\n"), 1;
+                const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
+                std::printf("%s routes, down %s, %zu slices: %s\n", skewed ? "skewed" : "even", layout, cuts.size() - 1,
+                            same ? "identical" : "FAIL differs");
+                failed += !same;
+            }
+        }
     }
     return failed ? 1 : 0;
 }
