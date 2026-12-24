@@ -15,6 +15,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include <cstdio>
@@ -254,6 +255,132 @@ int main(int argc, char** argv) {
         }
         check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
               "logits match across a split through a far chunk");
+    }
+    // Greedy identity with and without the interleaved FFN stream, at the context where the spill happens. A >= 4K-token
+    // prompt read there, 16 greedy tokens: the same tokens and the same logits bits whether the streamed whole FFNs are
+    // copied into the staging buffer (stream on) or read straight from mapped RAM (stream off, through the internal test
+    // hook: the placement is the lexicographic one, as before the policy). The stream is a placement plus a copy
+    // schedule: the kernels read the same bytes, so the bits must not move.
+    //
+    // What the policy decides is asserted, not assumed: the min-gap gate (kMinStreamGap in plan_ffn_stream) only streams
+    // when the streamed layers can be spread at least 4 layers apart. The 256K start here (fp16 KV, the default, no --kv)
+    // needs a spread the gate refuses, so its plan is EMPTY and the placement stays the lexicographic one: still identical
+    // bits, no streamed layer. A second start with --kv nvfp4 (the spill the server sees at 262144) DOES stream, so
+    // identity with the stream active is covered too.
+    {
+        // the first model (1024 ctx) is not needed any more: free its VRAM for the 256K identities
+        cudaDeviceSynchronize();
+        started = model::Started{};
+        // The policy's answer at a start: the streamed layers must be a gap-10 spread avoiding the tap layers, or nothing
+        // at all because the min-gap gate refused the spill.
+        const auto policy_check = [&](const char* label, const mg::MuseGlimmerModel& m2, const std::vector<int>& sel) {
+            int gap = 1000;
+            for (size_t i = 1; i < sel.size(); ++i) gap = std::min(gap, sel[i] - sel[i - 1]);
+            const uint64_t stage = mg::ffn_staging_bytes(m2.pack());
+            std::printf("note %s: %zu streamed layers, min gap %d, staging %llu MiB, %llu MiB on the card, %d layers\n",
+                        label, sel.size(), sel.empty() ? 0 : gap, (unsigned long long) (stage >> 20),
+                        (unsigned long long) (m2.weight_bytes() >> 20), m2.geo().n_layers);
+            if (sel.empty()) {
+                const mg::FfnStreamPlan many = mg::plan_ffn_stream(m2.pack(), stage * 13, 1ull << 32);
+                check(many.m == 0, std::string(label) + ": nothing streamed, and the min-gap gate refuses a spill of thirteen "
+                                              "whole FFNs (no M with the minimum gap covers it)");
+                check(!m2.has_ffn_stream(), std::string(label) + ": an empty plan pays no staging buffer");
+                return;
+            }
+            bool tap = false, whole = true;
+            for (const int l : sel) {
+                for (int j = 0; j < mg::kTaps; ++j) tap = tap || l == mg::kTapLayers[j];
+                whole = whole && m2.streamed_ffn(l) != nullptr;
+            }
+            check(!tap, std::string(label) + ": the streamed layers avoid the DFlash tap layers");
+            check(sel.front() >= 8, std::string(label) + ": the first streamed layer is at least layer 8");
+            check(sel.size() == 1 || gap >= 4, std::string(label) + ": the streamed layers keep the minimum gap (min-gap gate)");
+            check(whole, std::string(label) + ": every streamed layer is a whole FFN (its staging entry exists)");
+            check(m2.has_ffn_stream(), std::string(label) + ": a non-empty plan really sets up the staging buffer");
+        };
+        const auto run_greedy = [&](const char* kv, bool stream, std::vector<int32_t>& tokens,
+                                    std::vector<float>& logits, std::vector<int>& layers) {
+            mg::ffn_stream_off_for_test(!stream);
+            model::LoadRequest r2;
+            r2.paths = {pack};
+            r2.max_context = 262144;
+            r2.sessions = 1;
+            r2.kv = kv ? kv : "";
+            r2.vram_reserve_given = true;
+            r2.vram_reserve_mib = 128;
+            model::Started st2;
+            if (const model::Result e = a->start(r2, st2); !e.ok()) {
+                mg::ffn_stream_off_for_test(false);
+                std::fprintf(stderr, "start (kv=%s stream=%d): %s\n", kv ? kv : "default", (int) stream,
+                             e.message.c_str());
+                std::exit(1);
+            }
+            const auto& m2 = static_cast<const mg::MuseGlimmerModel&>(*st2.model);
+            layers = m2.ffn_stream_layers();
+            if (stream) policy_check(kv ? kv : "default KV", m2, layers);
+            model::ModelSession& s2 = *st2.sessions.front();
+            if (const model::Result e = s2.prepare(); !e.ok()) {
+                std::fprintf(stderr, "session (stream=%d): %s\n", (int) stream, e.message.c_str());
+                std::exit(1);
+            }
+            // a 4K-token prompt: the five anchor tokens repeated, greedy from position 0
+            std::vector<int32_t> p4k(4096);
+            for (size_t i = 0; i < p4k.size(); ++i) p4k[i] = prompt[i % 5];
+            model::PrefillRequest pr;
+            pr.tokens = p4k.data(), pr.n_tokens = (int) p4k.size(), pr.pos = 0;
+            if (const model::Result e = s2.prefill_chunk(pr); !e.ok()) {
+                std::fprintf(stderr, "prefill (kv=%s stream=%d): %s\n", kv ? kv : "default", (int) stream, e.message.c_str());
+                std::exit(1);
+            }
+            // 16 greedy tokens, the logits of each row kept
+            tokens.clear();
+            logits.clear();
+            int32_t tok = 0;
+            std::vector<float> lrow((size_t) nv);
+            for (int i = 0; i < 16; ++i) {
+                model::DecodeRequest dr;
+                dr.tokens = i == 0 ? p4k.data() + p4k.size() - 1 : &tok;
+                dr.n_tokens = 1;
+                dr.pos = (int64_t) p4k.size() - 1 + i;
+                dr.next_token = &tok;
+                dr.logits = lrow.data();
+                if (const model::Result e = s2.decode_window(dr); !e.ok()) {
+                    std::fprintf(stderr, "decode (kv=%s stream=%d): %s\n", kv ? kv : "default", (int) stream, e.message.c_str());
+                    std::exit(1);
+                }
+                tokens.push_back(tok);
+                logits.insert(logits.end(), lrow.begin(), lrow.end());
+            }
+            mg::ffn_stream_off_for_test(false);
+        };
+        // (a) the default 256K start: fp16 KV, a spill the min-gap gate refuses. Bits must not move either way.
+        {
+            std::vector<int32_t> tok_on, tok_off;
+            std::vector<float> log_on, log_off;
+            std::vector<int> layers_on, layers_off;
+            run_greedy(nullptr, true, tok_on, log_on, layers_on);
+            run_greedy(nullptr, false, tok_off, log_off, layers_off);
+            check(layers_off.empty(), "the stream hook off plans without streamed layers (the lexicographic placement)");
+            check(tok_on == tok_off, "greedy identity over a 4K prompt at 256K: the same tokens with and without the FFN stream");
+            const bool same = log_on.size() == log_off.size() &&
+                              std::memcmp(log_on.data(), log_off.data(), log_on.size() * sizeof(float)) == 0;
+            check(same, "greedy identity over a 4K prompt at 256K: the same logits bits with and without the FFN stream");
+        }
+        // (b) the same start with --kv nvfp4 (what the server runs at 262144): M = 5 at gap 10, the stream IS active and
+        // the bits must not move with it on either.
+        {
+            std::vector<int32_t> tok_on, tok_off;
+            std::vector<float> log_on, log_off;
+            std::vector<int> layers_on, layers_off;
+            run_greedy("nvfp4", true, tok_on, log_on, layers_on);
+            run_greedy("nvfp4", false, tok_off, log_off, layers_off);
+            check(!layers_on.empty(), "the 256K start with --kv nvfp4 really streams whole FFNs (the stream is active)");
+            check(layers_off.empty(), "the stream hook off plans without streamed layers at nvfp4 too");
+            check(tok_on == tok_off, "greedy identity over a 4K prompt at 256K nvfp4: the same tokens with and without the stream");
+            const bool same = log_on.size() == log_off.size() &&
+                              std::memcmp(log_on.data(), log_off.data(), log_on.size() * sizeof(float)) == 0;
+            check(same, "greedy identity over a 4K prompt at 256K nvfp4: the same logits bits with and without the stream");
+        }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
