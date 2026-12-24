@@ -303,7 +303,7 @@ bool PromptPath::open_pass(int n) {
 bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) {   // a fresh read tries the widest buffers and two staging rings again
-        fit_ = kMaxChunk;
+        fit_ = cap_;
         stage_rings_ = 2;
     }
     // A sliced plan counts its passes over the read it was made for: a longer one is planned again, at any width.
@@ -327,7 +327,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     tier->settle();
     const auto fallback = [&] {
         free_all();
-        limit_ = kSlicedChunks;
+        limit_ = kSlicedChunks, cap_ = kMaxChunk;
         if (!restore_tier(st, err)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
@@ -545,17 +545,18 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     const bool protect = loan && loan <= savings() && !sliced_;   // (slices spent the savings on their width)
     bufs_.left = protect ? 0 : loan;
     stage_n_ = ring_n();
-    // The buffers of a sliced pass did not fit after all: fewer chunks. The staging's clear has written over lent copies, so
+    // The room for the slices' buffers was there but in pieces: fewer chunks, then a narrower one. The staging's clear has written over lent copies, so
     // the loan ends first; the next begin takes a new one.
     const auto narrower = [&] {
         free_all();
-        limit_ = pass / 2;
+        if (pass > 1) limit_ = pass / 2;
+        else cap_ = std::max(kMinChunk, rows_ * 3 / 4 / kMinChunk * kMinChunk);
         return restore_tier(st, err) && begin(st, rows, left, windows, err);
     };
     const cudaError_t status = alloc_all(sliced_ ? pass : 1);
     if (status != cudaSuccess) {
         cudaGetLastError();
-        if (status == cudaErrorMemoryAllocation) return sliced_ && pass > 1 ? narrower() : fallback();
+        if (status == cudaErrorMemoryAllocation) return sliced_ && (pass > 1 || rows_ > kMinChunk) ? narrower() : fallback();
         free_all();
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
         return false;
@@ -697,6 +698,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows, each layer's experts in slices of %d", rows_, slice_);
     planned_ = std::max(rows, left);
     limit_ = kSlicedChunks;
+    fit_ = std::min(fit_, cap_), cap_ = kMaxChunk;   // (a retry's width holds for this read)
     began_ = true;
     return true;
 }
