@@ -133,6 +133,20 @@ struct BatchScratch {
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
                 bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
 
+/// The launches of a capture `gr` has begun. A throw ends the capture, on the thread that began it: the stream would record the
+/// launches after it instead of running them.
+template <class F>
+void record(core::CapturedGraph& gr, cudaStream_t st, F&& launches) {
+    try {
+        launches();
+    } catch (...) {
+        std::string ignored;
+        (void) gr.end(st, ignored);
+        (void) cudaGetLastError();
+        throw;
+    }
+}
+
 class Session;
 struct TpPrompt;
 
@@ -286,6 +300,7 @@ private:
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
+    bool settle_one(int64_t pos, std::string& err);   // settle() on one card
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);

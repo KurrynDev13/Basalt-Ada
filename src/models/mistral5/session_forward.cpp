@@ -76,8 +76,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true, -1, vhead);
+                    record(gr, stream_, [&] {
+                        embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                        body(w_, rows, head, keys, true, -1, vhead);
+                    });
                     using Priority = core::CapturedGraph::Priority;
                     ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
                 }

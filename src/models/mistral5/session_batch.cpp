@@ -140,7 +140,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
 }
 
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
-    return draw(v.reqs[i], 0, v.head[i], v.stream, err);
+    return draw(v.reqs[i], v.reqs[i].n_tokens - v.head[i], v.head[i], v.stream, err);
 }
 
 // Slot i's sampler settings, for every slot of the window, when all of them can draw in one call: each has one row and one

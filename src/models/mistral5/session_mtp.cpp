@@ -231,7 +231,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
             if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n, keys);
+            record(gr, stream_, [&] { draft_chain(n, keys); });
             if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             ds_.graphs.emplace(key, std::move(gr));
         }

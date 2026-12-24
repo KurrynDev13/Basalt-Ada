@@ -146,11 +146,11 @@ class TestCheckpointChecks(unittest.TestCase):
             with self.assertRaisesRegex(S.ConvertError, "a: 16 bytes for BF16"):
                 M.Checkpoint(root)
 
-    def test_only_one_mtp_layer_is_converted(self):
-        for n in (0, 2):
-            with self.assertRaisesRegex(S.ConvertError, "mtp.n_layers"):
-                M.Geometry(params() | {"mtp": {"n_layers": n, "depth": 3}})
-        self.assertFalse(M.Geometry(params() | {"mtp": None}).mtp)
+    def test_at_most_one_mtp_layer_is_converted(self):
+        with self.assertRaisesRegex(S.ConvertError, "mtp.n_layers"):
+            M.Geometry(params() | {"mtp": {"n_layers": 2, "depth": 3}})
+        for mtp in (None, {"n_layers": 0, "depth": 3}):
+            self.assertFalse(M.Geometry(params() | {"mtp": mtp}).mtp)
 
 
 @needs_regex

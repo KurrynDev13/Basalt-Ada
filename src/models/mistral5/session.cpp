@@ -15,6 +15,7 @@
 #include "models/mistral5/prompt_iq.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -479,8 +480,17 @@ int64_t Session::keys_of(int64_t last) const {
 
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
+// Once the state moves on the session is stale until all of it has: settling the same rows again would apply them twice.
 bool Session::settle(int64_t pos, std::string& err) {
-    if (m_.tp2()) return settle_tp2(pos, err);
+    try {
+        return m_.tp2() ? settle_tp2(pos, err) : settle_one(pos, err);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool Session::settle_one(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;
@@ -502,6 +512,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         return false;
     }
     const int n = (int) kept;
+    const bool was_stale = std::exchange(stale_, true);
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols();
@@ -532,10 +543,7 @@ bool Session::settle(int64_t pos, std::string& err) {
             // State i predicts token i+1. The previous state sits immediately before the window's taps.
             const size_t first = (size_t) (from + 1 - win_pos_);
             const float* h = h_last_ + first * g_.n_embd;
-            if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) {
-                stale_ = true;   // the state moved on above: settling the same rows again would apply them twice
-                return false;
-            }
+            if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) return false;
         }
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;
@@ -543,6 +551,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     win_pos_ = pos;
     win_rows_ = 0;
     win_inplace_ = false;
+    stale_ = was_stale;
     return true;
 }
 

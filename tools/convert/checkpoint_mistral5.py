@@ -175,8 +175,11 @@ class Geometry:
         self.idx_dim = int(dsa["head_dim"])
         self.vocab = int(prm["vocab_size"])
         self.mtp = prm.get("mtp") or {}
-        if self.mtp and int(self.mtp.get("n_layers", 0)) != 1:   # one block is converted and one is what the engine runs
-            raise S.ConvertError(f"params.json: mtp.n_layers is {self.mtp.get('n_layers')!r}, expected 1")
+        layers = int(self.mtp.get("n_layers", 0))
+        if layers > 1:   # one block is converted and one is what the engine runs
+            raise S.ConvertError(f"params.json: mtp.n_layers is {layers}, expected at most 1")
+        if layers == 0:
+            self.mtp = {}
 
 
 def _f32(ck, name):

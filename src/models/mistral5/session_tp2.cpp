@@ -376,6 +376,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     }
     const int n = (int) kept;
     const bool full_win = (n == win_rows_);
+    const bool was_stale = std::exchange(stale_, true);
     div_ready_ = false;
     m_.tp_experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
@@ -465,7 +466,9 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
             try {
                 const bk::PdlScope pdl(true, true);
                 if (!gr.begin(st, er)) return false;
-                if (!emit_body(rank, er)) { std::string ig; (void) gr.end(st, ig); return false; }
+                bool ok = false;
+                record(gr, st, [&] { ok = emit_body(rank, er); });
+                if (!ok) { std::string ig; (void) gr.end(st, ig); return false; }
                 return gr.end(st, er);
             } catch (const std::exception& e) { er = e.what(); return false; }
         };
@@ -505,13 +508,13 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     m_.tp_worker().run_pair([&] { ok0 = run_settle(0, e0); }, [&] { ok1 = run_settle(1, e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
-        stale_ = true;   // a card's state may have moved on (see settle)
         return false;
     }
     if (m_.mtp(0)) mtp_next_ = to;
     if (div_ok && n - 1 == div_a_) div_ready_ = true, div_pos_ = pos, div_anchor_ = div_pick_[(size_t) n - 1];
     win_pos_ = pos;
     win_rows_ = 0;
+    stale_ = was_stale;
     return true;
 }
 
@@ -855,9 +858,11 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                 try {
                     const bk::PdlScope pdl(true, true);
                     if (!gr.begin(st, er)) return false;
-                    embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
-                    body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
-                    if (div) div_rows_tp2(rank, w, rows, keys);
+                    record(gr, st, [&] {
+                        embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
+                        body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
+                        if (div) div_rows_tp2(rank, w, rows, keys);
+                    });
                     return gr.end(st, er, core::CapturedGraph::Priority::Captured);
                 } catch (const std::exception& e) { er = e.what(); return false; }
             };
