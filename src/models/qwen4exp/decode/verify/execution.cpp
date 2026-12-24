@@ -207,7 +207,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     };
     for (Verifier* v = this; v != nullptr && !one_card; v = v->next_)
-        if (!v->run_begin(T, tokens, pos0, err)) {
+        if (!v->run_begin(T, tokens, pos0, err, nullptr, next_ == nullptr ? pool : nullptr, user)) {
             release_from(this, v);
             return false;
         }
@@ -230,7 +230,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 }
 
 // The window's staging and launch, and the flags that need no host service.
-bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
+bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after, PoolMultiFn pool,
+                         void* user) {
     using namespace basalt::kernels;
     { std::string pe; (void) ple_async_join(pe); }
     // diag() treats the "verify window" prefix as current ring state. Until
@@ -336,7 +337,34 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     progress_at("verify window: launching graph at position", pos0);
-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the n-gram rows alone:
+    // their gather runs beside the launch
+    const bool ple_early = !ar_on() && (ple_side_[ar_off_ ? 1 : 0][T] || lb_ == 1) && do_ple;
+    if (ple_early) ple_async_start(ss.ple.table, ple_rows, (size_t) T);
+    fl_.T = T;
+    fl_.pos0 = pos0;
+    fl_.k = 0;
+    fl_.waiting = false;
+    fl_.do_ple = do_ple;
+    fl_.ple_early = ple_early;
+    static const bool launch_aside = basalt::core::exp_flag("launch_thread", 1) != 0;   // --exp launch_thread=0: the call here
+    const cudaGraphExec_t exec = ar_off_ ? exec_nr_[T] : exec_[T];
+    bool served = true;
+    cudaError_t le = cudaSuccess;
+    if (launch_aside && pool != nullptr && tail) {
+        if (!launcher_) launcher_ = std::make_unique<LaunchThread>(device_);
+        fl_.launching = true;
+        launcher_->launch(exec, cs_);
+        while (!launcher_->returned()) {
+            if (served && serve_poll(pool, user, err) < 0) served = false;
+            basalt::platform::cpu_relax();
+        }
+        fl_.launching = false;
+        fl_.last_flush = Clock::now();
+        le = launcher_->result();
+    } else {
+        le = cudaGraphLaunch(exec, cs_);
+    }
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;
@@ -348,6 +376,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
+    if (!served) {
+        release_gpu_waits(5000);
+        (void) peer_released();
+        return false;
+    }
     // tensor mode raises the zero-doorbell hand-off right after the graph's launch (before any host-side launch such as
     // taps_hook_ or post_launch), so a lazy module load in those hooks cannot deadlock behind a rank spinning on m_flag_
     if (tp_sync_ != nullptr) (void) cudaStreamQuery(cs_);
@@ -389,11 +422,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     if (auto f = take_post_launch()) f();
     gm.mark(15);
-    fl_.T = T;
-    fl_.pos0 = pos0;
-    fl_.k = 0;
-    fl_.waiting = false;
-    fl_.do_ple = do_ple;
     fl_.sampled = sampled;
     fl_.biased = biased;
     fl_.early_sample = early_sample;
@@ -411,13 +439,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             }
             ar_handoff();
         }
-    } else {
-    // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
-    const bool ple_early = (ple_side_[ar_off_ ? 1 : 0][T] || lb_ == 1) && do_ple;
-    if (ple_early) {
-        ple_async_start(ss.ple.table, ple_rows, (size_t) T);
-    }
-    fl_.ple_early = ple_early;
     }
     return true;
 }
@@ -456,7 +477,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (*seq < want) {
             if ((++fl_.spins & 1023u) != 0) return 0;
             const auto now = Clock::now();
-            if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
+            if (!fl_.launching && now - fl_.last_flush > std::chrono::microseconds(2000)) {
                 fl_.last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
@@ -607,6 +628,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         err = "tensor mode: an all-reduce between the cards timed out in this window; the link resets before the next one";
         return false;
     }
+    if (!head_err.empty()) { err = head_err; return false; }
     if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {
         err = "verify: the peer's share of the head did not answer; the window is discarded; restart the engine";
         return false;

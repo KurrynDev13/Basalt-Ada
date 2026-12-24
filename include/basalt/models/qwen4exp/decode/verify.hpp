@@ -25,6 +25,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/models/qwen4exp/decode/launch_thread.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -42,6 +43,7 @@
 #include <chrono>
 #include <map>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -499,7 +501,9 @@ private:
     std::string peer_released();           ///< after a release: whether the peer window ended (see dm_note)
     bool capture(int T, std::string& err);
     // run(), in three parts: the launch, the host's serving of the rings, the finish
-    bool run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after = nullptr);
+    // (with a `pool`, the launch call runs on `launcher_` and the rings the GPU reaches meanwhile are served here)
+    bool run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after = nullptr,
+                   PoolMultiFn pool = nullptr, void* user = nullptr);
     bool run_serve(PoolMultiFn pool, void* user, std::string& err);
     bool run_end(int32_t* out, std::string& err);
     /// A Q8_0 head in bit planes runs two-stage in the window (q80p_vhead) with the exact list this long: the top_k of
@@ -526,9 +530,11 @@ private:
         std::vector<uint32_t> ple_rows;
         int64_t k = 0;                      ///< the next ring to serve
         bool waiting = false;               ///< the wait for ring k has started
+        bool launching = false;             ///< the graph's launch call has not returned: the stream may still be empty
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
+    std::unique_ptr<LaunchThread> launcher_;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
