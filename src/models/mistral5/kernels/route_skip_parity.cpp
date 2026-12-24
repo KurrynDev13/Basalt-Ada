@@ -1,6 +1,8 @@
 // src/models/mistral5/kernels/route_skip_parity.cpp - GPU parity for --route-tail-skip on Mistral 5:
 //   1. latent_combine past a dropped entry (weight 0), whatever its stale row holds
 //   2. route_tail_skip over a decode window of up to 16 rows against the rule written out on the host, and its microbench
+//   3. moe_plan leaves the dropped entries (id -1) out of the groups
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/route_lossy.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
@@ -259,6 +261,50 @@ void test_route_tail_skip() {
     cudaFree(d_tab);
 }
 
+// ---- the grouped experts' plan past dropped entries ----------------------------------------------------------------
+
+// moe_plan with ids of -1 against the plan written out on the host: a dropped entry is in no group and in no tally, as an
+// expert off the card is. The last window has nothing left on the card.
+void test_moe_plan_dropped() {
+    const int k = 10;
+    std::mt19937 g(31);
+    for (const int n_expert : {40, 512})
+        for (const int rows : {1, 4, 16})
+            for (const bool all_dropped : {false, true}) {
+                const int n = rows * k;
+                std::vector<unsigned long long> blobs(n_expert);
+                for (int e = 0; e < n_expert; ++e) blobs[e] = e % 4 == 2 ? 0ull : 0x1000ull * (e + 1);   // the first and the last on the card; never read through
+                std::vector<int32_t> ids(n);
+                for (int i = 0; i < n; ++i) ids[i] = all_dropped || i % 3 == 0 ? -1 : (int32_t) (g() % n_expert);
+
+                std::vector<unsigned long long> want_ptr;
+                std::vector<int32_t> want_start, want_dst, want_tok;
+                std::vector<uint32_t> want_tally(n_expert);
+                for (int e = 0; e < n_expert; ++e) {
+                    const size_t first = want_dst.size();
+                    for (int i = 0; blobs[e] && i < n; ++i)
+                        if (ids[i] == e) want_dst.push_back(i), want_tok.push_back(i / k);
+                    want_tally[e] = (uint32_t) (want_dst.size() - first);
+                    if (want_tally[e]) want_ptr.push_back(blobs[e]), want_start.push_back((int32_t) first);
+                }
+                want_start.push_back((int32_t) want_dst.size());
+                const size_t groups = want_ptr.size(), entries = want_dst.size();
+
+                int32_t *d_ids = dev(ids), *start = zeros<int32_t>(n + 2), *ng = dev(std::vector<int32_t>{-1});
+                int32_t *dst = zeros<int32_t>(n), *tok = zeros<int32_t>(n);
+                unsigned long long *d_blobs = dev(blobs), *ptr = zeros<unsigned long long>(n);
+                uint32_t* tally = zeros<uint32_t>(n_expert);
+                basalt::kernels::moe_plan(d_ids, rows, k, n_expert, d_blobs, ptr, start, ng, dst, tok, nullptr, tally);
+                char label[96];
+                std::snprintf(label, sizeof label, "moe_plan %d rows of %d experts, %s dropped", rows, n_expert, all_dropped ? "all" : "some");
+                expect(host(ng, 1)[0] == (int32_t) groups && host(ptr, groups) == want_ptr && host(start, groups + 1) == want_start &&
+                           host(dst, entries) == want_dst && host(tok, entries) == want_tok && host(tally, n_expert) == want_tally,
+                       label);
+                for (void* q : {(void*) d_ids, (void*) start, (void*) ng, (void*) dst, (void*) tok, (void*) d_blobs, (void*) ptr, (void*) tally})
+                    cudaFree(q);
+            }
+}
+
 }  // namespace
 
 int main() {
@@ -269,6 +315,7 @@ int main() {
     }
     test_latent_combine_dropped();
     test_route_tail_skip();
+    test_moe_plan_dropped();
     if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
         std::printf("FAIL %s\n", cudaGetErrorString(e));
         return 1;
