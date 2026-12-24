@@ -419,7 +419,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             // copies, so the loan ends first.
             free_all();
             cap_ = std::max(kMinChunk, rows_ * 3 / 4 / kMinChunk * kMinChunk);
-            return restore_tier(st, err) && begin(st, rows, windows, err);
+            const bool ok = restore_tier(st, err) && begin(st, rows, windows, err);
+            cap_ = kMaxChunk;   // (after an error too)
+            return ok;
         }
         free_all();
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
