@@ -65,8 +65,7 @@ int main() {
         }
     for (int i = 0; i < P; i += 50) ids[i] = -1;
     std::vector<float> lat((size_t) R * LT);
-    std::normal_distribution<float> normal(0.0f, 1.0f);
-    for (float& v : lat) v = normal(rng);
+    for (float& v : lat) v = ((int) (rng() % 4001u) - 2000) / 997.0f;   // from the raw draws: the same on every standard library
 
     auto* d_ids = alloc<int32_t>(P);
     auto* d_lat = alloc<float>(lat.size());
@@ -103,6 +102,14 @@ int main() {
     }
     if (nonzero < n_out / 2) return std::fprintf(stderr, "FAIL the whole product wrote only %zu of %zu values\n", nonzero, n_out), 1;
     int failed = 0;
+#if BASALT_CUDA_CC < 100
+    // the whole-layer product's bits against those of the kernel before the planes could start at a pair (FNV-1a); that
+    // kernel is checked against double precision by moe_mxfp8_test, and every run below is checked against this one
+    uint64_t hash = 1469598103934665603ull;
+    for (size_t i = 0; i < n_out * 4; ++i) hash = (hash ^ reinterpret_cast<const uint8_t*>(whole.data())[i]) * 1099511628211ull;
+    std::printf("frozen hash %016llx: %s\n", (unsigned long long) hash, hash == 0xc5761d288e3bba07ull ? "identical" : "FAIL differs");
+    failed += hash != 0xc5761d288e3bba07ull;
+#endif
     for (const std::vector<int>& cuts : {std::vector<int>{0, 64, NE}, {0, 1, 2, 9, 40, 48, 95, NE}, {0, 17, 34, 51, 68, 85, NE}}) {
         if (!run(cuts, sliced)) return std::fprintf(stderr, "a sliced product failed\n"), 1;
         const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
