@@ -90,8 +90,8 @@ def bf16(x: np.ndarray) -> np.ndarray:
     return (np.ascontiguousarray(x, dtype=np.float32).view(np.uint32) >> 16).astype("<u2")
 
 
-def make_release(root: pathlib.Path, rng: np.random.Generator) -> None:
-    prm = params()
+def make_release(root: pathlib.Path, rng: np.random.Generator, prm: dict | None = None) -> None:
+    prm = prm or params()
     g = M.Geometry(prm)
     rec = Recorder(prm)
     M.Plan(rec, g, True)

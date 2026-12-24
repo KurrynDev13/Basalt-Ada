@@ -68,22 +68,26 @@ def bf16_to_f32(raw: bytes, shape) -> np.ndarray:
 class Checkpoint:
     """Mistral's consolidated release: consolidated-NNNNN-of-NNNNN.safetensors, params.json, tekken.json."""
 
-    def __init__(self, d):
+    def __init__(self, d, components=None):
         self.dir = pathlib.Path(d)
         for f in ("params.json", "tekken.json"):
             if not (self.dir / f).is_file():
                 raise S.ConvertError(f"{self.dir / f} not found")
         self.params = json.loads((self.dir / "params.json").read_text(encoding="utf-8"))
-        self.files = sorted(p for p in self.dir.glob("consolidated-*.safetensors"))
+        self.files = sorted(self.dir.glob("consolidated-*.safetensors")) if components is None else components
         if not self.files:
             raise S.ConvertError(f"{self.dir}: no consolidated-*.safetensors")
         self.t: dict[str, tuple[str, int, str, list[int], int]] = {}
         for p in self.files:
+            if not p.is_file():
+                raise S.ConvertError(f"missing component {p}")
             head, base = S.read_safetensors_header(p)
             for k, v in head.items():
                 if k == "__metadata__":
                     continue
                 a, b = v["data_offsets"]
+                if k in self.t:
+                    raise S.ConvertError(f"{p}: duplicate tensor {k}")
                 self.t[k] = (str(p), base + a, v["dtype"], list(v["shape"]), b - a)
 
     def need(self, name: str, dtype, shape=None):
@@ -555,19 +559,23 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
     return kv
 
 
-def build(a, Job, fingerprint, die) -> None:
+def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
     import tokenizer
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     vision = not a.no_vision
     try:
-        ck = Checkpoint(a.checkpoint)
-        g = Geometry(ck.params)
-        plan = Plan(ck, g, vision)
-        experts = Experts(ck, g)
-        name = a.name or "Mistral-5-Nano-Preview MXFP4"
-        kv = model_kv(ck, g, name, vision)
+        if gguf_paths:
+            import mistral5_gguf as G
+            ck, plan, experts, name, kv = G.prepare(gguf_paths, pathlib.Path(a.hf_dir), vision, a.name)
+        else:
+            ck = Checkpoint(a.checkpoint)
+            g = Geometry(ck.params)
+            plan = Plan(ck, g, vision)
+            experts = Experts(ck, g)
+            name = a.name or "Mistral-5-Nano-Preview MXFP4"
+            kv = model_kv(ck, g, name, vision)
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -621,12 +629,15 @@ def build(a, Job, fingerprint, die) -> None:
                 "license": {"name": "Mistral 5 Ecosystem Open-Weight License"},
                 "params": ck.params,
                 "checkpoint": {
-                    "dir": pathlib.Path(a.checkpoint).name,
+                    "dir": ck.dir.name,
                     "params_sha256": hashlib.sha256((ck.dir / "params.json").read_bytes()).hexdigest(),
                     "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),
-                    "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
-                    "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
-                    "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
+                    **({"gguf": "Native up/down blocks, dense projections converted to MXFP8 or BF16",
+                        "mtp": "Released MXFP4 experts"} if gguf_paths else {
+                        "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
+                        "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
+                        "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
+                    }),
                 },
             }
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
