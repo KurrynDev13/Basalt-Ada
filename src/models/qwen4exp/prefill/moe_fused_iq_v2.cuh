@@ -70,7 +70,8 @@ template <int WT, bool GU> struct V2 {
 template <int WT, bool GU>
 __global__ void __launch_bounds__(V2_THREADS, 1)
 v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
-          const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm, int* __restrict__ ctr) {
+          const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm, int* __restrict__ ctr,
+          uint16_t* __restrict__ dm16) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using C = V2<WT, GU>;
     extern __shared__ __align__(16) uint8_t smem[];
@@ -438,9 +439,12 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         const int r = 8 * n + 2 * (int) t + (q & 1);
-                        if (r < nrows)
-                            dm[(size_t) (row0 + r) * geo.n_embd + V2_WR * fb + 32 * warp + 16 * i + 8 * (q >> 1) + g] =
-                                acc[i][n][q];
+                        if (r >= nrows) continue;
+                        const size_t at = (size_t) (row0 + r) * geo.n_embd + V2_WR * fb + 32 * warp + 16 * i + 8 * (q >> 1) + g;
+                        const float v = acc[i][n][q];
+                        // FP16 keeps 11 bits of a row; the rows' weighted sum leaves as BF16 (8 bits)
+                        if (dm16 != nullptr) dm16[at] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f)));
+                        else dm[at] = v;
                     }
         }
         __syncthreads();                                        // the item is done with every buffer; misc[1]

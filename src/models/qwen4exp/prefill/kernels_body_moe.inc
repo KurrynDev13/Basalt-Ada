@@ -145,8 +145,8 @@ __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 
-// moe_combine_kernel over BF16 slot rows
-template <int KT>
+// moe_combine_kernel over BF16 or FP16 slot rows
+template <int KT, bool SLOT_F16>
 __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int32_t* __restrict__ slot,
                                      const float* __restrict__ w, const uint16_t* __restrict__ shared,
                                      const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
@@ -156,7 +156,7 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
     float s = 0.0f;
 #pragma unroll
     for (int k = 0; k < KT; ++k)
-        s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * KT + k] * N + d] << 16), s);
+        s = fmaf(w[t * KT + k], slot_value<SLOT_F16>(Dm[(int64_t) slot[t * KT + k] * N + d]), s);
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 

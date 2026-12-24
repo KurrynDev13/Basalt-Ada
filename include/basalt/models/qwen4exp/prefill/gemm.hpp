@@ -63,6 +63,11 @@ public:
     /// copy dequantized into the scratch (valid until the next product that uses the scratch).  nullptr: the
     /// scratch cannot hold the N rows at once.
     const uint16_t* bf16_rows(const uint16_t* W, int64_t N, int64_t K);
+    /// Whether W's 8-bit copy runs as an FP16 product with FP16 accumulators here (prefill/f16_gemm.hpp).
+    static bool f16_copy(const uint16_t* W, int64_t N, int64_t K);
+    /// `bf16_rows` of such a W as FP16, and Y = X . W^T with X in FP16.
+    const uint16_t* f16_rows(const uint16_t* W, int64_t N, int64_t K);
+    bool f16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
     /// Y = X . W^T with both in FP16 (bits).
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,

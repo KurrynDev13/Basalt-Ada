@@ -57,9 +57,10 @@ struct HcCombine {
     const uint16_t* shared = nullptr;   ///< BF16 rows
     const float* sg = nullptr;
     int k = 0;
+    bool f16 = false;                   ///< Dm's rows are FP16, not BF16
 };
 void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr);
+             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr, bool xn_f16 = false);
 /// The 2048-wide shape's hc read for its FP8 hc down product: hc_read without xn16, the normed rows' image as E4M3 codes
 /// xq [T][D] with one scale xs[t] = amax / 448 (basalt/kernels/fp8_gemm.hpp's activation rows).
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
@@ -73,6 +74,10 @@ void gr_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const flo
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
                uint16_t* mixed16_lo = nullptr);
+/// gr_up_mix over BF16 rows R with lo16 and w_up in FP16, the product on FP16 accumulators (prefill/f16_gemm.hpp's scheme:
+/// partial sums of 32 columns added in FP32, a block with a partial past FP16's range run again on FP32 ones).
+void gr_up_mix_f16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm, float* mixed,
+                   uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 /// Loads the prompt path's kernel files now, at startup (each file's first launch loads it, milliseconds of host time
 /// that would otherwise stall the first prompt).
 void warm_prompt_kernels();
@@ -80,6 +85,8 @@ void warm_prompt_kernels();
 void h_to_f(const uint16_t* x, float* y, int64_t n, void* stream);
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo = nullptr);
+/// lo16[t, k] = fp16(silu(lo[t, k] / hc))
+void gr_silu_f16(const float* lo, uint16_t* lo16, int64_t T, void* stream);
 /// mixed[t, d] = mean_c xn[t, c, d] * sigmoid(gated[t, c, d]); FP32, BF16 and FP16 (either image may be null).
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
@@ -118,9 +125,9 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 void moe_combine(const float* D, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream);
 /// bo[t, :] = routed[t, :] + shared[t, :] * sigmoid(sg[t]): the routed sum the fused down product accumulated
-/// moe_combine over BF16 slot rows D16 (k 8 or 10)
+/// moe_combine over BF16 (or FP16) slot rows D16 (k 8 or 10)
 void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
-                   int64_t T, int64_t k, void* stream);
+                   int64_t T, int64_t k, void* stream, bool f16 = false);
 /// TP=2, each rank holding half of a row's columns: an int8 plane as one card's (the full row's amax, buf 2n + 4
 /// floats, `ex` summing it across the ranks): swiglu_pair_i8's, and the FP16 rows' (the attention epilogue's bits)
 void swiglu_pair_i8_tp(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width,

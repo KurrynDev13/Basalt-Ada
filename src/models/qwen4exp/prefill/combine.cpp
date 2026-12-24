@@ -2,6 +2,8 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/prefill/stage_prof.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 
 namespace basalt::prefill {
@@ -21,6 +23,9 @@ bool Prefill::Run::Chunk::Experts::finish() {
             return false;
         }
         owner.stats_.experts_cpu += n_cpu;
+        if (StageProf::on())
+            basalt::log::info("prefill prof", "layer %lld: CPU %lld of %lld experts, %zu jobs, %lld rows, %.2f ms", (long long) l,
+                              (long long) n_cpu, (long long) n_stream, m.cpu_jobs.size(), (long long) rows_cpu, cpu_ms);
         owner.stats_.cpu_share = m.cpu_share_now;
     }
     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
@@ -33,6 +38,8 @@ bool Prefill::Run::Chunk::Experts::finish() {
         m.tp_comb.k = (int) K;
     } else if (d16) {
         m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K};   // the layer's hc write sums it
+    } else if (rows16_l) {
+        m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K, true};
     } else {
         moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);
     }

@@ -60,7 +60,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
             const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, f.up_type,
                                        f.up_row, (int) f.n_embd, (int) f.n_ff};
             fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                  m.Dm, m.cs);
+                                  m.Dm, m.cs, rows16_l ? reinterpret_cast<uint16_t*>(m.Dm) : nullptr);
         } else {
             fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
         }

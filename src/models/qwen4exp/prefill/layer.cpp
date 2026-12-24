@@ -46,6 +46,14 @@ bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
     return true;
 }
 
+// A half's hc products on FP16 rows with FP16 accumulators: both matrices held as 8-bit copies, a chunk the up product's
+// kernel takes.  The hc read before the down product writes its image in the same format, so both ask here.
+static bool hc_f16(const core::WeightRef* down, const core::WeightRef* up, int64_t T) {
+    return T >= kUpMixMinT && down->i8 == nullptr && up->i8 == nullptr && down->fp8_scales == nullptr && up->fp8_scales == nullptr &&
+           down->kind == core::WeightKind::Bf16InF32 && up->kind == core::WeightKind::Bf16InF32 &&
+           Gemm::f16_copy((const uint16_t*) down->data, LR, D) && Gemm::f16_copy((const uint16_t*) up->data, D, LR);
+}
+
 bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
@@ -103,6 +111,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                   " are not both FP8 rows (hc_fp8), both int8 copies (dense_i8) or both BF16";
             return false;
         }
+        const bool h16 = bf && hc_f16(wd, wu, T);
         // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 (FP8) image for
         // the hc down product (BF16 matrices: their BF16 image)
         if (!normed) {
@@ -111,7 +120,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                            (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
             else if (bf)
                 hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, m.xn16,
-                        nullptr, nullptr, T, m.cs);
+                        nullptr, nullptr, T, m.cs, nullptr, h16);
             else
                 hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, nullptr,
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
@@ -130,6 +139,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             fg.k = (int) D;
             fg.tokens = (int) T;
             basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
+        } else if (h16) {
+            if (!m.gemm.f16_w(m.xn16, (const uint16_t*) wd->data, m.lo, T, LR, D)) {
+                err = "prefill: " + sd + ": the scratch does not hold its FP16 rows";
+                return false;
+            }
+            gr_silu_f16(m.lo, m.lo16, T, m.cs);
         } else if (bf) {
             if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
             gr_silu(m.lo, m.lo16, T, m.cs);
@@ -151,6 +166,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         if (ready) {
+        } else if (h16) {
+            const uint16_t* w = m.gemm.f16_rows((const uint16_t*) wu->data, D, LR);
+            if (w == nullptr) {
+                err = "prefill: " + su + ": the scratch does not hold its FP16 rows";
+                return false;
+            }
+            gr_up_mix_f16(m.lo16, w, m.Rb, m.grs, (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
         } else if (bf)
             up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
                    (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
@@ -298,17 +320,17 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const core::LayerView vn(*m.wt, nl);
             const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";
             const std::string nn = std::string(pn) + "norm.weight", nd = std::string(pn) + "down.weight",
-                              ni = std::string(pn) + "inject.weight";
+                              ni = std::string(pn) + "inject.weight", nu = std::string(pn) + "up.weight";
             const core::WeightRef *wnn = need(vn, nn.c_str(), err), *wdn = need(vn, nd.c_str(), err),
-                                  *win = need(vn, ni.c_str(), err);
-            if (!wnn || !wdn || !win || !hc_read_ok(wnn, win, ni, err)) return false;
+                                  *win = need(vn, ni.c_str(), err), *wun = need(vn, nu.c_str(), err);
+            if (!wnn || !wdn || !win || !wun || !hc_read_ok(wnn, win, ni, err)) return false;
             if (wdn->fp8_scales != nullptr)
                 hc_read_f8(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs,
                            (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
                            m.comb.Dm != nullptr ? &m.comb : nullptr);
             else if (wdn->i8 == nullptr)   // BF16 matrices: the BF16 image of the normed rows
                 hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, m.xn16,
-                        nullptr, nullptr, T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr);
+                        nullptr, nullptr, T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr, hc_f16(wdn, wun, T));
             else
                 hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, nullptr,
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
@@ -316,7 +338,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             normed = true;
         } else {
             if (m.comb.Dm != nullptr)
-                moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
+                moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs, m.comb.f16);
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
         m.comb = HcCombine{};

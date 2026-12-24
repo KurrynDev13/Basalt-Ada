@@ -82,6 +82,18 @@ __device__ __forceinline__ void um_ldsm4(uint32_t (&r)[4], const void* smem) {
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(sa));
 }
+// FP16 operands: an FP32 accumulator, or an FP16 one (twice the rate on an Ada GeForce)
+__device__ __forceinline__ void um_mma_h(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void um_mma_h(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
@@ -100,7 +112,9 @@ __device__ __forceinline__ int um_col(int g) {
     return (g & 16) + 4 * (c >> 1) + 2 * db + (c & 1);
 }
 
-template <class RT>
+template <bool B> struct UmFlag { static constexpr bool value = B; };
+// H16: lo16 and w_up are FP16, the sums run on FP16 accumulators a stage at a time (FP32 ones where a partial overflows)
+template <class RT, bool H16 = false>
 __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ w_up,
                                 const RT* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
@@ -135,6 +149,8 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
         if (t < T) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(R + t * D + (id & 3) * N + d0));
     }
     float acc[2][HC][2][4];
+    auto product = [&](auto acc16) {
+    constexpr bool A16 = decltype(acc16)::value;
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
@@ -153,6 +169,33 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
         else um_commit();
         const uint16_t* a_s = As + (kt % UM_ST) * UM_BM * UM_BK;
         const uint16_t* b_s = Bs + (kt % UM_ST) * UM_BN * UM_BK;
+        if constexpr (A16) {   // a stage's columns of one stream at a time: few registers hold partial sums
+            uint32_t a[UM_BK / 16][2][4];
+#pragma unroll
+            for (int kk = 0; kk < UM_BK / 16; ++kk)
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) um_ldsm4(a[kk][mt], a_s + um_at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                uint32_t part[2][2][2] = {};
+#pragma unroll
+                for (int kk = 0; kk < UM_BK / 16; ++kk) {
+                    uint32_t b[4];
+                    um_ldsm4(b, b_s + um_at(c * UM_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3), kk * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+                    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                        for (int db = 0; db < 2; ++db) um_mma_h(part[mt][db], a[kk][mt], b[db * 2], b[db * 2 + 1]);
+                }
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                    for (int db = 0; db < 2; ++db)
+#pragma unroll
+                        for (int e = 0; e < 4; ++e)
+                            acc[mt][c][db][e] += __half2float(__ushort_as_half((uint16_t) (part[mt][db][e >> 1] >> ((e & 1) * 16))));
+            }
+        } else {
 #pragma unroll
         for (int kk = 0; kk < UM_BK / 16; ++kk) {
             uint32_t a[2][4], b[HC][4];
@@ -166,8 +209,26 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
 #pragma unroll
                 for (int c = 0; c < HC; ++c)
 #pragma unroll
-                    for (int db = 0; db < 2; ++db) um_mma(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
+                    for (int db = 0; db < 2; ++db) {
+                        if constexpr (H16) um_mma_h(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
+                        else um_mma(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
+                    }
         }
+        }
+    }
+    };
+    product(UmFlag<H16>{});
+    if constexpr (H16) {
+        float bad = 0.0f;   // x - x is 0 only for a finite x
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int c = 0; c < HC; ++c)
+#pragma unroll
+                for (int db = 0; db < 2; ++db)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) bad += acc[mt][c][db][e] - acc[mt][c][db][e];
+        if (__syncthreads_or(!(bad == 0.0f))) product(UmFlag<false>{});
     }
     // um_col puts the same lane's two pairs next to each other in the residual and output rows.
     const int g = lane >> 2, q = lane & 3;
@@ -220,6 +281,13 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
     extern __shared__ __align__(16) uint16_t um_smem[];
     gr_up_mix_block(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
                     (int64_t) blockIdx.y, um_smem);
+}
+__global__ void __launch_bounds__(256, 2) gr_up_mix_f16_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ w_up,
+                                                              const uint16_t* __restrict__ R, const float* __restrict__ rs,
+                                                              const float* __restrict__ w, float* __restrict__ mixed,
+                                                              uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
+    extern __shared__ __align__(16) uint16_t um_smem[];
+    gr_up_mix_block<uint16_t, true>(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, nullptr, T, (int) blockIdx.x, (int64_t) blockIdx.y, um_smem);
 }
 // gr_up_mix on the int8 tensor cores (the pack's int8 hc up rows, prefill/i8_gemm.hpp's planes): the same tiles and
 // smem layout with a 16-byte chunk holding 16 int8 values (an m16n8k32 s8 fragment reads what an m16n8k16 b16 one
@@ -409,15 +477,21 @@ __global__ void gr_silu_q_kernel(const float* __restrict__ lo, int8_t* __restric
 // block reads inj (WRITE) before it writes it.  The structure is ninfer's combine_norm_encode (src/ops/gated_residual/mix/fp8/rtx5090/fused_prefill.cuh).
 constexpr int HR_V = N / 8, HR_P = (HR_V + 255) / 256;
 static_assert(N % 8 == 0 && HC * 8 == 32, "hc_read groups");
-// COMB: bo is not stored but summed here, once per token into shared memory, from the routed experts' BF16 rows and
+// one value of a routed expert's 16-bit row: FP16 or BF16
+template <bool SLOT_F16>
+__device__ __forceinline__ float slot_value(uint16_t h) {
+    if constexpr (SLOT_F16) return __half2float(__ushort_as_half(h));
+    else return bfv(h);
+}
+// COMB: bo is not stored but summed here, once per token into shared memory, from the routed experts' BF16 or FP16 rows and
 // the shared expert's gated output, element for element as moe_combine16_kernel sums them (the same bits).
-template <bool WRITE, bool COMB, bool F8>
+template <bool WRITE, bool COMB, bool F8, bool SLOT_F16 = false>
 __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo,
                                                            float* inj, const float* __restrict__ w,
                                                            const uint16_t* __restrict__ wi, float eps,
                                                            float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                                            int8_t* __restrict__ xq, float* __restrict__ xs,
-                                                           HcCombine cb) {
+                                                           HcCombine cb, bool xn_f16) {
     __shared__ float sh_ss[32], sh_m[32], sh_d[HC][32];
     __shared__ __align__(16) float sh_bo[COMB ? N : 1];
     const int64_t t = blockIdx.x;
@@ -446,8 +520,8 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
             for (int k = 0; k < KMAX; ++k)
                 if (k < cb.k) {
                     const float wk = cb.w[t * cb.k + k];
-                    s0 = fmaf(wk, __uint_as_float(raw[k] << 16), s0);
-                    s1 = fmaf(wk, __uint_as_float(raw[k] & 0xffff0000u), s1);
+                    s0 = fmaf(wk, slot_value<SLOT_F16>((uint16_t) raw[k]), s0);
+                    s1 = fmaf(wk, slot_value<SLOT_F16>((uint16_t) (raw[k] >> 16)), s1);
                 }
             const uint32_t shw = reinterpret_cast<const uint32_t*>(cb.shared + t * N)[d2];
             // rounded to BF16 as moe_combine16_kernel stores it
@@ -523,7 +597,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
         if (xn16) {
             uint32_t o[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
-            for (int e = 0; e < 8; ++e) o[e >> 1] |= (uint32_t) bf(v[p][e]) << ((e & 1) * 16);
+            for (int e = 0; e < 8; ++e) o[e >> 1] |= (uint32_t) (xn_f16 ? hf_sat(v[p][e]) : bf(v[p][e])) << ((e & 1) * 16);
             *reinterpret_cast<uint4*>(xn16 + row * N + i * 8) = make_uint4(o[0], o[1], o[2], o[3]);
         }
     }
@@ -581,6 +655,12 @@ __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restric
     const uint16_t h = bf(v);
     lo16[i] = h;
     if (lo16_lo) lo16_lo[i] = bf_lo(v, h);
+}
+__global__ void gr_silu_f16_kernel(const float* __restrict__ lo, uint16_t* __restrict__ lo16, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x = lo[i] / (float) HC;
+    lo16[i] = hf_sat(x / (1.0f + __expf(-x)));
 }
 __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,
                               uint16_t* __restrict__ mixed16, int64_t T, uint16_t* __restrict__ mixed_h,

@@ -8,18 +8,21 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <mutex>
 
 namespace basalt::prefill::f16 {
 namespace {
 
-// A block: kBt tokens x kBr rows of W over the whole K in steps of kBk, two cp.async stages; a warp 64 tokens x 64 rows.
-constexpr int kBt = 256, kBr = 128, kBk = 64, kSt = 2;
+// A block: Bt tokens x kBr rows of W over the whole K in steps of kBk, two cp.async stages; a warp 64 tokens x 64 rows.
+// 256 tokens where the launch fills the card (the fewest bytes staged a product), 128 where that ends sooner (`launch`).
+// Both add in the same order: the same bits.
+constexpr int kBr = 128, kBk = 64, kSt = 2;
 constexpr int kWt = 64, kWr = 64, kMt = kWt / 16, kNr = kWr / 8;
-constexpr int kNt = (kBt / kWt) * (kBr / kWr) * 32;
-constexpr int kSmem = kSt * (kBt + kBr) * kBk * 2;
-// Blocks run through a group of kGroup token tiles before the next W tile: a W tile is read from L2 by the whole group,
-// and the group's activations stay there.
-constexpr int kGroup = 8;
+__host__ __device__ constexpr int threads_of(int bt) { return (bt / kWt) * (kBr / kWr) * 32; }
+__host__ __device__ constexpr int smem_of(int bt) { return kSt * (bt + kBr) * kBk * 2; }
+// Blocks run through a group of token tiles (kGroupTokens) before the next W tile: a W tile is read from L2 by the whole
+// group, and the group's activations stay there.
+constexpr int kGroupTokens = 2048;
 
 struct Args {
     const uint16_t *X, *W;
@@ -51,9 +54,10 @@ __device__ __forceinline__ float half_of(uint32_t v, int hi) {
     return __half2float(__ushort_as_half((unsigned short) (hi ? v >> 16 : v & 0xffffu)));
 }
 
-template <bool Acc32>
+template <bool Acc32, int kBt>
 __device__ __forceinline__ void run(const Args& p, uint16_t* As, uint16_t* Bs, int t0, int n0, float (&acc)[kMt][kNr][4]) {
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5, wt = warp & (kBt / kWt - 1), wr = warp / (kBt / kWt);
+    constexpr int kNt = threads_of(kBt);
     const int KT = p.K / kBk;
     auto load = [&](int st, int kt) {
 #pragma unroll
@@ -123,18 +127,18 @@ __device__ __forceinline__ void run(const Args& p, uint16_t* As, uint16_t* Bs, i
     }
 }
 
-template <bool Bf16, bool Force32>
-__global__ void __launch_bounds__(kNt, 1) gemm_kernel(const __grid_constant__ Args p) {
+template <bool Bf16, bool Force32, int kBt>
+__global__ void __launch_bounds__(threads_of(kBt), 1) gemm_kernel(const __grid_constant__ Args p) {
     extern __shared__ __align__(16) uint16_t smem[];
     uint16_t *As = smem, *Bs = smem + kSt * kBt * kBk;
-    const int b = (int) blockIdx.x, per = kGroup * p.row_tiles, grp = b / per, in = b - grp * per;
+    const int b = (int) blockIdx.x, kGroup = kGroupTokens / kBt, per = kGroup * p.row_tiles, grp = b / per, in = b - grp * per;
     const int wide = min(kGroup, p.tok_tiles - grp * kGroup);
     const int t0 = (grp * kGroup + in % wide) * kBt, n0 = (in / wide) * kBr;
     float acc[kMt][kNr][4];
     if constexpr (Force32) {
-        run<true>(p, As, Bs, t0, n0, acc);
+        run<true, kBt>(p, As, Bs, t0, n0, acc);
     } else {
-        run<false>(p, As, Bs, t0, n0, acc);
+        run<false, kBt>(p, As, Bs, t0, n0, acc);
         // inf - inf and inf * 0 leave a NaN, and x - x is 0 only for a finite x
         float bad = 0.0f;
 #pragma unroll
@@ -143,7 +147,7 @@ __global__ void __launch_bounds__(kNt, 1) gemm_kernel(const __grid_constant__ Ar
             for (int n = 0; n < kNr; ++n)
 #pragma unroll
                 for (int e = 0; e < 4; ++e) bad += acc[m][n][e] - acc[m][n][e];
-        if (__syncthreads_or(!(bad == 0.0f))) run<true>(p, As, Bs, t0, n0, acc);
+        if (__syncthreads_or(!(bad == 0.0f))) run<true, kBt>(p, As, Bs, t0, n0, acc);
     }
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5, wt = warp & (kBt / kWt - 1), wr = warp / (kBt / kWt);
 #pragma unroll
@@ -168,9 +172,29 @@ __global__ void __launch_bounds__(kNt, 1) gemm_kernel(const __grid_constant__ Ar
         }
 }
 
+template <bool Bf16, bool Force32, int kBt>
+void launch_tile(Args p, cudaStream_t s) {
+    p.tok_tiles = (p.T + kBt - 1) / kBt;
+    // more than the 48 KB a block gets unasked: raised once a device
+    static std::once_flag raised[32];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::call_once(raised[dev & 31], [] {
+        if (const cudaError_t e = cudaFuncSetAttribute(gemm_kernel<Bf16, Force32, kBt>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_of(kBt));
+            e != cudaSuccess) {
+            basalt::log::error("basalt", "prefill f16 gemm: %d bytes of shared memory: %s", smem_of(kBt), cudaGetErrorString(e));
+            std::exit(1);
+        }
+    });
+    gemm_kernel<Bf16, Force32, kBt><<<(unsigned) (p.tok_tiles * p.row_tiles), threads_of(kBt), smem_of(kBt), s>>>(p);
+}
 template <bool Bf16, bool Force32>
 void launch(const Args& p, cudaStream_t s) {
-    gemm_kernel<Bf16, Force32><<<(unsigned) (p.tok_tiles * p.row_tiles), kNt, kSmem, s>>>(p);
+    static const int sms = [] { int d = 0, v = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d); return std::max(v, 1); }();
+    // the launch's waves times a tile's time: measured on an RTX 4090, a 256-token tile takes 1.65 times a 128-token one
+    const auto cost = [&](int bt) { return ((p.T + bt - 1) / bt * p.row_tiles + sms - 1) / sms * (bt == 256 ? 1.65 : 1.0); };
+    if (cost(256) <= cost(128)) launch_tile<Bf16, Force32, 256>(p, s);
+    else launch_tile<Bf16, Force32, 128>(p, s);
 }
 
 }  // namespace
@@ -185,7 +209,7 @@ bool supported(const uint16_t* X, const uint16_t* W, int64_t T, int64_t N, int64
 
 void gemm(const uint16_t* X, const uint16_t* W, void* Y, Out out, int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream,
           bool force_fp32) {
-    Args p{X, W, Y, ldy, (int) T, (int) N, (int) K, (int) ((T + kBt - 1) / kBt), (int) ((N + kBr - 1) / kBr)};
+    Args p{X, W, Y, ldy, (int) T, (int) N, (int) K, 0, (int) ((N + kBr - 1) / kBr)};
     const cudaStream_t s = (cudaStream_t) stream;
     if (out == Out::BF16) force_fp32 ? launch<true, true>(p, s) : launch<true, false>(p, s);
     else force_fp32 ? launch<false, true>(p, s) : launch<false, false>(p, s);

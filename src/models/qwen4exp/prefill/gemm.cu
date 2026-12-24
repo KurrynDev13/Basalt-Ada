@@ -665,6 +665,27 @@ const uint16_t* Gemm::bf16_rows(const uint16_t* W, int64_t N, int64_t K) {
     return scratch_;
 }
 
+bool Gemm::f16_copy(const uint16_t* W, int64_t N, int64_t K) {
+    static const bool on = basalt::core::exp_flag("f16_gemm", 1) != 0 && basalt::core::exp_flag("f16_hc", 1) != 0;
+    basalt::kernels::Hc8View v;
+    return on && f16::supported(nullptr, nullptr, 1, 2, 64) && basalt::kernels::hc8_view(W, v) && v.owned && v.rows == N && v.cols == K;
+}
+
+const uint16_t* Gemm::f16_rows(const uint16_t* W, int64_t N, int64_t K) {
+    basalt::kernels::Hc8View v;
+    if (!basalt::kernels::hc8_view(W, v) || !v.owned || v.rows != N || v.cols != K || scratch_ == nullptr || N * K > scratch_elems_)
+        return nullptr;
+    basalt::kernels::hc8_dequant_f16(v, 0, N, scratch_, stream_);
+    return scratch_;
+}
+
+bool Gemm::f16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
+    const uint16_t* w = f16_rows(W, N, K);
+    if (w == nullptr) return false;
+    f16(X, w, Y, T, N, K);
+    return true;
+}
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
     if (T <= 0 || N <= 0) return;

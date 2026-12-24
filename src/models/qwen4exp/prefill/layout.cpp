@@ -27,6 +27,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
@@ -277,9 +278,24 @@ size_t group_rows_cap(size_t T) {
     if (!(fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS)) return T * K;
     return std::min(T * K, std::max(T, (size_t) (FP4_MIN_TOKENS - 1) * K));
 }
+// A streamed chunk of a pack whose every layer's down runs on the fused v2 kernels keeps the experts' rows as FP16: half of
+// the largest prompt buffer, so a chunk borrows fewer cache slots, and half its traffic.  --exp moe_rows16=0: FP32 rows.
+bool rows16_layout(size_t T, bool src) {
+    static const bool all = [] {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        if (basalt::core::exp_flag("moe_rows16", 1) == 0 || !lay.native || !fused_ring()) return false;
+        for (const auto& f : lay.fmt)
+            if (!fused::native_rows16(f.d_type)) return false;
+        return !lay.fmt.empty();
+    }();
+    return all && fused_layout(T, src) && (K == 8 || K == 10);
+}
 // The floats of Dm, the down products' rows.  The flat FP4 path's TMA down writes BF16 slot rows (T * K of N) and the
 // slots' assignment table after them (expert_fp4.cpp); a chunk below the streamed walk's size runs MMQ's FP32 rows.
 size_t dm_floats(size_t T, bool fp4_fused) {
+    // FP16 rows for a streamed chunk; the last, shorter chunk of a prompt still runs MMQ's FP32 rows
+    if (!fp4_fused && rows16_layout(T, true))
+        return std::max((T * K * N + 1) / 2, (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1) * K * N);
     if (!fp4_fused || !fp4::tma_fits((int) N, (int) FF)) return T * K * N;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS) - 1);
     const size_t bf16_rows = al256(T * K * N * sizeof(uint16_t)) + al256(T * K * sizeof(int32_t));

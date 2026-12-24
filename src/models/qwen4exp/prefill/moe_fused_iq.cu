@@ -200,9 +200,9 @@ bool mix_covered(int tg, int tu) {
 
 template <int WT, bool GU>
 void launch_v2(unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
-               const int32_t* src, void* out, float* dm, int* ctr, cudaStream_t s) {
+               const int32_t* src, void* out, float* dm, int* ctr, cudaStream_t s, uint16_t* dm16 = nullptr) {
     v2_kernel<WT, GU><<<grid, V2_THREADS, V2<WT, GU>::SMEM, s>>>(b, g, tb, (const uint8_t*) act, src, (uint8_t*) out,
-                                                                   dm, ctr);
+                                                                   dm, ctr, dm16);
 }
 bool v2_gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS ||
@@ -241,6 +241,7 @@ bool native_supported(int gu_type, int d_type, int up_type, int n_embd, int n_ff
 
 void native_v2_override(int mode) { g_v2_override.store(mode); }
 bool native_v2_ready() { return v2_occ() > 0; }
+bool native_rows16(int d_type) { return v2_occ() > 0 && v2_d_covered(d_type); }
 bool native_v2_covers(int gu_type, int d_type, int up_type, int n_embd, int n_ff) {
     if (!shape_supported(n_embd, n_ff)) return false;
     const int ut = up_type < 0 ? gu_type : up_type;
@@ -258,7 +259,7 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 }
 
 void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream) {
+                    const int32_t* src, void* ha, float* dm, void* stream, uint16_t* dm16) {
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
     NativeGeom g = g_in;
@@ -323,13 +324,17 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
         case T_IQ3_S: launch<T_IQ3_S, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         default: launch<T_IQ4_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
     }
+    if (dm16 != nullptr && !v2_d) {
+        basalt::log::error("basalt", "prefill fused experts (native): FP16 rows need the v2 down kernel (type %d)", g.d_type);
+        std::exit(1);
+    }
     if (v2_d) {
         const unsigned gr = (unsigned) std::min<int64_t>(tiles * (g.n_embd / V2_WR), (int64_t) d.sms * occ2);
         switch (g.d_type) {
-            case T_Q2_0: launch_v2<T_Q2_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
-            case T_Q4_K: launch_v2<T_Q4_K, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
-            case T_Q8_0: launch_v2<T_Q8_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
-            default: launch_v2<T_IQ4_NL, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_Q2_0: launch_v2<T_Q2_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s, dm16); break;
+            case T_Q4_K: launch_v2<T_Q4_K, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s, dm16); break;
+            case T_Q8_0: launch_v2<T_Q8_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s, dm16); break;
+            default: launch_v2<T_IQ4_NL, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s, dm16); break;
         }
     } else if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);

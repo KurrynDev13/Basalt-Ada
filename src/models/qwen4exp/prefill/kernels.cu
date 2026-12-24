@@ -123,11 +123,11 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
         default: prefill_flash::gr_up_mix_q(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
     }
 }
-void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb, bool xn_f16) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb); break;
-        case kA3bShape: prefill_a3b::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb); break;
-        default: prefill_flash::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
+        case kMoeShape: prefill_moe::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb, xn_f16); break;
+        case kA3bShape: prefill_a3b::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb, xn_f16); break;
+        default: prefill_flash::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb, xn_f16);
     }
 }
 // the FP8 forms: the 2048-wide shape's (its packs' hc_fp8 section)
@@ -203,6 +203,20 @@ void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t*
         case kMoeShape: prefill_moe::gr_silu(lo, lo16, T, stream, lo16_lo); break;
         case kA3bShape: prefill_a3b::gr_silu(lo, lo16, T, stream, lo16_lo); break;
         default: prefill_flash::gr_silu(lo, lo16, T, stream, lo16_lo);
+    }
+}
+void gr_silu_f16(const float* lo, uint16_t* lo16, int64_t T, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::gr_silu_f16(lo, lo16, T, stream); break;
+        case kA3bShape: prefill_a3b::gr_silu_f16(lo, lo16, T, stream); break;
+        default: prefill_flash::gr_silu_f16(lo, lo16, T, stream);
+    }
+}
+void gr_up_mix_f16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::gr_up_mix_f16(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream); break;
+        case kA3bShape: prefill_a3b::gr_up_mix_f16(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream); break;
+        default: prefill_flash::gr_up_mix_f16(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
     }
 }
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
@@ -320,11 +334,11 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
         default: prefill_flash::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream);
     }
 }
-void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream) {
+void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream, bool f16) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream); break;
-        case kA3bShape: prefill_a3b::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream); break;
-        default: prefill_flash::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream);
+        case kMoeShape: prefill_moe::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream, f16); break;
+        case kA3bShape: prefill_a3b::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream, f16); break;
+        default: prefill_flash::moe_combine16(Dm, slot, w, shared, sg, bo, T, k, stream, f16);
     }
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {

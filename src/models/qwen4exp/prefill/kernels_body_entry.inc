@@ -111,20 +111,22 @@ void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, co
 }
 template <bool F8>
 void hc_read_t(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-               uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+               uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb, bool xn_f16 = false) {
     if (T <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
-    if (cb != nullptr)
-        hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
+    if (cb != nullptr && cb->f16)
+        hc_read_kernel<true, true, F8, true><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb, xn_f16);
+    else if (cb != nullptr)
+        hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb, xn_f16);
     else if (bo != nullptr)
-        hc_read_kernel<true, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<true, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{}, xn_f16);
     else
-        hc_read_kernel<false, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<false, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{}, xn_f16);
     check("hc_read");
 }
 void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
-    hc_read_t<false>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
+             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb, bool xn_f16) {
+    hc_read_t<false>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb, xn_f16);
 }
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps,
                 float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
@@ -133,6 +135,17 @@ void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR);
     check("gr_silu");
+}
+void gr_silu_f16(const float* lo, uint16_t* lo16, int64_t T, void* stream) {
+    gr_silu_f16_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, T * LR);
+    check("gr_silu_f16");
+}
+void gr_up_mix_f16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
+                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+    if (T <= 0) return;
+    const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
+    gr_up_mix_f16_kernel<<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    check("gr_up_mix_f16");
 }
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h, uint16_t* mixed16_lo) {
@@ -282,10 +295,14 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
     check("moe_combine");
 }
 void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
-                   int64_t T, int64_t k, void* stream) {
-    switch (k) {
-        case 10: moe_combine16_kernel<10><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
-        case 8: moe_combine16_kernel<8><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+                   int64_t T, int64_t k, void* stream, bool f16) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const unsigned grid = blocks_for(T * N);
+    switch (k * 2 + (f16 ? 1 : 0)) {
+        case 21: moe_combine16_kernel<10, true><<<grid, 256, 0, s>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 20: moe_combine16_kernel<10, false><<<grid, 256, 0, s>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 17: moe_combine16_kernel<8, true><<<grid, 256, 0, s>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 16: moe_combine16_kernel<8, false><<<grid, 256, 0, s>>>(Dm, slot, w, shared, sg, bo, T); break;
         default: basalt::log::error("basalt", "moe_combine16: %lld picks", (long long) k); std::exit(1);
     }
     check("moe_combine16");

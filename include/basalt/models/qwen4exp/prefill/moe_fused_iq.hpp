@@ -38,9 +38,10 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 
 /// experts() for native blobs: b.blob[e - e0] is the native blob of expert e (gate at 0, up at g.up_off, down at
 /// g.down_off; 16-byte aligned and 16-byte-multiple size for v2 cp.async, 2-byte aligned for v1).  `xa` from
-/// quantize_act_native; H in `ha` (act_bytes(n, g.n_ff)); down into `dm` at the rows of `group`.
+/// quantize_act_native; H in `ha` (act_bytes(n, g.n_ff)); down into `dm` at the rows of `group`, or
+/// with dm16 (only a layer whose down format the v2 kernels take: native_rows16) its rows as FP16.
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream);
+                    const int32_t* src, void* ha, float* dm, void* stream, uint16_t* dm16 = nullptr);
 
 /// experts_native() runs gate/up (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q8_0, one format for gate and
 /// up) and down (Q2_0, IQ4_NL, Q4_K, Q8_0) on the v2 kernels (raw weight bytes by cp.async, decoded straight into the
@@ -50,6 +51,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 void native_v2_override(int mode);
 /// v2 is wanted (the default or the override) and its kernels run on the current device.
 bool native_v2_ready();
+/// Whether experts_native can write a layer's down rows as FP16: v2 runs here and takes the format.
+bool native_rows16(int d_type);
 /// Whether the v2 kernels take this layer's gate/up or its down at `n_embd` x `n_ff` (up_type -1: the gate's format).
 bool native_v2_covers(int gu_type, int d_type, int up_type = -1, int n_embd = 2560, int n_ff = 640);
 

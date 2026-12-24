@@ -21,7 +21,7 @@ template <class T> T* dev(size_t n) {
     if (cudaMalloc((void**) &p, n * sizeof(T)) != cudaSuccess) { std::printf("out of device memory\n"); std::exit(1); }
     return p;
 }
-uint16_t h(float f) { return __half_as_ushort(__float2half_rn(f)); }
+uint16_t h(float f) { return __half_as_ushort(__float2half_rn(std::fmin(std::fmax(f, -60000.0f), 60000.0f))); }   // finite
 float f(uint16_t v) { return __half2float(__ushort_as_half(v)); }
 
 struct Err { double rms = 0, max = 0; };
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
     ok = accuracy(257, 126, 2560, 40, "outlier columns") && ok;
     ok = accuracy(64, 128, 2560, 30000, "past FP16's range") && ok;
     if (argc > 1 && !std::strcmp(argv[1], "--bench"))
-        for (int T : {512, 2048, 4096, 16384}) { bench(T, 10240, 2560); bench(T, 6144, 2560); bench(T, 2560, 6144); }
+        for (int T : {64, 256, 512, 1024, 2048, 4096, 16384}) { bench(T, 10240, 2560); bench(T, 6144, 2560); bench(T, 2560, 6144); }
     std::printf(ok ? "f16_gemm_test: PASSED\n" : "f16_gemm_test: FAILED\n");
     return ok ? 0 : 1;
 }
