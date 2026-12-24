@@ -68,6 +68,10 @@ void native_fmt_gateless(NativeFmt& f, float cap);
 /// or the widest `act_bytes` of the layout's layers when that is more (EXL3), rounded up to 64.  Valid once the layout is loaded.
 size_t native_act_stride();
 
+/// n FP16 values (a multiple of 8) as FP32.
+void f16_to_f32(const uint16_t* x, float* dst, int64_t n);
+/// n FP32 values (a multiple of 8) as FP16, held to its finite range; dst may be x.
+void f32_to_f16(const float* x, uint16_t* dst, int64_t n);
 /// x (n_embd floats) -> the gate/up activation (act_bytes).
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes; zeros past n_ff up to n_ffk).

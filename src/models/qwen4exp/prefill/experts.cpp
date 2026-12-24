@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "basalt/models/qwen4exp/prefill/stage_prof.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -28,16 +29,25 @@ bool Prefill::Run::Chunk::Experts::execute() {
             return false;
         }
     }
+    pmark("moe_experts", m.cs);
     return finish();
 }
 
 bool Prefill::Run::Chunk::Experts::Group::execute() {
     if (!group()) return false;
     if (!cpu_start()) return false;
-    if (!prepare_products()) return false;
-    if (!peer_experts()) return false;   // enqueue the peer's share before the primary's own experts
-    if (!start_staging()) return false;
-    return walk();
+    pmark("moe_group", m.cs);   // the routing's way to the host and back: the GPU waits
+    if (!routed_l) {
+        if (!prepare_products()) return false;
+        if (!peer_experts()) return false;   // enqueue the peer's share before the primary's own experts
+        if (!start_staging()) return false;
+    }
+    StageProf::get().span("expert copies", m.copy, true);
+    const auto t0 = Clock::now();
+    const bool ok = routed_l ? routed_walk() : walk();
+    walk_ms = ms_since(t0);
+    StageProf::get().span("expert copies", m.copy, false);
+    return ok;
 }
 
 // one expert's products from its blob on the device; `slot` (a ring slot, or -1 for a resident

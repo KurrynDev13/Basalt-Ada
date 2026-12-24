@@ -11,21 +11,26 @@ using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::finish() {
     if (cpu_fut.valid()) {   // CPU share: its rows into Dm's tail
-        const bool ready = cpu_fut.get();
-        if (!ready || cudaMemcpyAsync(m.Dm + (size_t) (T * K - rows_cpu) * N, m.cpu_rows,
-                                      (size_t) rows_cpu * N * sizeof(float), cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+        if (!cpu_fut.get()) {
             if (peer_now) {
                 std::string jerr;
                 (void) ppc->share->join(m.cs, jerr);
                 peer_now = false;
             }
-            err = ready ? "prefill: cannot submit CPU expert results" : "prefill: reading CPU expert inputs failed";
+            err = "prefill: reading CPU expert inputs failed";
             return false;
         }
+        const size_t at = (size_t) (T * K - rows_cpu) * N, vals = (size_t) rows_cpu * N;
+        // By a kernel, not a copy: a copy on this stream shares the driver's queue to the card with the copies ahead that
+        // follow, and the stream's next kernel then waits for all of them (33 experts: 2.4 ms a layer on Windows).
+        if (rows16_l) copy_f32_wide(reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(m.Dm) + at), m.cpu_rows, (int64_t) (vals / 2), m.cs);
+        else copy_f32_wide(m.Dm + at, m.cpu_rows, (int64_t) vals, m.cs);
+        pmark("moe_cpu_rows", m.cs);
         owner.stats_.experts_cpu += n_cpu;
         if (StageProf::on())
-            basalt::log::info("prefill prof", "layer %lld: CPU %lld of %lld experts, %zu jobs, %lld rows, %.2f ms", (long long) l,
-                              (long long) n_cpu, (long long) n_stream, m.cpu_jobs.size(), (long long) rows_cpu, cpu_ms);
+            basalt::log::info("prefill prof", "layer %lld: CPU %lld of %lld experts, %zu jobs, %lld rows, %.2f ms (inputs in %.2f, rounded %.2f); %lld copied ahead and used; launched in %.2f ms",
+                              (long long) l, (long long) n_cpu, (long long) n_stream, m.cpu_jobs.size(), (long long) rows_cpu, cpu_ms[2],
+                              cpu_ms[0], cpu_ms[1], (long long) n_ahead, walk_ms);
         owner.stats_.cpu_share = m.cpu_share_now;
     }
     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm

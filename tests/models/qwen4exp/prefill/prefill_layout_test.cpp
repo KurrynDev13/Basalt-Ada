@@ -7,7 +7,8 @@
 // dense projection;
 // `layout_fits` also fails when the hc read that sums the MoE combine writes over the combine's inputs.  The expert
 // layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a tail: the FP4 path), mixed
-// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a
+// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1), iq (i-quant layers the fused kernels take: on one card no chunk has
+// MMQ's buffers) and q2 (no native layout).  Needs a
 // CUDA device for the MMQ plan (exit 77 without).
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -28,7 +29,7 @@ namespace {
 namespace cpu = basalt::kernels::cpu;
 using basalt::prefill::Prefill;
 
-constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7;
+constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq2Xs = 17, kIq3S = 21, kIq4Nl = 20, kQ20 = 42;
 
 bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
     if (mode == "q2") return true;   // no layout: the IQ and Q2_0 packs'
@@ -39,6 +40,7 @@ bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
         int gt = kNvfp4, dt = kNvfp4;
         if (mode == "kquant") { gt = kQ4K; dt = kQ51; }
         if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
+        if (mode == "iq") { gt = l % 2 == 1 ? kIq3S : kIq2Xs; dt = l % 3 == 1 ? kIq4Nl : kQ20; }
         cpu::NativeFmt f;
         if (!cpu::native_fmt(gt, dt, 2560, 640, f, err)) return false;
         t << l << ' ' << gt << ' ' << dt << ' ' << off << ' ' << f.bytes << '\n';
@@ -74,7 +76,9 @@ int main(int argc, char** argv) {
         qs.kv_int8 = true;
         qs.n_pages = 1024;
         ss.qsa_states = &qs;
+        for (bool one_card : {false, true})   // (one card: a pack the fused kernels take whole needs no MMQ buffers)
         for (int64_t stream_min : {int64_t{1024}, int64_t{6144}}) {
+            Prefill::set_one_card(one_card);
             Prefill::set_stream_all_min(stream_min);
             for (int ring : {9, 40, 256, 384}) {
                 Prefill::set_ring_depth(ring);
@@ -89,6 +93,8 @@ int main(int argc, char** argv) {
                     }
                     prev_need = need;
                     for (bool tp : {false, true}) for (bool src : {true, false}) {
+                        // bytes_needed counts a streamed chunk's fused buffers, which need a source; MMQ's are larger
+                        if (mode == "iq" && !src && !one_card) continue;
                         uint64_t used = 0, cap = 0;
                         const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap, tp);
                         ++cases;
@@ -103,6 +109,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        Prefill::set_one_card(false);
         if (mode == "nvfp4") {
             Prefill::set_ring_depth(384);
             Prefill::set_stream_all_min(1024);

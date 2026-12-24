@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/models/qwen4exp/prefill/stage_prof.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -22,6 +23,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
                     err, i8::Epilogue::StoreBF16, m.mixed_bf))
         return false;
+    pmark("gdn_qkv", m.cs);
     if (wa->i8 == nullptr && wb->i8 == nullptr && wa->kind == core::WeightKind::Bf16InF32 &&
         wb->kind == core::WeightKind::Bf16InF32 && wa->data && wb->data) {
         // alpha and beta over the same rows: one launch reads them once
@@ -33,6 +35,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
     }
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
+    pmark("gdn_ab_gates", m.cs);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     const int64_t K = HV * g.ssm_state_size;
     if (!g.native_dense) {
@@ -50,6 +53,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
                             i8::plane_scales(plane, T, K));
+        pmark("gdn_recur", m.cs);
         if (m.tp_sync != nullptr) basalt::kernels::gdn_row_amax_hook(nullptr);
         if (!defer_output(wo) && !dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi(), nullptr))
             return false;

@@ -48,10 +48,12 @@ inline int64_t MAXBLOB() { return (int64_t) basalt::kernels::cpu::expert_layout(
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is
 // copied into again only once the group that read it has run
 constexpr int STAGE = 32;
-// Such a chunk also holds, per layer parity, slots for the next layer's experts copied ahead of its routing, after the
-// STAGE slots: about as many as the link moves while a layer's attention half runs, which grows with the chunk.
-constexpr int kAheadSlots = 64;
-inline int ahead_slots(size_t T) { return (int) std::min<size_t>(kAheadSlots, T / 32); }
+// Such a chunk also holds slots for the next layer's experts copied ahead of its routing, after the STAGE slots: about as
+// many as the link moves while a layer's attention half runs, which grows with the chunk (RTX 4090, PCIe 4.0 x16: 26 at
+// 549 tokens, 95 at 4191, 175 at 8353).  One set for all layers: a layer's copies go out once the layer before has run its
+// experts.
+constexpr int kAheadSlots = 256;
+inline int ahead_slots(size_t T) { return (int) std::min<size_t>(kAheadSlots, 12 + T / 48); }
 // From the chunk size stream_all_min() on, every non-resident expert of every layer streams in a fixed order through a
 // ring_slots()-slot ring (nearly every expert is routed at such a chunk), so the copy engine keeps working through the
 // attention halves instead of waiting for each layer's routing.
@@ -59,6 +61,7 @@ constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_s
 // The chunk size from which every expert streams: below it only the routed experts are staged.  Staging every
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;
+extern bool g_one_card;                 // no peer card and no layer split (Prefill::set_one_card)
 inline int64_t stream_all_min() { return g_stream_all_min; }
 // The streamed ring's slots (one whole expert blob each, the same for every pack).  g_ring_depth caps the depth the
 // next layout is laid out with (a prompt read beside decoding slots lends fewer cache slots with a shallower ring).
@@ -72,7 +75,7 @@ extern int g_ring_depth;
 bool fused_ring();
 // (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
 inline int ring_slots(size_t T) {
-    if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
+    if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + ahead_slots(T));
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
     return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
 }

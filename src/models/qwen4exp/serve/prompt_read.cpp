@@ -7,6 +7,7 @@
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
 #include "tp_prompt_coord.hpp"
+#include "basalt/models/qwen4exp/prefill/stage_prof.hpp"
 
 #include <system_error>
 
@@ -622,7 +623,11 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
     };
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
+    const auto t0 = Clock::now();
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
+    if (basalt::prefill::StageProf::on())
+        basalt::log::info("prefill prof", "lending the slots took %.1f ms", std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    const auto t1 = Clock::now();
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
@@ -634,6 +639,8 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         }
     }
     head.on_chunk = nullptr;
+    if (basalt::prefill::StageProf::on())
+        basalt::log::info("prefill prof", "reading took %.1f ms", std::chrono::duration<double, std::milli>(Clock::now() - t1).count());
     return ok;
 }
 
@@ -748,7 +755,10 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
             }
         }
     }
+    const auto t0 = Clock::now();
     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
+    if (basalt::prefill::StageProf::on())
+        basalt::log::info("prefill prof", "giving the slots back took %.1f ms", std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
     if (release_own && !rt_.keep_own_)

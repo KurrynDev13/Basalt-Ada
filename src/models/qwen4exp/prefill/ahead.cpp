@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/stage_prof.hpp"
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -48,17 +49,25 @@ bool Prefill::Run::Chunk::copy_ahead(int64_t L) {
         err = "prefill: cannot order expert copies ahead";
         return false;
     }
-    int k = 0;
+    int k = 0, waited = -1;
+    StageProf::get().span("ahead copies", m.copy, true);
     for (size_t i = 0; i < want.size() && k < ahead_n; ++i) {
         const int32_t e = want[i].second;
         const uint8_t* bl = m.src->blob(L, e);
         if (bl == nullptr) continue;
-        const int sl = STAGE + b * ahead_n + k++;
+        const int sl = STAGE + k++;
+        // one wait orders the copy stream behind every slot released with the same event
+        if (m.stage_live[sl]) {
+            if (m.used_of[sl] == waited) m.stage_live[sl] = false;
+            else waited = m.used_of[sl];
+        }
         if (!stage(sl, {(int32_t) L, e, bl, -1, nullptr}, (size_t) lay0.blob_size(L, e), false, err)) return false;
         slot_of[(size_t) e] = sl;
+        m.ahead_last[b] = sl;
         ++owner.stats_.experts_streamed;
         ++owner.stats_.experts_dma;
     }
+    StageProf::get().span("ahead copies", m.copy, false);
     return true;
 }
 

@@ -3,6 +3,7 @@
 #include "state.hpp"
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -59,7 +60,10 @@ void Prefill::release() {
     for (cudaEvent_t* ep : {&impl_->stage_available, &impl_->stage_append_done, &impl_->history_done})
         if (*ep) { cudaEventDestroy(*ep); *ep = nullptr; }
     if (impl_->grp_host) { cudaFreeHost(impl_->grp_host); impl_->grp_host = impl_->grp_dev = nullptr; }
-    if (impl_->cpu_rows) { cudaFreeHost(impl_->cpu_rows); impl_->cpu_rows = nullptr; impl_->cpu_rows_n = 0; }
+    if (impl_->cpu_rows) { cudaFreeHost(impl_->cpu_rows); impl_->cpu_rows = nullptr; impl_->cpu_rows_b = 0; }
+    if (impl_->cpu_x) { cudaFreeHost(impl_->cpu_x); impl_->cpu_x = nullptr; impl_->cpu_x_b = 0; }
+    if (impl_->cpu_ids) { cudaFreeHost(impl_->cpu_ids); impl_->cpu_ids = nullptr; impl_->cpu_ids_b = 0; }
+    if (impl_->cpu_ev_x) { cudaEventDestroy(impl_->cpu_ev_x); impl_->cpu_ev_x = nullptr; }
     if (impl_->cpu_s) { cudaStreamDestroy(impl_->cpu_s); impl_->cpu_s = nullptr; }
     if (impl_->ahead_ev) { cudaEventDestroy(impl_->ahead_ev); impl_->ahead_ev = nullptr; }
     if (impl_->guess_host) { cudaFreeHost(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
@@ -138,7 +142,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.steps_host.resize(T * basalt::kernels::kStepCount);
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
     {
-        const size_t need = 3 * T * K + (size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2));
+        // (the routed chunks' grouping tables or MMQ's bounds, after the three lists)
+        const size_t need = 3 * T * K + std::max((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)),
+                                                 g.dense() ? 0 : fused::group_bytes((int64_t) (T * K), (int) m.g->n_expert) / 4 + 4);
         if (m.grp_n < need) {
             if (m.grp_host) cudaFreeHost(m.grp_host);
             m.grp_host = m.grp_dev = nullptr;
@@ -153,6 +159,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             } else {                              // the copies, as before
                 if (h) cudaFreeHost(h);
                 cudaGetLastError();
+                if (routed_layers()) ok = false;   // (its layout holds no buffers for the path without them)
             }
         }
     }

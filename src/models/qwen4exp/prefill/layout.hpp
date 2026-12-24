@@ -110,6 +110,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = 
 bool fused_layout(size_t T, bool src);
 bool fp4_fused_layout(size_t T, bool src);
 bool rows16_layout(size_t T, bool src);
+bool routed_layers();
 bool fp4_pack();
 size_t fp4_x_bytes(size_t tokens, int64_t ne);
 size_t fp4_h_bytes(size_t rows);

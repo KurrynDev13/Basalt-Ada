@@ -12,7 +12,6 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
-#include "basalt/prefill/cpu_rows.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
@@ -122,16 +121,20 @@ struct Prefill::Impl {
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
     // The pinned inputs are free for CPU results once every selected row has been quantized.
+    void* cpu_x = nullptr;                                   // the rows its experts read, FP16 (FP32 beside a drafter's taps)
     float* cpu_rows = nullptr;
-    size_t cpu_rows_n = 0;
-    CpuInputRows cpu_inputs;
+    int32_t* cpu_ids = nullptr;                              // their tokens, read by the kernel that fetches them
+    size_t cpu_x_b = 0, cpu_rows_b = 0, cpu_ids_b = 0;       // bytes
+    int ahead_last[2] = {0, 0};                              // the slot of the last copy ahead, by layer parity
+    std::vector<int32_t> cpu_slot;                           // token -> its place among them
     std::vector<uint8_t> cpu_nact;
     std::vector<kernels::cpu::ActQ> cpu_actq;
     std::vector<kernels::cpu::ExpertJobMulti> cpu_jobs;
     cudaStream_t cpu_s = nullptr;
+    cudaEvent_t cpu_ev_x = nullptr;
     // The share of the streamed experts the CPU computes. Fixed, not timing-driven: the CPU and the GPU round
     // differently, so a share that moved with timing would change the output from run to run.
-    double cpu_share_now = 0.6;
+    double cpu_share_now = 0.65;
     // The grouping tables in mapped pinned memory, [ids | slot | src] of T_max * K each, then the MMQ bounds: kernels
     // read and write them in place.  A cudaMemcpyAsync of them queues behind the expert blobs the copy stream already
     // holds (up to `ring` of them), and the GPU idles meanwhile.

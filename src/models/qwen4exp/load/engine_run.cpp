@@ -283,6 +283,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::prefill::Prefill::set_stream_all_min(tensor_mode ? 1024
                                                              : (o.peer_device >= 1 || split_mode ? basalt::prefill::Prefill::kStreamAllMinPeer
                                                                                                  : basalt::prefill::Prefill::kStreamAllMinDefault));
+    basalt::prefill::Prefill::set_one_card(o.peer_device < 1 && !split_mode);
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
         return 2;
@@ -573,8 +574,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     // one card: the chunk size from which every expert streams follows the probed link (a second card keeps its own)
     if (!(o.peer_device >= 1 || split_mode || tensor_mode) && main_link_gbps > 0.0) {
-        const int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
-                                                    basalt::prefill::Prefill::kStreamAllMinCap);
+        const int64_t base = basalt::prefill::Prefill::fused_short_chunks() ? basalt::prefill::Prefill::kStreamAllMinFused
+                                                                            : basalt::prefill::Prefill::kStreamAllMinDefault;
+        int64_t sam = stream_all_min_for_gbps(main_link_gbps, base, basalt::prefill::Prefill::kStreamAllMinCap);
+        sam = (int64_t) basalt::core::exp_flag("prefill_stream_min", (double) sam);   // --exp prefill_stream_min=TOKENS
         basalt::prefill::Prefill::set_stream_all_min(sam);
         if (sam != basalt::prefill::Prefill::kStreamAllMinDefault)
             basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",

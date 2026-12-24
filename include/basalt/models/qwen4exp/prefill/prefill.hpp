@@ -166,10 +166,19 @@ public:
     /// keep the peer's share.
     static constexpr int64_t kStreamAllMinDefault = 2048;
     static constexpr int64_t kStreamAllMinPeer = 6144;
+    /// ... and on one card whose shorter chunks run on the fused kernels too (`fused_short_chunks`): they keep the CPU's share
+    /// and copy ahead of the routing, so they stay ahead for longer (RTX 4090 on PCIe 4.0 x16, 26.8 GB/s: 8K tokens in 1.08 s
+    /// against 1.22, 12K the same, 16K in 1.94 against 1.83).
+    static constexpr int64_t kStreamAllMinFused = 6144;
     /// One card on a slow link raises the size with the link's time per pass (load/helpers' stream_all_min_for_gbps),
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
+    /// No peer card and no layer split: the chunks below stream_all_min() may run without MMQ, whose buffers a peer's share
+    /// needs.  Before init, like the size above.
+    static void set_one_card(bool on);
+    /// Whether those chunks do: one card, and a pack whose every layer the fused kernels take.  Once the expert layout is known.
+    static bool fused_short_chunks();
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.

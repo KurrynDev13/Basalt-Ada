@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/models/qwen4exp/prefill/stage_prof.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -169,6 +170,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
+    pmark("qsa_qkv", m.cs);
     // KV streaming: this layer's cells [0, p0) come in from the host copy (or disk backing) to the staging pool
     // (overlapped on history_copy during the preceding GDN layers or sparsely after selection on deep
     // continuations), and the chunk's cells go to the staging pool, VRAM resident slots, and either disk backing or
@@ -323,6 +325,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
               std::to_string(st.max_cells) + "): " + e.what();
         return false;
     }
+    pmark("qsa_kv_index", m.cs);
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
     // qsa_block_topk returns the cells it returns from the 3xTF32 row.  Its scratch is m.attn, which the attention below
     // writes and nothing reads before; the key norms are this layer's and chunk's (the appends above are complete).
@@ -417,6 +420,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
+    pmark("qsa_select", m.cs);
     // debugging aid: BASALT_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
     // comparison against another implementation's selected cells
     if (const char* dump = std::getenv("BASALT_QSA_DUMP")) {

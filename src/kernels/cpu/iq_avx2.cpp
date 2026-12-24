@@ -29,6 +29,18 @@ namespace basalt::kernels::cpu {
 // ggml's quantize_row_q8_K, bit for bit: the signed value of the first element of largest magnitude fixes the
 // scale, codes are rounded to nearest-even (ggml's magic-number rounding) and capped at 127, and each 16 codes
 // are summed.  An all-zero block writes d = 0 and zero codes and sums.
+void f16_to_f32_avx2(const uint16_t* x, float* dst, int64_t k) {
+    for (int64_t i = 0; i < k; i += 8) _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*) (x + i))));
+}
+
+void f32_to_f16_avx2(const float* x, uint16_t* dst, int64_t k) {
+    const __m256 hi = _mm256_set1_ps(65504.0f), lo = _mm256_set1_ps(-65504.0f);
+    for (int64_t i = 0; i < k; i += 8) {   // (min and max give their second operand for a NaN: it stays one)
+        const __m256 v = _mm256_max_ps(lo, _mm256_min_ps(hi, _mm256_loadu_ps(x + i)));
+        _mm_storeu_si128((__m128i*) (dst + i), _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    }
+}
+
 void quantize_q8_K_avx2(const float* x, void* dst, int64_t k) {
     block_q8_K* y = (block_q8_K*) dst;
     const int64_t nb = k / QK_K;

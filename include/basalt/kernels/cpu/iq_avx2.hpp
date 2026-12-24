@@ -12,6 +12,10 @@ namespace basalt::kernels::cpu {
 
 /// ggml's quantize_row_q8_K for k floats (a multiple of 256), bit for bit.
 void quantize_q8_K_avx2(const float* x, void* dst, int64_t k);
+/// k FP16 values (a multiple of 8) as FP32.
+void f16_to_f32_avx2(const uint16_t* x, float* dst, int64_t k);
+/// k FP32 values (a multiple of 8) as FP16, rounded to nearest and held to its finite range; dst may be x.
+void f32_to_f16_avx2(const float* x, uint16_t* dst, int64_t k);
 bool iq256_supported(int ggml_type) noexcept;
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.
 void iq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,

@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/prefill/stage_prof.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "run.hpp"
@@ -72,8 +73,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
     }
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
+    pmark("other", m.cs);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    pmark("ple", m.cs);
     const auto& la = basalt::kernels::loop_adapter();
     const bool looped = la.loaded();
     const basalt::kernels::LoopStep* lstep = looped ? &la.step(cur_step) : nullptr;
@@ -126,6 +129,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
         }
         normed = false;
+        pmark("hc_read", m.cs);
         const bool ready = mixed_ready;   // the sliced all-reduce before this half ran its down product and up-mix
         mixed_ready = false;
         if (ready) {
@@ -156,6 +160,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
             m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
         }
+        pmark("hc_down", m.cs);
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
@@ -184,6 +189,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
                         (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
+        pmark("hc_up_mix", m.cs);
         if (tap >= 0 && (!looped || lstep->is_final_pass)) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             if (owner.df_tap_hc_mean_)
@@ -202,6 +208,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         } else {
             if (!moe(l, v)) return false;
         }
+        pmark(half == 1 ? "moe_tail" : core::is_qsa_layer(g, l) ? "qsa_oproj" : "gdn_oproj", m.cs);
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
         const int64_t nl = half == 0 ? l : l + 1;
@@ -336,6 +343,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
                         m.comb.Dm != nullptr ? &m.comb : nullptr);
             normed = true;
+            pmark("hc_wr_read", m.cs);
         } else {
             if (m.comb.Dm != nullptr)
                 moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs, m.comb.f16);

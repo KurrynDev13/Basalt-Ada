@@ -43,6 +43,8 @@ bool kq256_supported(int) noexcept { return false; }
 // ---- the kernels: never reached ----
 void quantize_q8_K_avx512(const float*, void*, int64_t) { absent("quantize_q8_K_avx512"); }
 void quantize_q8_K_avx2(const float*, void*, int64_t) { absent("quantize_q8_K_avx2"); }
+void f16_to_f32_avx2(const uint16_t*, float*, int64_t) { absent("f16_to_f32_avx2"); }
+void f32_to_f16_avx2(const float*, uint16_t*, int64_t) { absent("f32_to_f16_avx2"); }
 
 void iq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq512_gu_rows");

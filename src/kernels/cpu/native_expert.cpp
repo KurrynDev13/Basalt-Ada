@@ -2,6 +2,7 @@
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "sectors/planes.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -350,6 +351,22 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 }
 
 }  // namespace
+
+void f16_to_f32(const uint16_t* x, float* dst, int64_t n) {
+    if constexpr (platform::kArm64) {
+        for (int64_t i = 0; i < n; ++i) dst[i] = f32_from_f16(x[i]);
+        return;
+    }
+    f16_to_f32_avx2(x, dst, n);   // the engine runs on AVX2 CPUs at least
+}
+
+void f32_to_f16(const float* x, uint16_t* dst, int64_t n) {
+    if constexpr (platform::kArm64) {
+        for (int64_t i = 0; i < n; ++i) dst[i] = f16_from_f32(std::isnan(x[i]) ? x[i] : std::min(std::max(x[i], -65504.f), 65504.f));
+        return;
+    }
+    f32_to_f16_avx2(x, dst, n);
+}
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels

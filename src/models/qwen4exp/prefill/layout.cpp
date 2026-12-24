@@ -42,6 +42,7 @@ using namespace detail;
 
 namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
+bool g_one_card = false;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
@@ -280,19 +281,27 @@ size_t group_rows_cap(size_t T) {
 }
 // A streamed chunk of a pack whose every layer's down runs on the fused v2 kernels keeps the experts' rows as FP16: half of
 // the largest prompt buffer, so a chunk borrows fewer cache slots, and half its traffic.  --exp moe_rows16=0: FP32 rows.
-bool rows16_layout(size_t T, bool src) {
+static bool rows16_pack() {
     static const bool all = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         if (basalt::core::exp_flag("moe_rows16", 1) == 0 || !lay.native || !fused_ring()) return false;
-        for (const auto& f : lay.fmt)
-            if (!fused::native_rows16(f.d_type)) return false;
-        return !lay.fmt.empty();
+        for (size_t l = 0; l < lay.fmt.size(); ++l)
+            if (lay.has_per_expert((int64_t) l) || !fused::native_rows16(lay.fmt[l].d_type)) return false;
+        return !lay.fmt.empty() && N == 2560 && FF == 640;
     }();
-    return all && fused_layout(T, src) && (K == 8 || K == 10);
+    return all && (K == 8 || K == 10);
+}
+bool rows16_layout(size_t T, bool src) { return rows16_pack() && fused_layout(T, src); }
+// One card and such a pack: the chunks below stream_all_min() run the fused kernels too (expert_routed.cpp), with FP16
+// rows, so no chunk needs MMQ's buffers.  A peer card's share is MMQ's.  --exp routed_fused=0: MMQ.
+bool routed_layers() {
+    static const bool on = basalt::core::exp_flag("routed_fused", 1) != 0;
+    return on && g_one_card && rows16_pack();
 }
 // The floats of Dm, the down products' rows.  The flat FP4 path's TMA down writes BF16 slot rows (T * K of N) and the
 // slots' assignment table after them (expert_fp4.cpp); a chunk below the streamed walk's size runs MMQ's FP32 rows.
 size_t dm_floats(size_t T, bool fp4_fused) {
+    if (!fp4_fused && routed_layers()) return (T * K * N + 1) / 2;
     // FP16 rows for a streamed chunk; the last, shorter chunk of a prompt still runs MMQ's FP32 rows
     if (!fp4_fused && rows16_layout(T, true))
         return std::max((T * K * N + 1) / 2, (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1) * K * N);
@@ -317,7 +326,7 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         const size_t hq = std::max({mmq::q8_bytes((int64_t) (qt * K), FF), fp4_h_bytes(gr), hq_fused});
         return {gu_f, h_f, xq, hq};
     }
-    if (!fused) {
+    if (!fused && !routed_layers()) {
         // MMQ's int8 planes are only needed for rows a chunk below FP4_MIN_TOKENS runs; the FP4 planes cover the rest
         const size_t qt = fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS ? (size_t) (FP4_MIN_TOKENS - 1) : T;
         const size_t gr = group_rows_cap(T);
@@ -325,7 +334,7 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         if (fp4_pack()) { xq = std::max(xq, fp4_x_bytes(T, n_expert)); hq = std::max(hq, fp4_h_bytes(gr)); }
         return {gr * 2 * FF, gr * FF, xq, hq};
     }
-    const size_t ts = (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
+    const size_t ts = routed_layers() ? 0 : (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
     return {std::max(ts * K * 2 * FF, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
             std::max(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
@@ -385,6 +394,9 @@ Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_e
     p.blk_gate = p.blk_off + (n_expert + 1);
     return p;
 }
+// The drafter's K/V of a chunk (draft_kv.cpp) runs in the region between the layers' uses, some 240 KB a row and at least 64
+// rows at once; with less it falls back to the drafter's own pass, a few tokens at a time.
+static uint64_t draft_floor_bytes(size_t T) { return routed_layers() ? std::min<uint64_t>(T, 256) * (256u << 10) : 0; }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     const MmqPlan& mp = mmq_plan();
     const MoeBufs mb = moe_bufs(T, n_expert, fused, fp4_fused);
@@ -475,7 +487,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
             m.sel_batch *= 2;
-        const uint64_t region = std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, m.qsa_bf16));
+        const uint64_t region = std::max({others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, m.qsa_bf16), draft_floor_bytes(T)});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
@@ -627,6 +639,8 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 }
 
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+void Prefill::set_one_card(bool on) { g_one_card = on; }
+bool Prefill::fused_short_chunks() { return routed_layers(); }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
 void Prefill::set_link_gbps(double gbps) { impl_->link_gbps = gbps > 0.0 ? gbps : 0.0; }
@@ -665,7 +679,8 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
-                                       hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
+                                       hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true))),
+                                       draft_floor_bytes(T)}), ok);
     if (!tp || mmq_plan().fallback)
         for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {

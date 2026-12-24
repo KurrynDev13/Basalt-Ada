@@ -111,8 +111,10 @@ struct Prefill::Run::Chunk::Experts {
                            fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,
                                                    lay.fmt[(size_t) l].n_ff);
     const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
+    // a chunk below stream_all_min() on the same kernels (expert_routed.cpp)
+    const bool routed_l = use_mmq && !stream_all && m.tp_sync == nullptr && routed_layers();
     // the fused down rows as FP16 slot rows, summed by the layer's hc write
-    const bool rows16_l = fused_nat && !ppc && rows16_layout((size_t) m.T, m.src != nullptr);
+    const bool rows16_l = routed_l || (fused_nat && !ppc && m.tp_sync == nullptr && rows16_layout((size_t) m.T, m.src != nullptr));
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
@@ -122,15 +124,18 @@ struct Prefill::Run::Chunk::Experts {
     const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU results form the last rows_cpu rows of Dm.
+    double walk_ms = 0;                   // the host's time launching the GPU's experts
     std::vector<char> on_cpu;
+    double cpu_ms[3] = {};                // when its inputs were in, rounded, and its experts done (ms after it started)
     std::future<bool> cpu_fut;
-    int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0;
+    int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0, n_ahead = 0;
 };
 
 struct Prefill::Run::Chunk::Experts::Group {
     Group(Experts& experts) : experts(experts) {}
     bool execute();
     bool group();
+    bool cpu_buffers();
     void cpu_select();
     bool cpu_start();
     bool prepare_products();
@@ -148,6 +153,8 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
     const uint8_t* resident_blob(size_t j);
     bool walk();
+    void routed_order();
+    bool routed_walk();
     bool wait_issued(size_t k) { return experts.wait_issued(k); }
     void give_back(size_t upto) { experts.give_back(upto); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return experts.remote_blob(l,e); }
@@ -214,12 +221,17 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::mx8_l)& mx8_l = experts.mx8_l;
     decltype(Experts::fused_nat)& fused_nat = experts.fused_nat;
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
+    decltype(Experts::routed_l)& routed_l = experts.routed_l;
+    decltype(Experts::rows16_l)& rows16_l = experts.rows16_l;
     decltype(Experts::peer_now)& peer_now = experts.peer_now;
     decltype(Experts::on_cpu)& on_cpu = experts.on_cpu;
+    double (&cpu_ms)[3] = experts.cpu_ms;
+    decltype(Experts::walk_ms)& walk_ms = experts.walk_ms;
     decltype(Experts::cpu_fut)& cpu_fut = experts.cpu_fut;
     decltype(Experts::rows_cpu)& rows_cpu = experts.rows_cpu;
     decltype(Experts::n_cpu)& n_cpu = experts.n_cpu;
     decltype(Experts::n_stream)& n_stream = experts.n_stream;
+    decltype(Experts::n_ahead)& n_ahead = experts.n_ahead;
 
     const bool grp_mapped = m.grp_host != nullptr;
     int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
@@ -231,6 +243,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     std::vector<char> on_peer;
     int64_t rows_local = T * K, rows_peer = 0;
     std::vector<int32_t> order, order_peer;
+    size_t n_here = 0, n_late = 0;   // routed_order: the experts of `order` in the VRAM cache, then those copied ahead
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's
     const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;
     const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;

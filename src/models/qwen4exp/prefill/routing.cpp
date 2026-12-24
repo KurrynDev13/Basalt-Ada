@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "basalt/models/qwen4exp/prefill/stage_prof.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -52,6 +53,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     }
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
+    pmark("moe_router", m.cs);
     if (!publish_route(l)) return false;
     if (ahead_n > 0 && l + 1 < LE && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
         const core::LayerView vn(*m.wt, l + 1);
@@ -64,6 +66,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         }
     }
     if (!shared_expert(v, wgi, wsg, wsu, wsd, gate_with_router)) return false;
+    pmark("moe_shared", m.cs);
     Experts experts(*this, l);
     return experts.execute();
 }
@@ -77,8 +80,6 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         err = "prefill: cannot read expert IDs";
         return false;
     }
-    // Widen before the routing sync so both the CPU copy and the GPU products see the same FP32 rows.
-    if (cpu_maybe) m.mixed32(T, m.cs);
     // a stall here is the GPU (this layer's attention and router, or the previous layer's
     // work), not the host: the watchdog's report says so (only its text changes)
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
@@ -117,7 +118,9 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         rows_local = T * K - rows_peer;
     }
     cpu_select();
-    {
+    if (routed_l) {
+        routed_order();
+    } else {
         int32_t r = 0;
         for (int32_t e = 0; e < m.g->n_expert; ++e)
             if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
@@ -150,7 +153,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         }
     }
     // the experts, in id order: resident ones from VRAM, the others through the staging ring
-    for (int32_t e = 0; e < m.g->n_expert; ++e)
+    for (int32_t e = 0; e < m.g->n_expert && !routed_l; ++e)
         if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
             (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
     return true;

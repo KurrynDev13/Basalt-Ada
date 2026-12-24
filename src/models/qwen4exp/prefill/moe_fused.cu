@@ -402,6 +402,11 @@ size_t group_bytes(int64_t n, int n_expert) {   // + 64: moe_fused_iq.cu's v2 it
     return tiles_at(n_expert) + ((size_t) (n + kTileRows - 1) / kTileRows + (size_t) n_expert) * sizeof(int2) + 64;
 }
 
+HostTables host_tables(int32_t* at, int n_expert) {
+    const Tables t = tables(at, n_expert);
+    return {t.cnt, t.off, t.ts, (int32_t*) t.tiles};
+}
+
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
     if (rows <= 0) return;
     const int64_t nblk = rows * (cols / 64);
