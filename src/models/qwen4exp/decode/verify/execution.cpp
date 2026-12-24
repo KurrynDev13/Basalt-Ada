@@ -623,7 +623,6 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const bool ple_ok = ple_async_join(err);
     const bool dm_ok = dm_end(err);
     if (!ple_ok || !window_intact(err) || !dm_ok) return false;
-    if (!head_err.empty()) { err = head_err; return false; }
     if (tp_sync_ != nullptr && basalt::kernels::tp_sync_timed_out(*tp_sync_)) {
         err = "tensor mode: an all-reduce between the cards timed out in this window; the link resets before the next one";
         return false;

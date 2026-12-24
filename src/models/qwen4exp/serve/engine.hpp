@@ -323,6 +323,10 @@ private:
     float fast_decay{};
     bool peer_excl{};
     bool xq_across{};
+    int xq_pools = 0;                  // layers of one expert size share their slots: the sizes, and each layer's (0: not)
+    std::vector<int32_t> xq_pool_of;
+    int64_t xq_win_ = 0;               // the window count at the last round
+    std::vector<int32_t> ahead_res_;   // rank_ahead: the residency once the copies in flight have landed
     std::vector<XSwap> xq{};
     int xq_stage{};
     bool xq_saturated{};
