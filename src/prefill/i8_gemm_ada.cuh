@@ -155,9 +155,9 @@ Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilog
 }
 
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
-                    void*, size_t) {
+                    void*, size_t, const float* act_scales) {
     if (tokens <= 0 || nseg < 1) return;
-    if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
+    if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream, act_scales);
     const bool planes = seg[0].planes;
     for (int i = 1; i < nseg; ++i)
         if (seg[i].planes != planes) {
@@ -172,7 +172,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     check(seg, nseg, w_cols, tokens, rows);
     AdaArgs p{};
     p.act = static_cast<const int8_t*>(act);
-    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.a_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
