@@ -278,7 +278,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return selective_ ? std::min(most, iq::kGroup) : most;
     };
     // the room: the buffers, and the staging rings of the experts off the card, which grow as the tier lends
-    uint64_t own = work_bytes(rows_) + kMargin;
     const auto savings = [&] {
         const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
         const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
@@ -286,6 +285,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     int most = most_off();
     sliced_ = false;
+    // Slices are what a card short of memory reads in, and their width sets the passes over the experts: they count the
+    // buffers as laid out. Otherwise the full budget is kept, as at the start's placement.
+    const auto own_bytes = [&] { return work_bytes(rows_) + kMargin - (sliced_ ? savings() : 0); };
+    uint64_t own = own_bytes();
     const bool can_slice = prompt_tight_staging() && !selective_ && tier->peers().empty() &&
                            std::all_of(m_.pack().experts.begin(), m_.pack().experts.begin() + NL, [](const ExpertLayer& e) {
                                return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4;
@@ -333,7 +336,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const uint64_t short_b = need - avail;
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, staged_layers());
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, (sliced_ ? 0 : savings()) + kMargin, staged_layers());
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
@@ -356,7 +359,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!sliced_)
                 basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                                   (unsigned long long) (short_b >> 20));
-            own = work_bytes(rows_) + kMargin;
+            own = own_bytes();
             // Retry the shared expert pass at the new width. Its extra streams shrank too.
             extra = sliced_ ? 0 : rows_ * extra_per_row;
             round = -1;
@@ -369,7 +372,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (slices) sliced_ = true, stage_rings_ = 2;
             else stage_rings_ = 1;
             rows_ = want, fit_ = kMaxChunk;   // the new mode's widest is still to be found
-            own = work_bytes(rows_) + kMargin;
+            own = own_bytes();
             if (!slices)
                 basalt::log::info("basalt mistral5", "prompt path: one staging layer (the card is %llu MiB short for two)",
                                   (unsigned long long) (short_b >> 20));
@@ -403,7 +406,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bufs_.base = tier->lent_data();
     // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
-    const bool protect = loan && loan <= savings();
+    const bool protect = loan && loan <= savings() && !sliced_;   // (slices spent the savings on their width)
     bufs_.left = protect ? 0 : loan;
     stage_n_ = ring_n();
     const cudaError_t status = alloc_all();
