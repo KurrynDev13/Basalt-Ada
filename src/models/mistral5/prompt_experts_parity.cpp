@@ -136,7 +136,7 @@ int main() {
         CHECK(cudaMemcpy(a.data(), xq, a.size(), cudaMemcpyDeviceToHost));
         CHECK(cudaMemcpy(h.data(), b.xq_h, h.size(), cudaMemcpyDeviceToHost));
         const size_t a_scales = ((size_t) R * LT + 15) & ~(size_t) 15, h_scales = ((size_t) P * F + 15) & ~(size_t) 15;
-        double h_abs = 0.0, h_rel = 0.0, o_abs = 0.0, o_rel = 0.0;
+        double h_abs = 0.0, h_rel = 0.0, o_abs = 0.0, o_rel = 0.0, o_val = 0.0;
         int checked = 0;
         for (int e = 0; e < NE; ++e)
             for (int i = at[e]; i < at[e + 1]; ++i) {
@@ -159,21 +159,23 @@ int main() {
                         const double got = e4m3(hc[j + k]) * ue8m0(hs[j / 32]);
                         const double err = std::fabs(got - block[k]);
                         h_abs = std::max(h_abs, err);
-                        if (amax > 0.0) h_rel = std::max(h_rel, err / amax);   // of its block's largest: what the scale fits
+                        // of its block's largest: what the scale fits; a block of zeros has to come out as zeros
+                        h_rel = std::max(h_rel, amax > 0.0 ? err / amax : err > 0.0 ? INFINITY : 0.0);
                     }
                 }
                 for (int r = 0; r < LT; ++r) {
                     const double want = dot_mxfp4(hc, hs, wd + (size_t) r * (F / 32) * 17, F, &mag);
                     const double err = std::fabs(whole[(size_t) dst[i] * LT + r] - want);
                     o_abs = std::max(o_abs, err);
-                    if (mag > 0.0) o_rel = std::max(o_rel, err / mag);
+                    o_rel = std::max(o_rel, mag > 0.0 ? err / mag : err > 0.0 ? INFINITY : 0.0);
+                    if (want != 0.0) o_val = std::max(o_val, err / std::fabs(want));   // reported only: sums cancel
                 }
             }
         // E4M3 rounds to 3 mantissa bits, so a hidden value is within 1/16 of its block's largest; the output is a float32
         // sum of exact terms
         const bool ok = checked > 20 && h_rel <= 1.0 / 16 && o_rel <= 1e-5;
         std::printf("against double precision, %d pairs: hidden max abs %.3g, rel to block max %.3g; output max abs %.3g, "
-                    "rel to the terms' magnitude %.3g: %s\n", checked, h_abs, h_rel, o_abs, o_rel, ok ? "OK" : "FAIL");
+                    "rel to the terms' magnitude %.3g, rel to the value %.3g: %s\n", checked, h_abs, h_rel, o_abs, o_rel, o_val, ok ? "OK" : "FAIL");
         failed += !ok;
     }
     // the whole-layer product's bits against those of the kernel before the planes could start at a pair (FNV-1a); that
