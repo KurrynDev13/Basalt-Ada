@@ -656,6 +656,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         progress_line("PP", at);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
     }
+    (void) s->take_profile_report();
     return Flow::proceed;
 }
 

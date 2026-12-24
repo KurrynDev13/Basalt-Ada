@@ -223,6 +223,10 @@ bool Engine::read_windows_ok(int64_t a, int64_t b) const {
 // draft layer takes the windows' residuals
 bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
     basalt::model::ModelSession* ms = &self;
+    if (ver.profile_windows() > 0) {
+        if (const std::string pr = ver.profile_report(); !pr.empty())
+            basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
+    }
     // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
     // graphs warm_graphs captured. A row's bits do not depend on its window's width.
     int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());

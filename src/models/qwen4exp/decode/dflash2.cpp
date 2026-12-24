@@ -645,10 +645,12 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
     if (vocab_map_.on() && !vocab_map_.send(anchor, count, s, "dflash2", err)) return false;   // every pass's anchors in one upload
     blk_ = batch_block(count);
     const int pass = pass_slots(blk_);
+    if (gstamp_ != nullptr) kernels::gpu_stamp(gstamp_, 0, s);
     for (int i0 = 0; i0 < count; i0 += pass)
         if (!draft_pass(sess + i0, anchor + i0, pos + i0, std::min(pass, count - i0), i0, s, err,
                         draws != nullptr ? draws + i0 : nullptr, out_bank))
             return false;
+    if (gstamp_ != nullptr) kernels::gpu_stamp(gstamp_, 1, s);
     batch_count_ = count;
     if (lane0_ev_ != nullptr) {
         if (cudaEventRecord(lane0_ev_, s) != cudaSuccess) {
@@ -906,6 +908,20 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     return true;
 }
 
+void Dflash2Drafter::collect_gstamp() const {
+    if (gstamp_ == nullptr) return;
+    unsigned long long st[2] = {0, 0};
+    if (cudaMemcpy(st, gstamp_, 16, cudaMemcpyDeviceToHost) == cudaSuccess) {
+        DecodeGaps& dg = decode_gaps();
+        if (dg.verify_end != 0 && st[0] > dg.verify_end && st[1] > st[0]) {
+            dg.v2d += (double) (st[0] - dg.verify_end);
+            dg.draft_gpu += (double) (st[1] - st[0]);
+            ++dg.n_v2d;
+        }
+        dg.draft_end = st[1];
+    }
+}
+
 bool Dflash2Drafter::take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err) {
     out_n = 0;
     if (gen == 0 || gen != launch_gen_ || batch_failed_ || i < 0 || i >= batch_count_) {
@@ -917,6 +933,7 @@ bool Dflash2Drafter::take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* id
         batch_failed_ = !draft_ok(cudaStreamSynchronize(s), err);
         if (batch_failed_) return false;
         batch_synced_ = true;
+        collect_gstamp();
     }
     const int D1 = blk_ - 1, n = std::min(D1, max_n);
     std::copy(h_ids_ + (size_t) i * D1, h_ids_ + (size_t) i * D1 + n, ids);
@@ -929,18 +946,7 @@ bool Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n, 
     out_n = 0;
     scratch_in_flight_ = false;
     if (!draft_ok(cudaStreamSynchronize(s), err)) return false;
-    if (gstamp_ != nullptr) {   // --profile: the GPU's idle time before the round and the draft's span
-        unsigned long long st[2] = {0, 0};
-        if (cudaMemcpy(st, gstamp_, 16, cudaMemcpyDeviceToHost) == cudaSuccess) {
-            DecodeGaps& dg = decode_gaps();
-            if (dg.verify_end != 0 && st[0] > dg.verify_end && st[1] > st[0]) {
-                dg.v2d += (double) (st[0] - dg.verify_end);
-                dg.draft_gpu += (double) (st[1] - st[0]);
-                ++dg.n_v2d;
-            }
-            dg.draft_end = st[1];
-        }
-    }
+    collect_gstamp();
     const int n = std::min(drafts(), max_n);
     std::copy(h_ids_, h_ids_ + n, ids);
     std::copy(h_conf_, h_conf_ + n, conf);
