@@ -71,7 +71,8 @@ int main() {
         double worst = 0;   // in steps of the red channel's 256
         for (int y = 0; y < p.h(); ++y)
             worst = std::max(worst, std::fabs((img[(size_t) y * p.w()] * 0.26862954 + 0.48145466) * 255 - (y + 0.5) * 200 / p.h()));
-        const bool ok = p.cols == 1 && p.rows == 55 && worst < 1.5;
+        const bool finite = std::all_of(img.begin(), img.end(), [](float v) { return std::isfinite(v); });
+        const bool ok = p.cols == 1 && p.rows == 55 && finite && worst < 1.5;
         std::printf("%s 1x4000000: %d x %d cells, red within %.2f of its place's\n", ok ? "ok" : "FAIL", p.cols, p.rows, worst);
         fail += !ok;
     }

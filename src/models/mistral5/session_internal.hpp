@@ -29,6 +29,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -132,6 +133,15 @@ struct BatchScratch {
 /// Without `need_lp` / `need_draft_screen` / `need_draft_logits`, as batch_bytes.
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
                 bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
+
+/// Two streams exchanged for a scope, also when a launch throws in it.
+struct StreamSwap {
+    cudaStream_t &a, &b;
+    StreamSwap(cudaStream_t& x, cudaStream_t& y) : a(x), b(y) { std::swap(a, b); }
+    ~StreamSwap() { std::swap(a, b); }
+    StreamSwap(const StreamSwap&) = delete;
+    StreamSwap& operator=(const StreamSwap&) = delete;
+};
 
 /// The launches of a capture `gr` has begun. A throw ends the capture, on the thread that began it: the stream would record the
 /// launches after it instead of running them.

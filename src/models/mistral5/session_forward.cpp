@@ -478,14 +478,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 const int32_t* ids = route_first ? moe_route(w, b.moe, w.xr, rows, true) : nullptr;
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
-                std::swap(stream_, side_);
                 {
+                    const StreamSwap side(stream_, side_);
                     const bk::PdlScope pdl(true, true);
                     if (route_first) decode_own(w, b.moe, rows, ids);
                     else moe_start(w, b.moe, w.xr, rows, true);
                     if (overlap) finish();
                 }
-                std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer

@@ -797,6 +797,7 @@ void test_head_screen() {
     }
     std::printf("head screen: %d/%d picks the full head's, log prob within %.2e; listed rows %s\n", found, trials, worst_lp,
                 rows_same ? "the bits of the head" : "DIFFER");
+    expect(std::isfinite(worst_lp), "mx_screen_top1: the log prob is a number");
     expect(rows_same, "native_mxfp8_mmvq_rows: the bits of native_mxfp8_mmvq");
     {   // rows rewritten in place and repacked: the copy a whole pack of the new head makes
         std::vector<uint8_t> h2(head.rbegin(), head.rend());   // another head of the same size
