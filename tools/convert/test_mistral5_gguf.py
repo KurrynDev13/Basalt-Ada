@@ -12,6 +12,7 @@ import numpy as np
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import mistral5_gguf as G
 import checkpoint_mistral5 as M
+from checkpoint_experts import mxfp4_rows
 from gguf_reader import GGML_TYPES, TensorInfo
 from gguf_writer import GGUFWriter
 from model_file import ModelFile
@@ -108,6 +109,7 @@ class MistralGGUFTest(unittest.TestCase):
             }.items():
                 w.add("nemochonk." + key, value, "array:u32" if isinstance(value, list) else "u32" if isinstance(value, int) else None)
             w.add("tokenizer.ggml.tokens", M.model_kv(ck, g, "mini", True)["tokenizer.ggml.tokens"], "array:string")
+            src_x = {}
             for name, shape in asked.items():
                 if "_mix" in name:
                     x = 0.95 * np.eye(3)
@@ -116,7 +118,8 @@ class MistralGGUFTest(unittest.TestCase):
                 else:
                     x = rng.normal(0, 0.02, size=shape)
                     x = -np.abs(x) - 1 if "ssm_a.w" in name else x
-                w.add_raw(name, list(reversed(shape)), "F32", x.astype("<f4").tobytes())
+                src_x[name] = x.astype("<f4")
+                w.add_raw(name, list(reversed(shape)), "F32", src_x[name].tobytes())
             experts = {}
             for b in (0, 1):
                 for role, rows, cols in (("up", g.ff_exp, g.latent), ("down", g.latent, g.ff_exp)):
@@ -129,10 +132,49 @@ class MistralGGUFTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             pack = ModelFile(str(out))
             want = b"".join(np.concatenate((experts[b, "up"], experts[b, "down"]), axis=1).tobytes() for b in (0, 1))
-            self.assertEqual(pack.read("experts")[:len(want)], want)
+            for e in range(g.n_expert):
+                for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                    n = f"mtp_layers.0.experts.{e}.{role}.weight"
+                    want += mxfp4_rows(np.frombuffer(ck.raw(n), np.uint8).reshape(rows, cols // 2),
+                                       np.frombuffer(ck.raw(n + "_scale"), np.uint8).reshape(rows, cols // 32)).tobytes()
+            self.assertEqual(pack.read("experts"), want)
+            blob = len(want) // (3 * g.n_expert)
+            self.assertEqual(pack.read("experts.layout").decode().splitlines()[1:],
+                             [f"{i} 39 39 {i * g.n_expert * blob} {blob}" for i in range(3)])
             meta = json.loads(pack.read("meta"))
+            data = pack.read("gguf")
+
+            def stored(name):
+                t = meta["tensors"][name]
+                return data[t["offset"]:t["offset"] + t["bytes"]]
+
+            def heads_first(name):   # the GGUF has a head's rows per update, the pack an update's rows per head
+                x = src_x[f"blk.0.{name}.weight"]
+                n = len(x) // (g.gdp_heads * g.gdp_n)
+                return np.concatenate([x[(s * g.gdp_heads + h) * n:][:n] for h in range(g.gdp_heads) for s in range(g.gdp_n)])
+            q, k, v, gate = src_x["blk.0.attn_q.weight"], heads_first("attn_k"), heads_first("attn_v"), src_x["blk.0.attn_gate.weight"]
+            self.assertEqual(stored("blk.0.gdp_in"), M.mxfp8_scaled(np.concatenate((q, k, v, gate)), None))
+            self.assertEqual(stored("blk.0.gdp_a_log"), np.log(-src_x["blk.0.ssm_a.weight"]).astype("<f4").tobytes())
+            mix = [n for n in meta["tensors"] if n.startswith("blk.") and n.endswith("retain")]
+            logits = np.frombuffer(stored(mix[0]), "<f4")
+            np.testing.assert_allclose(logits, 0, atol=1e-5)   # 0.95 kept of at most 0.1 forgotten: the middle
+            reads = [n for n in meta["tensors"] if n.startswith("blk.") and n.endswith("_write")]
+            np.testing.assert_allclose(np.frombuffer(stored(reads[0]), "<f4"), np.log(0.25 / 0.75), rtol=1e-5)
             self.assertIn("gguf", meta["checkpoint"])
             self.assertEqual([s["path"] for s in meta["sources"]], ["mtp.safetensors", "vision.safetensors", "mini.gguf"])
+
+    def test_components(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "params.json").write_text("{}")
+            (d / "tekken.json").write_text("{}")
+            parts = [d / "mtp.safetensors", d / "vision.safetensors"]
+            T.write_safetensors(parts[0], {"a": ("U8", np.zeros(4, np.uint8))})
+            with self.assertRaisesRegex(M.S.ConvertError, "missing component"):
+                M.Checkpoint(d, parts)
+            T.write_safetensors(parts[1], {"a": ("U8", np.zeros(4, np.uint8))})
+            with self.assertRaisesRegex(M.S.ConvertError, "duplicate tensor a"):
+                M.Checkpoint(d, parts)
 
     def test_split_source(self):
         g = SimpleNamespace(pattern="ME", n_embd=256, n_expert=2, top_k=1, latent=256, n_head=1,
