@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/prefill/f16_gemm.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -195,6 +196,13 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
         basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+// Whether an FP16 product runs on the FP16-accumulate kernel (prefill/f16_gemm.hpp); the thin products stay on theirs.
+// Every width of a shape answers alike, so a token's bits still do not follow the launch.  --exp f16_gemm=0: cuBLAS.
+bool f16_wide(const uint16_t* X, const uint16_t* W, int64_t T, int64_t N, int64_t K) {
+    static const bool on = basalt::core::exp_flag("f16_gemm", 1) != 0;
+    return on && N > kThinMaxN && f16::supported(X, W, T, N, K);
 }
 
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
@@ -548,6 +556,10 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
         return;
     }
+    if (type == CUDA_R_16F && beta == 0.0f && f16_wide(X, W, T, N, K)) {
+        f16::gemm(X, W, Y, f16::Out::FP32, T, N, K, ldy, stream_);
+        return;
+    }
     const float alpha = 1.0f;
     if (lt_ != nullptr && (device_ == 0 || basalt::core::diagnostics().main_card_bits)) {
         // The shape's one algorithm, whatever this launch's width (#132).  A peer stage keeps its own cuBLAS choice
@@ -801,6 +813,10 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
     for (int64_t r0 = 0; r0 < N; r0 += rows) {
         const int64_t n = std::min<int64_t>(rows, N - r0);
         basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+        if (f16_wide(X, scratch_, T, n, K)) {   // the BF16 rows leave the product itself, all tokens in one launch
+            f16::gemm(X, scratch_, Y + r0, f16::Out::BF16, T, n, K, ldy, stream_);
+            continue;
+        }
         const int64_t tb = nat_elems_ / n;
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t m = std::min<int64_t>(tb, T - t0);
