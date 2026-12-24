@@ -253,7 +253,7 @@ void PromptPath::free_all() {
     hold_ = false;
 }
 
-int PromptPath::pass_limit() const { return selective_ ? 1 : sliced_ && began_ ? kSlicedChunks : kPassChunks; }
+int PromptPath::pass_limit() const { return selective_ ? 1 : kPassChunks; }
 
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
@@ -551,7 +551,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         free_all();
         if (pass > 1) limit_ = pass / 2;
         else cap_ = std::max(kMinChunk, rows_ * 3 / 4 / kMinChunk * kMinChunk);
-        return restore_tier(st, err) && begin(st, rows, left, windows, err);
+        const bool ok = restore_tier(st, err) && begin(st, rows, left, windows, err);
+        limit_ = kSlicedChunks, cap_ = kMaxChunk;   // (after an error too)
+        return ok;
     };
     const cudaError_t status = alloc_all(sliced_ ? pass : 1);
     if (status != cudaSuccess) {

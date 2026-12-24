@@ -37,7 +37,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
     const int R = prompt_->chunk_rows();
-    const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);   // (a window-sized tail uses the window kernels)
+    // (a window-sized tail uses the window kernels; after slices, any rest that a read leaves to them)
+    const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), prompt_->sliced() ? chunk_from() : kRows);
     rows = std::min(rows, S * R);
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
