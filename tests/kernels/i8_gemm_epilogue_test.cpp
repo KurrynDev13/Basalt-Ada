@@ -332,7 +332,9 @@ int cpu_parity_all() {
 }
 
 // A token's output bits do not depend on the call's token count or on the token's place in it: windows of one plane, on
-// both sides of the token counts where the tile changes, against the same tokens of the whole plane's product.
+// both sides of the token counts where the tile changes, against the same tokens of the whole plane's product. That
+// product's bits are held to a frozen hash (every kernel's: exact int32 sums, then two FP32 products), and its error to
+// a double-precision reference is reported.
 int window_parity() {
     std::mt19937 rng(29);
     constexpr int64_t K = 2048, R = 2048;
@@ -350,6 +352,34 @@ int window_parity() {
     CK(cudaMemcpy(want.data(), all, want.size() * 4, cudaMemcpyDeviceToHost));
     sg.dst = part;
     int bad = 0;
+    uint64_t hash = 14695981039346656037ull;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(want.data());
+    for (size_t i = 0; i < want.size() * 4; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    constexpr uint64_t kFrozen = 0xceb1029e5646b6c3ull;
+    bad += hash != kFrozen;
+    std::printf("%s   the %lld-token product's hash %016llx\n", hash == kFrozen ? "ok" : "FAIL", (long long) kT,
+                (unsigned long long) hash);
+    std::vector<int8_t> a((size_t) (kT * K)), b((size_t) (R * K));
+    std::vector<float> as((size_t) kT), bs((size_t) R);
+    CK(cudaMemcpy(a.data(), act, a.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(b.data(), w, b.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(as.data(), i8::plane_scales(act, kT, K), as.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(bs.data(), i8::plane_scales(w, R, K), bs.size() * 4, cudaMemcpyDeviceToHost));
+    double max_abs = 0, max_rel = 0;
+    for (int64_t t = 0; t < kT; t += 257)
+        for (int64_t r = 0; r < R; ++r) {
+            int64_t sum = 0;
+            for (int64_t k = 0; k < K; ++k) sum += (int64_t) a[(size_t) (t * K + k)] * b[(size_t) (r * K + k)];
+            const double ref = (double) sum * (double) as[(size_t) t] * (double) bs[(size_t) r];
+            const double err = std::fabs((double) want[(size_t) (t * R + r)] - ref);
+            if (!(err <= max_abs)) max_abs = err;
+            if (ref != 0 && !(err / std::fabs(ref) <= max_rel)) max_rel = err / std::fabs(ref);
+        }
+    const bool close = max_rel <= 0x1p-22;   // two rounded FP32 products
+    bad += !close;
+    std::printf("%s   against double precision, every 257th token: max abs %.3g, max rel %.3g\n", close ? "ok" : "FAIL",
+                max_abs, max_rel);
+    int differ = 0;
     for (const int64_t n : {1, 64, 65, 1024, 1344, 1345, 2048, 2049, 4096, 9000})
         for (const int64_t t0 : {(int64_t) 0, (int64_t) 63, (int64_t) 1000, kT - n}) {
             CK(cudaMemcpy(sub, static_cast<char*>(act) + t0 * K, (size_t) (n * K), cudaMemcpyDeviceToDevice));
@@ -361,10 +391,11 @@ int window_parity() {
             if (std::memcmp(got.data(), want.data() + t0 * R, got.size() * 4) == 0) continue;
             std::printf("FAIL   tokens [%lld, %lld) alone differ from the %lld-token product\n", (long long) t0,
                         (long long) (t0 + n), (long long) kT);
-            ++bad;
+            ++differ;
         }
-    std::printf("%s   windows of 1 to 9000 tokens at 4 places: %s\n", bad ? "FAIL" : "ok", bad ? "differ" : "the whole product's bits");
-    return bad;
+    std::printf("%s   windows of 1 to 9000 tokens at 4 places: %s\n", differ ? "FAIL" : "ok",
+                differ ? "differ" : "the whole product's bits");
+    return bad + differ;
 }
 
 int per_cta(const std::vector<int64_t>& rows) {
