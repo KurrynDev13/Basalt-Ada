@@ -126,6 +126,8 @@ struct Hc8View {
 bool hc8_view(const void* w, Hc8View& v);
 /// Rows [row0, row0 + n) of w's copy as bf16 (q * scale rounded once), row-major `cols` per row, on `stream`.
 void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream);
+/// The same rows as FP16 (three more bits of each value than BF16).
+void hc8_dequant_f16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream);
 
 /// Allocate the read's scratch on the current device (outside a stream capture, once).
 void hc_fused_init();

@@ -97,7 +97,7 @@ int split_plan(Context& context) {
 
 namespace {
 // The stage's copies of the matrices the main card holds only as 8-bit copies (hc8_names), widened in its page-locked image
-// exactly as hc8_dequant_bf16_kernel widens them: each value the int8 code times its group's fp16 scale (exact in fp32),
+// exactly as hc8_dequant_kernel widens them: each value the int8 code times its group's fp16 scale (exact in fp32),
 // rounded once to bf16, nearest even.
 bool hc8_widen_into(PromptStage& st, const uint8_t* w_at, const std::set<std::string>& hc8_names, std::string& e) {
     constexpr uint32_t kGroup = 32;   // values per fp16 scale (hc_fused.cu G8)

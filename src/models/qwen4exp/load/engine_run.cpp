@@ -70,7 +70,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 // (437 MB in Q5_K).  A list decides what is proposed, never what is kept.  The block drafters' packs
                 // carry their own.
                 if (srcs.mtp_draft_vocab.empty() && !srcs.mtp_dense.empty() && srcs.dflash2.empty() && srcs.dmtp.empty() && n_vocab > 0) {
-                    const std::string path = basalt::platform::install_root() + "/data/draft-vocab/qwen4-mtp.txt";
+                    const std::string path = basalt::platform::install_root() + (a3b_pack ? "/data/draft-vocab/qwen4-mtp.txt" : "/data/draft-vocab/flash-next-mtp.txt");
                     std::vector<int32_t> ids;
                     std::string note;
                     std::string verr = basalt::spec::read_draft_vocab(path, false, (int) n_vocab, (int) n_vocab, 16, ids, note);

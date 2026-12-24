@@ -108,8 +108,9 @@ bool hc8_make(const uint16_t* w, int rows, int cols, Hc8Copy& c) {
     return true;
 }
 
-__global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int cols, int srow, int64_t row0, int64_t n,
-                                        uint16_t* out) {
+template <bool F16>
+__global__ void hc8_dequant_kernel(const int8_t* q, const uint16_t* s, int cols, int srow, int64_t row0, int64_t n,
+                                   uint16_t* out) {
     const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 8;   // 8 values, one scale group
     if (i >= n * cols) return;
     const int64_t r = row0 + i / cols;
@@ -120,7 +121,9 @@ __global__ void hc8_dequant_bf16_kernel(const int8_t* q, const uint16_t* s, int 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int v = (int) (int8_t) ((j < 4 ? w.x : w.y) >> (8 * (j & 3)));
-        o[j] = __bfloat16_as_ushort(__float2bfloat16_rn((float) v * sc));
+        // an FP16 scale times a code of at most 127 is past FP16 only for a scale over 515
+        o[j] = F16 ? __half_as_ushort(__float2half_rn(fminf(fmaxf((float) v * sc, -65504.0f), 65504.0f)))
+                   : __bfloat16_as_ushort(__float2bfloat16_rn((float) v * sc));
     }
     *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<const uint4*>(o);
 }
@@ -210,8 +213,13 @@ bool hc8_view(const void* w, Hc8View& v) {
 void hc8_dequant_bf16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream) {
     if (n <= 0) return;
     const int64_t units = n * v.cols / 8;
-    hc8_dequant_bf16_kernel<<<(unsigned) ((units + 255) / 256), 256, 0, (cudaStream_t) stream>>>(v.q, v.s, v.cols, v.srow,
-                                                                                              row0, n, out);
+    hc8_dequant_kernel<false><<<(unsigned) ((units + 255) / 256), 256, 0, (cudaStream_t) stream>>>(v.q, v.s, v.cols, v.srow, row0, n, out);
+}
+
+void hc8_dequant_f16(const Hc8View& v, int64_t row0, int64_t n, uint16_t* out, void* stream) {
+    if (n <= 0) return;
+    const int64_t units = n * v.cols / 8;
+    hc8_dequant_kernel<true><<<(unsigned) ((units + 255) / 256), 256, 0, (cudaStream_t) stream>>>(v.q, v.s, v.cols, v.srow, row0, n, out);
 }
 
 size_t hc8_bytes() {
