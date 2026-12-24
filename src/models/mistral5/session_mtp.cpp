@@ -71,9 +71,15 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
-        if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");
-        bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
-        bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, stream_);
+        if (m_.draft_map()) {
+            // no thread-block clusters (below sm_90): the same pick, probability and map without the cluster
+            bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
+            bk::row_top_prob(b.logits, rows, (int) head.rows, pick, lp, stream_);
+            bk::map_ids(pick, m_.draft_map(), rows, stream_);
+        } else {
+            bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
+            bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, stream_);
+        }
     }
 }
 

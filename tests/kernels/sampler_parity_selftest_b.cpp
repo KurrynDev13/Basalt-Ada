@@ -536,6 +536,148 @@ void selftest_b(int& bad) {
                     wrong ? "*** WRONG ***" : "matches", wrong, draws);
         bad += wrong;
     }
+
+    // ---- the draft pick where there are no thread-block clusters, as the batched drafter runs it: the greedy pick, its
+    // softmax probability against the host in double, the pick through a token map. 300 rows are more than one block of
+    // map_ids, 700 tokens are fewer than a block's threads; 33,280 is Mistral 5's draft head (32,768 listed tokens and
+    // 512 spare rows), at 4 and 64 rows of a batch. In every 7 rows: one ties its maximum at two ids (spare rows repeat a
+    // listed one; the lower id wins), one has it at the last id, one at id 0, and one is shifted by 200 (a sum that did
+    // not subtract the maximum first would overflow). Sentinels after both outputs stay, a row run alone gives the same
+    // bits as in the batch, and an empty call writes nothing. Where the cluster kernel runs, the bits are its bits.
+    for (const auto& [V, R] : {std::pair<int, int>{1027, 300}, {700, 8}, {33280, 4}, {33280, 64}}) {
+        constexpr int G = 64;                       // guard values past the outputs
+        std::mt19937 rng(14);
+        std::normal_distribution<float> g(0.0f, 3.0f);
+        std::vector<float> l((size_t) V * R), probs((size_t) R + G, -7.0f);
+        std::vector<int32_t> ids((size_t) R + G, -7), mapped((size_t) R + G), table((size_t) V), want_id((size_t) R);
+        for (auto& v : l) v = g(rng);
+        for (int i = 0; i < V; ++i) table[(size_t) i] = 5 * i + 3;
+        for (int r = 0; r < R; ++r) {
+            float* row = l.data() + (size_t) r * V;
+            if (r % 7 == 0) {
+                const int lo = (int) (rng() % (unsigned) (V - 1));
+                row[lo] = row[lo + 1 + (int) (rng() % (unsigned) (V - 1 - lo))] = 30.0f;
+            }
+            if (r % 7 == 1) row[V - 1] = 25.0f;
+            if (r % 7 == 2) row[0] = 25.0f;
+            if (r % 7 == 3) for (int i = 0; i < V; ++i) row[i] += 200.0f;
+            want_id[(size_t) r] = (int32_t) (std::max_element(row, row + V) - row);   // the first of equal maxima
+        }
+        float *d_l = nullptr, *d_p = nullptr, *d_p1 = nullptr;
+        int32_t *d_i = nullptr, *d_t = nullptr, *d_i1 = nullptr;
+        check(cudaMalloc(&d_l, l.size() * 4), "malloc logits");
+        check(cudaMalloc(&d_p, probs.size() * 4), "malloc probs");
+        check(cudaMalloc(&d_i, ids.size() * 4), "malloc ids");
+        check(cudaMalloc(&d_t, table.size() * 4), "malloc table");
+        check(cudaMalloc(&d_p1, 4), "malloc prob");
+        check(cudaMalloc(&d_i1, 4), "malloc id");
+        check(cudaMemcpy(d_l, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "copy");
+        check(cudaMemcpy(d_p, probs.data(), probs.size() * 4, cudaMemcpyHostToDevice), "copy");
+        check(cudaMemcpy(d_i, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "copy");
+        check(cudaMemcpy(d_t, table.data(), table.size() * 4, cudaMemcpyHostToDevice), "copy");
+        basalt::kernels::SamplerParams gp;
+        gp.greedy = true;
+        gp.temperature = 0.0f;
+        basalt::kernels::sample_tokens(d_l, R, V, nullptr, 0, gp, d_i, nullptr);
+        basalt::kernels::row_top_prob(d_l, R, V, d_i, d_p, nullptr);
+        basalt::kernels::map_ids(d_i, d_t, R, nullptr);
+        check(cudaMemcpy(probs.data(), d_p, probs.size() * 4, cudaMemcpyDeviceToHost), "back");
+        check(cudaMemcpy(mapped.data(), d_i, mapped.size() * 4, cudaMemcpyDeviceToHost), "back");
+        int wrong = 0;
+        double max_abs = 0, max_rel = 0;
+        for (int r = 0; r < R; ++r) {
+            const float* row = l.data() + (size_t) r * V;
+            const int32_t id = want_id[(size_t) r];
+            double sum = 0;
+            for (int i = 0; i < V; ++i) sum += std::exp((double) row[i] - (double) row[id]);
+            const double want = 1.0 / sum, err = std::fabs(probs[(size_t) r] - want);
+            if (std::isnan(err) || err > max_abs) max_abs = err;              // a NaN stays in the report
+            if (std::isnan(err) || err / want > max_rel) max_rel = err / want;
+            if (!(err <= 1e-4 * want) || mapped[(size_t) r] != table[(size_t) id]) ++wrong;
+        }
+        for (int i = R; i < R + G; ++i) wrong += probs[(size_t) i] != -7.0f || mapped[(size_t) i] != -7;
+        for (const int r : {0, R / 2, R - 1}) {     // the row alone, at position 0 of a batch of one
+            float p1 = 0.0f;
+            int32_t i1 = 0;
+            basalt::kernels::sample_tokens(d_l + (size_t) r * V, 1, V, nullptr, 0, gp, d_i1, nullptr);
+            basalt::kernels::row_top_prob(d_l + (size_t) r * V, 1, V, d_i1, d_p1, nullptr);
+            basalt::kernels::map_ids(d_i1, d_t, 1, nullptr);
+            check(cudaMemcpy(&p1, d_p1, 4, cudaMemcpyDeviceToHost), "back");
+            check(cudaMemcpy(&i1, d_i1, 4, cudaMemcpyDeviceToHost), "back");
+            wrong += std::memcmp(&p1, &probs[(size_t) r], 4) != 0 || i1 != mapped[(size_t) r];
+        }
+        {
+            float p1 = -7.0f;
+            int32_t i1 = -7;
+            check(cudaMemcpy(d_p1, &p1, 4, cudaMemcpyHostToDevice), "copy");
+            check(cudaMemcpy(d_i1, &i1, 4, cudaMemcpyHostToDevice), "copy");
+            basalt::kernels::row_top_prob(d_l, 0, V, d_i1, d_p1, nullptr);
+            basalt::kernels::map_ids(d_i1, d_t, 0, nullptr);
+            check(cudaMemcpy(&p1, d_p1, 4, cudaMemcpyDeviceToHost), "back");
+            check(cudaMemcpy(&i1, d_i1, 4, cudaMemcpyDeviceToHost), "back");
+            wrong += p1 != -7.0f || i1 != -7;
+        }
+        // sm_90 and later: the cluster kernel these calls stand in for, bit for bit
+        const bool cluster = basalt::kernels::sample_greedy_top_prob(d_l, R, V, d_t, d_i, d_p, nullptr);
+        if (cluster) {
+            std::vector<float> cp((size_t) R);
+            std::vector<int32_t> ci((size_t) R);
+            check(cudaMemcpy(cp.data(), d_p, cp.size() * 4, cudaMemcpyDeviceToHost), "back");
+            check(cudaMemcpy(ci.data(), d_i, ci.size() * 4, cudaMemcpyDeviceToHost), "back");
+            wrong += std::memcmp(cp.data(), probs.data(), cp.size() * 4) != 0 ||
+                     std::memcmp(ci.data(), mapped.data(), ci.size() * 4) != 0;
+        }
+        std::printf("  %-34s %s (V %d, %d rows: %d wrong; max error %.2e abs, %.2e rel; cluster kernel %s)\n",
+                    "draft pick + row_top_prob + map_ids", wrong ? "*** WRONG ***" : "matches", V, R, wrong, max_abs, max_rel,
+                    cluster ? "compared" : "not on this device");
+        bad += wrong;
+        cudaFree(d_l);
+        cudaFree(d_p);
+        cudaFree(d_i);
+        cudaFree(d_t);
+        cudaFree(d_p1);
+        cudaFree(d_i1);
+    }
+
+    // ---- microbench: 4 rows of Mistral 5's draft head, the two kernels apart.
+    {
+        const int V = 33280, R = 4, N = 200;
+        std::vector<float> l((size_t) V * R, 0.5f);
+        const std::vector<int32_t> ids{7, 1000, 20000, 33000};
+        std::vector<int32_t> table((size_t) V);
+        for (int i = 0; i < V; ++i) table[(size_t) i] = i;      // the map is applied N times over
+        float *d_l = nullptr, *d_p = nullptr;
+        int32_t *d_i = nullptr, *d_t = nullptr;
+        cudaEvent_t a, b;
+        check(cudaMalloc(&d_l, l.size() * 4), "malloc logits");
+        check(cudaMalloc(&d_p, (size_t) R * 4), "malloc probs");
+        check(cudaMalloc(&d_i, ids.size() * 4), "malloc ids");
+        check(cudaMalloc(&d_t, table.size() * 4), "malloc table");
+        check(cudaEventCreate(&a), "event");
+        check(cudaEventCreate(&b), "event");
+        check(cudaMemcpy(d_l, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "copy");
+        check(cudaMemcpy(d_i, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "copy");
+        check(cudaMemcpy(d_t, table.data(), table.size() * 4, cudaMemcpyHostToDevice), "copy");
+        const auto time = [&](const char* what, double bytes, const auto& call) {
+            call();
+            check(cudaEventRecord(a, nullptr), "record");
+            for (int k = 0; k < N; ++k) call();
+            check(cudaEventRecord(b, nullptr), "record");
+            check(cudaEventSynchronize(b), "sync");
+            float ms = 0.0f;
+            check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+            const double us = ms * 1000.0 / N;
+            std::printf("  %-34s %.1f us a call, %.2f GB/s (%d x %d)\n", what, us, bytes / us / 1000.0, R, V);
+        };
+        time("row_top_prob", (double) R * V * 4, [&] { basalt::kernels::row_top_prob(d_l, R, V, d_i, d_p, nullptr); });
+        time("map_ids", (double) R * 12, [&] { basalt::kernels::map_ids(d_i, d_t, R, nullptr); });
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+        cudaFree(d_l);
+        cudaFree(d_p);
+        cudaFree(d_i);
+        cudaFree(d_t);
+    }
 }
 
 }  // namespace sampler_parity_test
