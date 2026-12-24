@@ -433,7 +433,7 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
                             const basalt::kernels::TpSync& sync, void* stream);
 
 /// SM-balanced TP=2 DeltaProduct prompt recurrence (bit-identical to `gdp_scan_prompt`, finer value-row blocking for
-/// sharded head counts).
+/// sharded head counts). Before sm_90 it is `gdp_scan_prompt`.
 void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                          int rows, const GdpShape& s, float* out, void* stream);
 
@@ -464,8 +464,8 @@ void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const fl
 
 /// Chunk-16 BF16 tensor-core WY DeltaProduct prompt scan: chunked WY reformulation of the N-step Householder
 /// recurrence (~3e-3 relative state error vs FP64) using caller-owned device scratch (`scratch`, `scratch_bytes`) in
-/// strips with zero internal allocations. Falls back to `gdp_scan_prompt_tp2` if `rows < 64`, `n != 3`, or `scratch`
-/// is null / too small.
+/// strips with zero internal allocations. Falls back to `gdp_scan_prompt_tp2` if `rows < 64`, `n != 3`, `scratch` is
+/// null / too small, or the build is for a card before sm_90.
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
                      size_t scratch_bytes = 0);
