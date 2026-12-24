@@ -182,7 +182,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `prefill` | entry or engine | `auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens | `auto` | Flash-Next only. Prompt chunk size. |
 | `prefill-cpu-share` | entry or engine | 0 to 1 | 0.6 | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
 | `short-read` | entry or engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
-| `prompt-tight-staging` | entry or engine | switch | off | Mistral 5 only. On a card without room for the prompt path's expert staging, read a long prompt in chunks with one staging layer or a layer's experts in slices instead of in decode windows. Faster; lower quality. [precision](../precision/mistral5.md#tight-staging) |
+| `prompt-tight-staging` | entry or engine | switch | off | Mistral 5 only. On a card without room for the prompt path's expert staging, try to read a long prompt in chunks, with one staging layer or a layer's experts in slices, before decode windows; a read that fits neither way, or a pack without MXFP4 experts on one card, still uses the windows. Faster where it applies; lower quality. [precision](../precision/mistral5.md#tight-staging) |
 | `no-prompt-skip` | entry or engine | switch | off | DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |
 
 ## Drafting

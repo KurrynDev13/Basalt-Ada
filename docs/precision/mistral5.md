@@ -70,8 +70,9 @@ card in the same way as the main card's.
 
 ## Tight staging
 
-`--prompt-tight-staging` (off by default) keeps a long prompt in chunks on a card without room for the prompt path's expert
-staging, where the default reads it in 16-row decode windows. The chunks round activations as [Prompt](#where-each-stage-rounds)
+With `--prompt-tight-staging` (off by default), a card without room for the prompt path's expert staging keeps a long prompt
+in chunks where a smaller staging fits (and the pack has MXFP4 experts or there is a second card); the default reads it in
+16-row decode windows. The chunks round activations as [Prompt](#where-each-stage-rounds)
 says, the windows as Decode says, so the flag moves the output further from the reference. Scored paired on the 27 of the
 suite's 417 conversations whose first turn is over 320 tokens (44,355 assistant rows), on an 8 GB RTX 4070 laptop:
 

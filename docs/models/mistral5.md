@@ -93,7 +93,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions. When the card has no room for two
   layers' staging at the minimum chunk width, the read runs as decode windows. With `--prompt-tight-staging`
-  ([quality cost](../precision/mistral5.md#tight-staging)), such a read stays in chunks where the smaller staging fits: with more than 64 of a layer's experts off one
+  ([quality cost](../precision/mistral5.md#tight-staging)), such a read stays in chunks where the smaller staging fits (not for a pack
+  without MXFP4 experts on one card): with more than 64 of a layer's experts off one
   card, all MXFP4, each layer's experts are staged in slices of 64, one chunk a pass, as wide as fits in steps of 512 rows;
   otherwise (64 or fewer, a second card, or experts that are not MXFP4) it stages one layer at a time.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
