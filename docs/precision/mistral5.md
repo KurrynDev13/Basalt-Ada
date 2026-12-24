@@ -79,6 +79,7 @@ change columns paired with the flag off on the same rows (the off row is this co
 | R | KLD mean | Top-1 | PPL ratio | KLD increase | Top-1 change, points | Entries dropped |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | off | 0.00605 ± 0.00016 | 97.32% | 1.0053 | | | 0 |
+| 9 | 0.00658 ± 0.00017 | 97.19% | 1.0058 | +0.00055 ± 0.00004 | -0.13 ± 0.02 | 1.2% |
 | 8 | 0.00748 ± 0.00019 | 97.04% | 1.0069 | +0.00142 ± 0.00005 | -0.28 ± 0.02 | 2.6% |
 | 6 | 0.01071 ± 0.00028 | 96.49% | 1.0105 | +0.00465 ± 0.00016 | -0.83 ± 0.03 | 5.6% |
 | 4 | 0.01793 ± 0.00051 | 95.57% | 1.0196 | +0.01187 ± 0.00042 | -1.75 ± 0.05 | 9.1% |
@@ -86,15 +87,28 @@ change columns paired with the flag off on the same rows (the off row is this co
 
 What is dropped depends on which experts the card holds and on how wide the windows are, so on the drafter and the context
 length, not only on R. The suite scores without a drafter; serving runs with one, at R = 4, dropped 13.4% to 14.1% of all
-entries against 9.1% here, so the cost there can be higher than this table's. The flag alone (R = 9) is not scored.
+entries against 9.1% here, so the cost there can be higher than this table's. The R = 9 row, the flag alone, is a later run
+against its own flag-off arm (mean KLD 0.00603).
 
 A card that holds fewer experts drops far more at the same R, and loses far more for it. On an 8 GB card, which holds 18 of
 512 experts a layer (the table's card held 189), a slice of 21 conversations (26,133 rows) scored mean KLD 0.0054 with the
 flag off, 0.0103 at R = 8, 0.024 at R = 6 and 0.057 at R = 4, dropping 8%, 18% and 30% of all entries, for a decode gain of
-1.06x, 1.17x and 1.24x.
+1.06x, 1.17x and 1.24x. That build also had a change to prompt reads that is not in this version; reads are never filtered.
+The table's card held to 173 a layer (`--expert-cache 5017`) loses a little more at each R: against 0.0060 off, mean KLD 0.0077,
+0.0112 and 0.0194 at R = 8, 6 and 4, top-1 -0.32, -0.90 and -1.91 points, dropping 2.9%, 6.3% and 10.0%.
 
-Decode at R = 4 against the flag off (`basalt-bench -t conv,struct,prose -p 16384,65536 -r 2 --seed 1`, A B B A, 187 of 512
-experts a layer on the card): conv 1.26x, struct 1.09x, prose 1.12x; prompt reads unchanged. Other values of R are not timed.
+Decode against the flag off (`basalt-bench -t conv,struct,prose -r 2 --seed 1`, which drafts; 191 of 512 experts a layer on the
+card; each setting run twice in mirrored order):
+
+| R | conv | struct | prose | Entries dropped |
+| --- | ---: | ---: | ---: | ---: |
+| 9 | 1.04x | 0.99x | 1.01x | 1.1% |
+| 8 | 1.08x | 1.01x | 1.03x | 2.6% |
+| 6 | 1.16x | 1.02x | 1.09x | 6.0% |
+| 4 | 1.27x | 1.05x | 1.14x | 11.0% |
+| 2 | 1.30x | 1.11x | 1.17x | 18.5% |
+
+R = 9, the flag alone, gains nothing to speak of. Prompt reads are unchanged (timed at R = 4).
 
 ## Reproduce
 
