@@ -15,6 +15,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/platform/vram_backing.hpp"
+#include "basalt/spec/draft_vocab.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
@@ -62,7 +63,30 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             a3b_pack = shape_of(gm) == kA3bShape;
             // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
             // where they would read the pack's mtp/draft_vocab section
-            if (!o.draft_vocab.empty()) {
+            if (o.draft_vocab == "none") {
+                srcs.mtp_draft_vocab = {};
+            } else if (o.draft_vocab.empty()) {
+                // a pack without a list: the engine's shipped one.  Without a list every draft step reads the whole head
+                // (437 MB in Q5_K).  A list decides what is proposed, never what is kept.  The block drafters' packs
+                // carry their own.
+                if (srcs.mtp_draft_vocab.empty() && !srcs.mtp_dense.empty() && srcs.dflash2.empty() && srcs.dmtp.empty() && n_vocab > 0) {
+                    const std::string path = basalt::platform::install_root() + "/data/draft-vocab/qwen4-mtp.txt";
+                    std::vector<int32_t> ids;
+                    std::string note;
+                    std::string verr = basalt::spec::read_draft_vocab(path, false, (int) n_vocab, (int) n_vocab, 16, ids, note);
+                    auto bytes = std::make_shared<std::vector<uint8_t>>(ids.size() * 4);
+                    if (!ids.empty()) std::memcpy(bytes->data(), ids.data(), bytes->size());
+                    if (verr.empty() && !ids.empty()) verr = basalt::core::draft_list_check(*bytes, n_vocab);
+                    if (verr.empty() && !ids.empty()) {
+                        srcs.mtp_draft_vocab = basalt::core::FileRange(path, 0, bytes->size());
+                        srcs.mtp_draft_vocab.held = std::move(bytes);
+                        basalt::log::info("basalt mtp", "draft vocabulary: %zu tokens from %s", ids.size(), path.c_str());
+                    } else {
+                        basalt::log::info("basalt mtp", "the pack has no draft vocabulary and %s is not one for it (%s): the drafter scores every token",
+                                          path.c_str(), !verr.empty() ? verr.c_str() : note.empty() ? "no such file" : note.c_str());
+                    }
+                }
+            } else {
                 std::string verr = n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
                 if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
                     verr = verr.empty() ? "cannot be read" : verr;
