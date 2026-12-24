@@ -74,7 +74,7 @@ int main() {
     ExpertBufs b;
     b.sort_scr = alloc<uint8_t>(basalt::kernels::moe_sort_scratch(P, NE));
     b.bounds = alloc<int32_t>(NE + 1), b.blk = alloc<int32_t>(NE + 1);
-    b.tok = alloc<int32_t>(P), b.dst = alloc<int32_t>(P), b.exp = alloc<int32_t>(P);
+    b.tok = alloc<int32_t>(P), b.dst = alloc<int32_t>(P);
     b.xq_h = alloc<uint8_t>(mx::act_bytes(P, F));
     void* xq = alloc<uint8_t>(mx::act_bytes(R, LT));
     mx::quantize_tokens(d_lat, R, LT, LT, xq, nullptr);
@@ -86,10 +86,10 @@ int main() {
         // junk in everything a run writes before it reads, so a slice that skips a write cannot pass on the last run's data
         for (const auto& [p, bytes] : {std::pair<void*, size_t>{b.sort_scr, basalt::kernels::moe_sort_scratch(P, NE)},
                                        {b.bounds, (size_t) (NE + 1) * 4}, {b.blk, (size_t) (NE + 1) * 4}, {b.tok, (size_t) P * 4},
-                                       {b.dst, (size_t) P * 4}, {b.exp, (size_t) P * 4}, {b.xq_h, mx::act_bytes(P, F)}})
+                                       {b.dst, (size_t) P * 4}, {b.xq_h, mx::act_bytes(P, F)}})
             if (cudaMemset(p, 0xA5, bytes) != cudaSuccess) return false;
         for (size_t i = 0; i + 1 < cuts.size(); ++i)
-            expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, P, d_out, nullptr, cuts[i], cuts[i + 1]);
+            expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, P, d_out, nullptr, false, false, nullptr, cuts[i], cuts[i + 1]);
         out.resize(n_out);
         return cudaMemcpy(out.data(), d_out, n_out * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
     };
