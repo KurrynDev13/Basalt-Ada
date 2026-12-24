@@ -411,7 +411,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
         return false;
     }
     if (!p.ready(stream, err, true)) return false;   // the last window's copies have landed
-    if (p.tier->route_lossy()) p.tier->publish_held(stream);   // what the cards hold now, ahead of the window's first router
+    if (!draft && p.tier->route_lossy()) p.tier->publish_held(stream);   // what the cards hold now, ahead of the window's first router
     return true;
 }
 

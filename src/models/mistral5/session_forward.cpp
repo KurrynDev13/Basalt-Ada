@@ -57,7 +57,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, decode);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) decode << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const bool skip = decode && m_.experts()->tier()->route_lossy();   // only then does the body depend on it
+            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) skip << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
