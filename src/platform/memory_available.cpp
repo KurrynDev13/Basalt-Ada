@@ -511,6 +511,7 @@ std::string ram_low_text(uint64_t avail, uint64_t floor, bool commit) {
 void release_free_heap() {
 #if defined(_WIN32)
     (void) _heapmin();
+    (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
 #elif defined(__GLIBC__)
     (void) malloc_trim(0);
 #endif
