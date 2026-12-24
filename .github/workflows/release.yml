@@ -48,6 +48,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if [[ "$TAG" == *-* ]]; then
+            echo "Skipping upstream vX.Y.Z changelog gate for fork tag $TAG"
+            exit 0
+          fi
           mkdir "$RUNNER_TEMP/at-tag"
           git archive "$TAG" docs/changelog | tar -x -C "$RUNNER_TEMP/at-tag"
           python3 tools/check_changelog.py --release "$TAG" --history --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/at-tag/docs/changelog"
