@@ -3,12 +3,13 @@
 // token count and the split-K workspace pick (the few-token GEMV, the Tiny / Small / Mid / Big tiles, split K,
 // stream-K), and what the workspace's paths store is what the tiles alone store. Then a Qwen4-35B-A3B read's int8
 // shapes at 16739 tokens and the tile paths around the epilogue's scale copy against a CPU reference of the same
-// arithmetic, FP32 and BF16. A product repeated beside copy traffic on another stream (host-to-device and
-// device-to-device) keeps its quiet bits, at a call length for each tile: a stage refilled before every consumer's
-// shared reads completed shows up only under such timing. --stress N: that repeat count (default 100; 0 only with
-// --bench, which skips the repeat). --bench: after the checks, the prompt read's int8 shapes at 16739 tokens and a K
-// sweep over 12288 rows on the 128 x 256 tiles, per epilogue; a fit of the time a tile against its K stages splits it
-// into a cost a stage and a fixed cost a tile. BASALT_I8_RASTER applies as in the engine.
+// arithmetic, FP32 and BF16. Windows of a plane keep the bits of the whole plane's product. A product repeated
+// beside copy traffic on another stream (host-to-device and device-to-device) keeps its quiet bits, at a call length
+// for each tile: a stage refilled before every consumer's shared reads completed shows up only under such timing.
+// --stress N: that repeat count (default 100; 0 only with --bench, which skips the repeat). --bench: after the
+// checks, the prompt read's int8 shapes at 16739 tokens and a K sweep over 12288 rows on the 128 x 256 tiles, per
+// epilogue; a fit of the time a tile against its K stages splits it into a cost a stage and a fixed cost a tile.
+// BASALT_I8_RASTER applies as in the engine.
 #include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
@@ -330,6 +331,42 @@ int cpu_parity_all() {
     return bad;
 }
 
+// A token's output bits do not depend on the call's token count or on the token's place in it: windows of one plane, on
+// both sides of the token counts where the tile changes, against the same tokens of the whole plane's product.
+int window_parity() {
+    std::mt19937 rng(29);
+    constexpr int64_t K = 2048, R = 2048;
+    Pool pool;
+    void* act = pool.get(i8::plane_bytes(kT, K));
+    void* w = pool.get(i8::plane_bytes(R, K));
+    fill_plane(act, kT, K, rng);
+    fill_plane(w, R, K, rng);
+    float* all = static_cast<float*>(pool.get((size_t) (kT * R) * 4));
+    float* part = static_cast<float*>(pool.get((size_t) (kT * R) * 4));
+    char* sub = static_cast<char*>(pool.get(i8::plane_bytes(kT, K)));
+    i8::Segment sg{w, R, all, R};
+    i8::gemm_segmented(&sg, 1, K, act, kT, i8::Epilogue::Store, nullptr);
+    std::vector<float> want((size_t) (kT * R)), got;
+    CK(cudaMemcpy(want.data(), all, want.size() * 4, cudaMemcpyDeviceToHost));
+    sg.dst = part;
+    int bad = 0;
+    for (const int64_t n : {1, 64, 65, 1024, 1344, 1345, 2048, 2049, 4096, 9000})
+        for (const int64_t t0 : {(int64_t) 0, (int64_t) 63, (int64_t) 1000, kT - n}) {
+            CK(cudaMemcpy(sub, static_cast<char*>(act) + t0 * K, (size_t) (n * K), cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(i8::plane_scales(sub, n, K), i8::plane_scales(act, kT, K) + t0, (size_t) n * 4,
+                          cudaMemcpyDeviceToDevice));
+            i8::gemm_segmented(&sg, 1, K, sub, n, i8::Epilogue::Store, nullptr);
+            got.assign((size_t) (n * R), 0.0f);
+            CK(cudaMemcpy(got.data(), part, got.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(got.data(), want.data() + t0 * R, got.size() * 4) == 0) continue;
+            std::printf("FAIL   tokens [%lld, %lld) alone differ from the %lld-token product\n", (long long) t0,
+                        (long long) (t0 + n), (long long) kT);
+            ++bad;
+        }
+    std::printf("%s   windows of 1 to 9000 tokens at 4 places: %s\n", bad ? "FAIL" : "ok", bad ? "differ" : "the whole product's bits");
+    return bad;
+}
+
 int per_cta(const std::vector<int64_t>& rows) {
     int sms = 0;
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
@@ -502,6 +539,7 @@ int main(int argc, char** argv) {
         CK(cudaFree(w)); CK(cudaFree(w2)); CK(cudaFree(wf)); CK(cudaFree(ws));
     }
     bad += cpu_parity_all();
+    bad += window_parity();
     if (stress == 0) std::printf("skip: the copy-traffic repeat (--stress 0)\n");
     if (stress > 0) {
         cudaStream_t s1 = nullptr, s2 = nullptr;
