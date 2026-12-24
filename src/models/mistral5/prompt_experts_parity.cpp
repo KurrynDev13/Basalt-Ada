@@ -1,7 +1,9 @@
 // src/models/mistral5/prompt_experts_parity.cpp - the prompt's expert products run in slices of the experts against one call
 // over all of them, bit for bit: random MXFP4 experts of the model's matrix shape, random routes (some pairs left out).
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "kernels/cpu/sectors/async.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -106,8 +108,21 @@ int main() {
                 }
             CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
         }
+        std::vector<float> by_rows;   // the first layout's rows: the others hold the same weights
         for (const char* layout : {"rows", "columns", "sectors"}) {
             colmajor = !std::strcmp(layout, "columns"), sectors = !std::strcmp(layout, "sectors");
+            // the down weights as the tier stores them in this layout: read as anything else, codes would pass for scales
+            std::vector<uint8_t> stored = host;
+            if (colmajor)
+                for (int e = 0; e < NE; ++e) basalt::kernels::cpu::mxfp4_permute_down_colmajor(stored.data() + e * stride + mat, LT, F);
+            CHECK(cudaMemcpy(blobs, stored.data(), stored.size(), cudaMemcpyHostToDevice));
+            if (sectors) {
+                std::vector<uint8_t*> planes(NE);
+                for (int e = 0; e < NE; ++e) planes[e] = blobs + e * stride + mat;
+                bool valid = false;
+                if (!basalt::kernels::resident_mxfp4(planes.data(), NE, false, valid) || !valid)
+                    return std::fprintf(stderr, "FAIL the down weights did not go into sectors\n"), 1;
+            }
             if (!run({0, NE}, whole))
                 return std::fprintf(stderr, "the whole product failed: %s\n", cudaGetErrorString(cudaGetLastError())), 1;
             size_t nonzero = 0;
@@ -117,6 +132,10 @@ int main() {
             }
             if (nonzero < n_out / 2)
                 return std::fprintf(stderr, "FAIL the whole product wrote only %zu of %zu values\n", nonzero, n_out), 1;
+            if (by_rows.empty()) by_rows = whole;
+            const bool alike = std::memcmp(by_rows.data(), whole.data(), n_out * 4) == 0;
+            std::printf("%s routes, down %s, against rows: %s\n", skewed ? "skewed" : "even", layout, alike ? "identical" : "FAIL differs");
+            failed += !alike;
             for (const std::vector<int>& cuts :
                  {std::vector<int>{0, 64, NE}, {0, 1, 2, 9, 40, 48, 95, NE}, {0, 17, 34, 51, 68, 85, NE}}) {
                 if (!run(cuts, sliced)) return std::fprintf(stderr, "a sliced product failed\n"), 1;
