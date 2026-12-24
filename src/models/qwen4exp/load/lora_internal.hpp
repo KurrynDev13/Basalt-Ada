@@ -1,0 +1,491 @@
+// src/models/qwen4exp/load/lora_internal.hpp - the parts of --lora that are arithmetic and order, with no card in
+// sight: the safetensors reader (with its metadata OWNED by the caller), PEFT's checkpoint key naming, the module
+// rules, the GDN stored-order map and the merge itself. lora.cpp is the device I/O around them; the tests under
+// tests/models/qwen4exp are the other half of this boundary - they include this header directly and never touch a GPU.
+//
+// The conventions reproduced here are the converter's (tools/convert i8_quantize and model_sections gdn_index); see
+// lora.cpp for which and why. Fixes carried from the closed PR #102's review, marked [fix] below:
+//   * metadata lifetime - parse_safetensors hands back an owned value, never a pointer into its own frame;
+//   * PEFT key naming - checkpoint keys arrive wrapped as base_model.model.<path>.lora_A.weight and are unwrapped.
+#pragma once
+
+#include "basalt/artifact/dequant.hpp"
+#include "basalt/core/model_file.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace basalt::models::qwen4exp {
+namespace lora_internal {
+
+using basalt::core::Json;
+
+// ---- the safetensors file: an 8-byte little-endian header length, a JSON header, then the tensors' bytes
+
+struct Entry {
+    std::string dtype;
+    std::vector<int64_t> shape;
+    int64_t begin = 0, end = 0;   // within the data section
+};
+
+inline bool read_file(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        err = "cannot open '" + path + "'";
+        return false;
+    }
+    const std::streamoff sz = f.tellg();
+    if (sz < 8) {
+        err = "'" + path + "' is too small to be a safetensors file";
+        return false;
+    }
+    out.resize((size_t) sz);
+    f.seekg(0);
+    if (!f.read(reinterpret_cast<char*>(out.data()), sz)) {
+        err = "cannot read '" + path + "'";
+        return false;
+    }
+    return true;
+}
+
+// [fix] The metadata comes back as an owned value: PR #102 returned a pointer into this function's local header, and
+// by the time apply_lora read rank and alpha through it the header was already destroyed. `metadata` is reset here -
+// a file without __metadata__ leaves it Null, which meta_number reads as "no such key".
+inline bool parse_safetensors(const std::vector<uint8_t>& buf, std::map<std::string, Entry>& entries, uint64_t& data_base,
+                              Json& metadata, std::string& err) {
+    if (buf.size() < 8) {
+        err = "the file is too small to be a safetensors file";
+        return false;
+    }
+    uint64_t hdr_len = 0;
+    std::memcpy(&hdr_len, buf.data(), 8);
+    if (hdr_len == 0 || 8 + hdr_len > buf.size()) {
+        err = "invalid safetensors header length";
+        return false;
+    }
+    Json hdr;
+    if (!basalt::core::parse_json(reinterpret_cast<const char*>(buf.data() + 8), (size_t) hdr_len, hdr, err)) {
+        err = "safetensors JSON header: " + err;
+        return false;
+    }
+    if (!hdr.is_object()) {
+        err = "safetensors header is not an object";
+        return false;
+    }
+    data_base = 8 + hdr_len;
+    const uint64_t data_bytes = buf.size() - data_base;
+    metadata = Json{};
+    for (const auto& kv : hdr.members) {
+        const std::string& name = kv.first;
+        const Json& val = kv.second;
+        if (name == "__metadata__") {
+            if (val.is_object()) metadata = val;   // owned: a copy, not a view into hdr
+            continue;
+        }
+        if (!val.is_object()) {
+            err = "safetensors entry '" + name + "' is not an object";
+            return false;
+        }
+        const Json* dt = val.get("dtype");
+        const Json* sh = val.get("shape");
+        const Json* off = val.get("data_offsets");
+        if (!dt || !dt->is_string() || !sh || !sh->is_array() || !off || !off->is_array() || off->items.size() != 2) {
+            err = "safetensors entry '" + name + "' is missing dtype/shape/data_offsets";
+            return false;
+        }
+        Entry e;
+        e.dtype = dt->s;
+        for (const Json& s : sh->items) {
+            if (!s.is_number()) {
+                err = "safetensors entry '" + name + "' has a non-integer shape";
+                return false;
+            }
+            e.shape.push_back(s.i64());
+        }
+        int64_t b[2] = {0, 0};
+        for (int i = 0; i < 2; ++i) {
+            const Json& o = off->items[i];
+            if (!o.is_number()) {
+                err = "safetensors entry '" + name + "' has non-integer data_offsets";
+                return false;
+            }
+            b[i] = o.i64();
+        }
+        if (b[0] < 0 || b[1] < b[0] || (uint64_t) b[1] > data_bytes) {
+            err = "safetensors entry '" + name + "' has out-of-range data_offsets";
+            return false;
+        }
+        e.begin = b[0];
+        e.end = b[1];
+        entries.emplace(name, std::move(e));
+    }
+    if (entries.empty()) {
+        err = "the safetensors file holds no tensors";
+        return false;
+    }
+    return true;
+}
+
+// rank/alpha as the file states them: a number, or a string holding one (PEFT writes strings)
+inline bool meta_number(const Json* md, const char* key, int64_t& out) {
+    if (md == nullptr) return false;
+    const Json* v = md->get(key);
+    if (v == nullptr) return false;
+    if (v->is_number()) {
+        out = v->i64();
+        return out > 0;
+    }
+    if (v->is_string()) {
+        errno = 0;
+        char* endp = nullptr;
+        const long long n = std::strtoll(v->s.c_str(), &endp, 10);
+        if (errno != 0 || endp == v->s.c_str() || *endp != '\0' || n <= 0) return false;
+        out = n;
+        return true;
+    }
+    return false;
+}
+
+// ---- the adapter's own config, beside the file: what PEFT actually saves rank and alpha in. save_pretrained writes
+// adapter_config.json next to adapter_model.safetensors with "r" and "lora_alpha", and its safetensors header only
+// ever says {"format": "pt"} (peft v0.17.1, peft_model.py's save_pretrained). --lora takes the file alone, so the
+// config is consulted when the header lacks a usable pair; a missing config is not an error by itself - the caller
+// reports what it could not find. rslora and DoRA scale or extend the delta beyond B @ A * alpha / rank, which v1
+// does not merge: they are refused by name rather than silently mis-scaled.
+struct AdapterConfig {
+    bool found = false;
+    int64_t rank = 0, alpha = 0;
+    bool rslora = false, dora = false;
+};
+
+inline bool read_adapter_config(const std::string& safetensors_path, AdapterConfig& cfg, std::string& err) {
+    const size_t slash = safetensors_path.find_last_of("/\\");
+    const std::string dir = slash == std::string::npos ? std::string() : safetensors_path.substr(0, slash + 1);
+    const std::string path = dir + "adapter_config.json";
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;   // absent: the caller's own message covers it
+    const std::streamoff sz = f.tellg();
+    std::vector<uint8_t> buf((size_t) sz);
+    f.seekg(0);
+    if (sz > 0 && !f.read(reinterpret_cast<char*>(buf.data()), sz)) {
+        err = "cannot read '" + path + "'";
+        return false;
+    }
+    Json j;
+    if (!basalt::core::parse_json(reinterpret_cast<const char*>(buf.data()), (size_t) sz, j, err)) {
+        err = "adapter_config.json: " + err;
+        return false;
+    }
+    if (!j.is_object()) {
+        err = "adapter_config.json is not an object";
+        return false;
+    }
+    cfg.found = true;
+    const Json* r = j.get("r");
+    const Json* a = j.get("lora_alpha");
+    if (r != nullptr && r->is_number()) cfg.rank = r->i64();
+    if (a != nullptr && a->is_number()) cfg.alpha = a->i64();
+    const Json* rs = j.get("use_rslora");
+    if (rs != nullptr && rs->type == Json::Type::Bool && rs->b) cfg.rslora = true;
+    const Json* d = j.get("use_dora");
+    if (d != nullptr && d->type == Json::Type::Bool && d->b) cfg.dora = true;
+    return true;
+}
+
+// ---- the storage orders
+
+enum class Perm { None, Rows, Cols };
+
+// rank/alpha for a merge, from the file's own statements: PEFT-style safetensors metadata first ("rank"/"alpha",
+// numbers or strings), then - because save_pretrained keeps them only in the sibling adapter_config.json, its header
+// saying just {"format": "pt"} - that config beside the file. rslora and DoRA scale or extend the delta beyond
+// B @ A * alpha / rank, which v1 does not merge: refused by name rather than silently mis-scaled. False with err.
+inline bool resolve_rank_alpha(const std::string& safetensors_path, const Json& metadata, int64_t& rank, int64_t& alpha,
+                               std::string& err) {
+    if (meta_number(&metadata, "rank", rank) && meta_number(&metadata, "alpha", alpha)) return true;
+    AdapterConfig cfg;
+    std::string cerr;
+    if (read_adapter_config(safetensors_path, cfg, cerr) && cfg.rank > 0 && cfg.alpha > 0) {
+        if (cfg.rslora || cfg.dora) {
+            err = safetensors_path + ": its adapter scales the delta with " + (cfg.rslora ? "rslora" : "DoRA") +
+                  "; v1 merges B @ A * alpha / rank only";
+            return false;
+        }
+        rank = cfg.rank;
+        alpha = cfg.alpha;
+        return true;
+    }
+    if (!cerr.empty()) {
+        err = safetensors_path + ": " + cerr + "; its metadata lacks a usable rank/alpha (PEFT writes both into the "
+              "safetensors header, or keeps them in an adapter_config.json beside the file); --lora needs them";
+    } else {
+        err = "its metadata lacks a usable rank/alpha (PEFT writes both into the safetensors header, or keeps them in "
+              "an adapter_config.json beside the file); --lora needs them";
+    }
+    return false;
+}
+
+// model_sections.py gdn_block_source / gdn_index for one position: the checkpoint row or column a GGUF position
+// above `first` holds.  Identity below `first`.
+inline int64_t gdn_src(int64_t pos, int64_t first, int64_t v_heads, int64_t k_heads, int64_t head) {
+    if (pos < first) return pos;
+    const int64_t b = (pos - first) / head;
+    const int64_t lane = (pos - first) % head;
+    const int64_t src_head = (b % k_heads) * (v_heads / k_heads) + b / k_heads;
+    return first + src_head * head + lane;
+}
+
+// ---- the modules v1 merges: the checkpoint name -> the pack's canonical tensor, its stored order and its pattern.
+// A file naming anything else is refused by that name - a silently skipped module would be a subtly wrong model,
+// not a smaller one.
+struct ModuleRule {
+    const char* suffix;
+    const char* pat;   // the canonical name's printf pattern, %lld for the layer
+    Perm perm;
+    bool gdn_first;    // Rows tensors whose `first` is 2*k*d (the q and k channels) rather than 0
+};
+
+inline constexpr ModuleRule kRules[] = {
+    {"linear_attn.in_proj_qkv", "blk.%lld.attn_qkv.weight", Perm::Rows, true},
+    {"linear_attn.in_proj_z", "blk.%lld.attn_gate.weight", Perm::Rows, false},
+    {"linear_attn.out_proj", "blk.%lld.ssm_out.weight", Perm::Cols, false},
+    {"self_attn.q_proj", "blk.%lld.attn_q.weight", Perm::None, false},
+    {"self_attn.k_proj", "blk.%lld.attn_k.weight", Perm::None, false},
+    {"self_attn.v_proj", "blk.%lld.attn_v.weight", Perm::None, false},
+    {"self_attn.o_proj", "blk.%lld.attn_output.weight", Perm::None, false},
+    {"mlp.shared_expert.gate_proj", "blk.%lld.ffn_gate_shexp.weight", Perm::None, false},
+    {"mlp.shared_expert.up_proj", "blk.%lld.ffn_up_shexp.weight", Perm::None, false},
+    {"mlp.shared_expert.down_proj", "blk.%lld.ffn_down_shexp.weight", Perm::None, false},
+};
+
+inline std::string canonical_name(const ModuleRule& rule, int64_t layer) {
+    char buf[96];
+    std::snprintf(buf, sizeof buf, rule.pat, (long long) layer);
+    return buf;
+}
+
+// ---- [fix] PEFT checkpoint key naming. save_pretrained stores each adapter tensor as
+// base_model.model.<path>.lora_A.weight / .lora_B.weight: the LoraModel/PeftModel wrapper prefix and the
+// nn.Parameter's ".weight" attribute (peft v0.17.1 docs/source/developer_guides/checkpoint.md). PR #102 matched only
+// bare keys ending in .lora_A/.lora_B, so a real checkpoint held nothing it could map and died at "holds no mappable
+// LoRA tensors". unwrap removes exactly those two decorations - the suffix first, then the prefix - and nothing else,
+// so files written without either wrapper still match as before. `bare` is the key with both removed; callers judge
+// A/B-ness on it and report errors under the ORIGINAL name.
+inline void peft_unwrap(const std::string& key, std::string& bare) {
+    bare = key;
+    static constexpr char kSuffix[] = ".weight";
+    if (bare.size() >= sizeof(kSuffix) - 1 && std::equal(bare.end() - (sizeof(kSuffix) - 1), bare.end(), kSuffix))
+        bare.erase(bare.size() - (sizeof(kSuffix) - 1));
+    static constexpr char kWrap[] = "base_model.model.";
+    if (bare.size() >= sizeof(kWrap) - 1 && std::equal(bare.begin(), bare.begin() + (sizeof(kWrap) - 1), kWrap))
+        bare.erase(0, sizeof(kWrap) - 1);
+}
+
+// One mappable tensor pair: the rule it matched, its layer, the pack's canonical name and the file's two keys.
+struct LoraPair {
+    const ModuleRule* rule = nullptr;
+    int64_t layer = 0;
+    std::string canonical;
+    std::string a_key, b_key;
+};
+
+// Collect the file's A/B pairs by canonical name.  Entries that are not LoRA tensors at all are ignored; a LoRA
+// tensor whose module v1 does not merge is refused by name. Keys are unwrapped first (peft_unwrap); every message
+// names the key as the file wrote it.
+inline bool collect_pairs(const std::map<std::string, Entry>& entries, int64_t n_layers,
+                          std::map<std::string, LoraPair>& pairs, std::string& err) {
+    const std::string prefix = "model.layers.";
+    for (const auto& kv : entries) {
+        const std::string& key = kv.first;
+        std::string bare;
+        peft_unwrap(key, bare);
+        if (bare.size() < 7) continue;
+        const bool is_a = std::equal(bare.end() - 7, bare.end(), ".lora_A");
+        const bool is_b = !is_a && std::equal(bare.end() - 7, bare.end(), ".lora_B");
+        if (!is_a && !is_b) continue;
+        const std::string base = bare.substr(0, bare.size() - 7);
+        if (base.compare(0, prefix.size(), prefix) != 0) {
+            err = key + ": not a model.layers.<n>.<module>.lora_A/B tensor";
+            return false;
+        }
+        // The layer number accumulates from zero: no digits is "p still at the prefix", not a sentinel value that
+        // the accumulation would then corrupt (-1 * 10 + 0 = -10 for layer 0).  A huge number stops growing past
+        // the model's size and the dot check below refuses it.
+        size_t p = prefix.size();
+        int64_t layer = 0;
+        while (p < base.size() && base[p] >= '0' && base[p] <= '9') {
+            if (layer > n_layers) break;
+            layer = layer * 10 + (base[p++] - '0');
+        }
+        if (p == prefix.size() || p >= base.size() || base[p] != '.' || layer >= n_layers) {
+            err = key + ": not a model.layers.<n>.<module> tensor of this " + std::to_string(n_layers) + "-layer model";
+            return false;
+        }
+        const std::string module = base.substr(p + 1);
+        const ModuleRule* rule = nullptr;
+        for (const ModuleRule& r : kRules) {
+            if (module == r.suffix) {
+                rule = &r;
+                break;
+            }
+        }
+        if (rule == nullptr) {
+            err = key + ": module '" + module + "' is not a merge target in v1 (attention and shared-expert "
+                  "projections only)";
+            return false;
+        }
+        const std::string canon = canonical_name(*rule, layer);
+        LoraPair& pr = pairs[canon];
+        pr.rule = rule;
+        pr.layer = layer;
+        pr.canonical = canon;   // the map key alone is not enough: the merge looks tensors up by this field
+        if (is_a) {
+            if (!pr.a_key.empty()) {
+                err = key + ": two lora_A tensors map to the same '" + pr.canonical + "'";
+                return false;
+            }
+            pr.a_key = key;
+        } else {
+            if (!pr.b_key.empty()) {
+                err = key + ": two lora_B tensors map to the same '" + pr.canonical + "'";
+                return false;
+            }
+            pr.b_key = key;
+        }
+    }
+    if (pairs.empty()) {
+        err = "holds no mappable LoRA tensors";
+        return false;
+    }
+    for (const auto& kv : pairs) {
+        const LoraPair& pr = kv.second;
+        if (pr.a_key.empty() || pr.b_key.empty()) {
+            err = pr.canonical + ": the file has " + (pr.a_key.empty() ? "lora_B but no lora_A" : "lora_A but no lora_B");
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- one pair's tensors against the pack projection they would merge into. The messages are apply_lora's own, kept
+// here so a test can refuse without a card: dtype BF16 only (v1), shapes [rank, in] and [out, rank], byte sizes
+// agreeing with them.
+inline bool pair_tensors_ok(const std::string& canon, const Entry& ae, const Entry& be, int64_t in, int64_t out,
+                            int64_t rank, std::string& err) {
+    if (ae.dtype != "BF16" || be.dtype != "BF16") {
+        err = canon + ": its A/B matrices are " + ae.dtype + "/" + be.dtype + "; v1 merges BF16 only";
+        return false;
+    }
+    if (ae.shape.size() != 2 || ae.shape[0] != rank || ae.shape[1] != in) {
+        err = canon + ": A is [" + std::to_string(ae.shape.size() > 0 ? ae.shape[0] : -1) + ", " +
+              std::to_string(ae.shape.size() > 1 ? ae.shape[1] : -1) + "], expected [rank=" + std::to_string(rank) +
+              ", in=" + std::to_string(in) + "]";
+        return false;
+    }
+    if (be.shape.size() != 2 || be.shape[0] != out || be.shape[1] != rank) {
+        err = canon + ": B is [" + std::to_string(be.shape.size() > 0 ? be.shape[0] : -1) + ", " +
+              std::to_string(be.shape.size() > 1 ? be.shape[1] : -1) + "], expected [out=" + std::to_string(out) +
+              ", rank=" + std::to_string(rank) + "]";
+        return false;
+    }
+    if ((uint64_t)(ae.end - ae.begin) != (uint64_t) 2 * rank * in ||
+        (uint64_t)(be.end - be.begin) != (uint64_t) 2 * out * rank) {
+        err = canon + ": its A/B byte sizes disagree with their shapes";
+        return false;
+    }
+    return true;
+}
+
+// The permuted tensors' stored order must match the model's own GDN geometry, or the merge would read the wrong rows
+// or columns. On success `first` is where the permutation starts (0 for a tensor v1 does not permute).
+inline bool gdn_order_ok(const ModuleRule& rule, int64_t k_heads, int64_t v_heads, int64_t head_dim, int64_t out,
+                         int64_t in, int64_t& first, std::string& err) {
+    first = 0;
+    if (rule.perm == Perm::None) return true;
+    if (k_heads <= 0 || v_heads % k_heads != 0 || head_dim <= 0) {
+        err = "the model's GDN geometry is unusable for its stored order";
+        return false;
+    }
+    first = rule.gdn_first ? 2 * k_heads * head_dim : 0;
+    const int64_t n = rule.perm == Perm::Rows ? out : in;
+    if (n <= first || (n - first) % head_dim != 0 || (n - first) / head_dim != v_heads) {
+        err = "its stored order does not match the model's GDN geometry (" + std::to_string(out) + "x" +
+              std::to_string(in) + ", k=" + std::to_string(k_heads) + " v=" + std::to_string(v_heads) + " d=" +
+              std::to_string(head_dim) + ")";
+        return false;
+    }
+    return true;
+}
+
+// One tensor's rows on the host: dequantize each row, add its delta (B's checkpoint row against A, scaled by
+// alpha/rank), requantize by the converter's rule and store the new codes and scales back over the inputs.
+// `a`/`b` are already float32; `col_src` is null unless the tensor's columns are stored permuted (Cols).
+// `thread_cap` bounds the worker count (the default is all cores, at most 16); rows are independent and each
+// element's sum runs over the rank in one fixed order, so a merge is bit-identical whatever the thread count -
+// which is why a test can pin it to 1 and compare.
+inline void merge_rows(int64_t in, int64_t out, int64_t rank, float lora_scale, const float* a, const float* b, Perm perm,
+                       int64_t first, int64_t k_heads, int64_t v_heads, int64_t head_dim,
+                       const std::vector<int64_t>* col_src, uint8_t* codes, float* scales, int thread_cap = 16) {
+    unsigned hw = std::thread::hardware_concurrency();
+    const int nthreads = (int) std::min<unsigned>(hw ? hw : 1, (unsigned) std::max(1, thread_cap));
+    auto worker = [&](int64_t r0, int64_t r1) {
+        std::vector<float> w((size_t) in);
+        for (int64_t j = r0; j < r1; ++j) {
+            const int64_t src_row = perm == Perm::Rows ? gdn_src(j, first, v_heads, k_heads, head_dim) : j;
+            const float row_scale = scales[j];
+            for (int64_t c = 0; c < in; ++c) w[c] = (float)(int8_t) codes[(size_t) j * in + c] * row_scale;
+            const float* brow = b + (size_t) src_row * rank;
+            for (int64_t kk = 0; kk < rank; ++kk) {
+                const float bv = brow[kk];
+                if (bv == 0.0f) continue;
+                const float scaled = bv * lora_scale;
+                const float* arow = a + (size_t) kk * in;
+                if (col_src == nullptr) {
+                    for (int64_t c = 0; c < in; ++c) w[c] += scaled * arow[c];
+                } else {
+                    for (int64_t c = 0; c < in; ++c) w[c] += scaled * arow[(*col_src)[c]];
+                }
+            }
+            // i8_quantize's row rule: amax / 127 stored as float32, codes against that stored scale to nearest with
+            // ties to even, clamped to +/-127; a zero scale's codes are zero.
+            float amax = 0.0f;
+            for (int64_t c = 0; c < in; ++c) {
+                const float x = std::fabs(w[c]);
+                if (x > amax) amax = x;
+            }
+            const float s = amax / 127.0f;
+            scales[j] = s;
+            int8_t* crow = reinterpret_cast<int8_t*>(codes + (size_t) j * in);
+            if (s > 0.0f) {
+                for (int64_t c = 0; c < in; ++c) {
+                    float q = std::rintf(w[c] / s);
+                    q = std::fminf(std::fmaxf(q, -127.0f), 127.0f);
+                    crow[c] = (int8_t)(int) q;
+                }
+            } else {
+                std::memset(crow, 0, (size_t) in);
+            }
+        }
+    };
+    const int64_t chunk = (out + nthreads - 1) / nthreads;
+    std::vector<std::thread> ts;
+    for (int t = 0; t < nthreads; ++t) {
+        const int64_t r0 = (int64_t) t * chunk;
+        const int64_t r1 = std::min<int64_t>(out, r0 + chunk);
+        if (r0 >= r1) break;
+        ts.emplace_back(worker, r0, r1);
+    }
+    for (std::thread& th : ts) th.join();
+}
+
+}  // namespace lora_internal
+}  // namespace basalt::models::qwen4exp

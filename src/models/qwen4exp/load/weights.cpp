@@ -8,6 +8,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "lora.hpp"
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
@@ -305,6 +306,27 @@ int weights(Context& context) {
         basalt::log::info("basalt generate", "TP=2: sharded dense_i8 (%.0f MiB/GPU), GDN %lldK/%lldV, QSA %lldQ/%lldKV, shared_ff %lld",
                           (double) bytes / 1048576.0, (long long) g.ssm_k_heads, (long long) g.ssm_v_heads,
                           (long long) g.n_head, (long long) g.n_head_kv, (long long) g.ffn_width());
+    }
+
+    // --lora: the PEFT LoRA merges into the int8 copies just placed - the main card's, so a layer split or stage run
+    // would leave other stages' copies unmerged; refuse those until the merge follows the placement. A serve run with
+    // a peer expert card reads its prompt stages from the BASE file's weights (engine_run.cpp's split_want), which the
+    // merge never touches, so that counts as a stage run here too - conservatively: the split may still turn off later
+    // on what the cards can do.
+    if (!o.lora_path.empty()) {
+        if (multi_gpu || o.gpu_stages || (o.serve && o.peer_device >= 1)) {
+            err = "--lora merges the main card's int8 projections and does not support layer splits, stage runs or "
+                  "peer prompt stages yet; drop them, or start without --lora";
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        // DenseI8::place only QUEUES the int8 reads and points the table at the block: merging now would be overwritten
+        // when place_start lands them. The merge runs after that pass, through `after`, whose steps stop the start on
+        // failure (prompt_split.cpp runs them right after place_start).
+        context.after->push_back([&o, &wt, &g](std::string& e) {
+            if (!apply_lora(o.lora_path, wt, g, e)) return false;
+            return true;
+        });
     }
 
     // The fused hyper-connection read needs the layout where R lags by one pending write; the per-stage measurement

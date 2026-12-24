@@ -46,6 +46,19 @@ int SessionRuntime::init_before_input() {
             bank_hashed = bank.has_value();
             if (bank_hashed) text += " ablate " + std::to_string(*bank);
         }
+        // a merged LoRA adapter steers every weight the conversation's state is computed from, as the bank does: its
+        // whole contents join the identity, and one that does not read in full keeps the disk tier off rather than
+        // restore state another set of weights steered.
+        bool adapter_hashed = true;
+        if (const basalt::model::ModelAdapter* ad = basalt::model::find_adapter(model_.desc().arch); ad != nullptr) {
+            std::string aw, aerr;
+            if (!ad->adapter_identity(o, aw, aerr)) {
+                adapter_hashed = false;
+                basalt::log::warn("basalt serve", "conversation cache on disk off: %s", aerr.c_str());
+            } else if (!aw.empty()) {
+                text += " " + aw;
+            }
+        }
         const uint64_t identity = basalt::core::conversation_store_hash_file(
             o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
         std::string de;
@@ -53,6 +66,8 @@ int SessionRuntime::init_before_input() {
         if (!bank_hashed) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: the direction bank %s did not read in full",
                               o.ablate_file.c_str());
+        } else if (!adapter_hashed) {
+            // named above, where the adapter failed to read in full
         } else if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
         } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {

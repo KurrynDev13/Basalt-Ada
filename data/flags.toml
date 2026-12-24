@@ -154,6 +154,9 @@ top-p.flag = {value = "F", type = "custom", default = 0.95}
 top-p.help_in = "top-k"
 temperature.flag = {value = "F", type = "custom", default = 1.0}
 temperature.help_in = "top-k"
+lora.flag = {value = "FILE", type = "string", models = ["qwen4exp"], by_hand = true}
+lora.help = "a PEFT-style LoRA safetensors file to merge into the dense projections at start\n(every targeted tensor must be one of the pack's int8 copies)"
+lora.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B and Flash-Next: merge a bf16 PEFT LoRA safetensors file (rank/alpha from its metadata, or an adapter_config.json beside it; rslora and DoRA adapters are refused) into the pack's int8-row dense projections at start; every targeted tensor must be one of the pack's int8 copies. Layer splits, stage runs and peer prompt stages are refused."}
 dump-residual.flag = {value = "PATH", type = "string", models = ["qwen4exp"], by_hand = true}
 dump-residual.help = "write the final R (hc x n_embd, f32) for head bisection"
 dump-residual.doc = {binary = "CLI", text = "Write residual or head inputs as f32, for bisecting."}

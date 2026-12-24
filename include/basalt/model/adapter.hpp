@@ -744,6 +744,14 @@ public:
     }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
+    /// The contribution this model's weights make to the disk conversation identity: words appended to the store text
+    /// when the start depends on files beyond the base model - a merged LoRA adapter, say. False + err when such a file
+    /// exists but cannot be hashed in full; the caller then keeps the conversation cache's disk tier off rather than
+    /// restore state another set of weights steered. The default contributes nothing and always succeeds.
+    virtual bool adapter_identity(const program::CommonOptions& o, std::string& words, std::string& err) const {
+        (void) o; (void) words; (void) err;
+        return true;
+    }
     /// The dry run of the start `ask` describes (memory_plan.hpp): every byte it would place on each card and in host RAM,
     /// sized by the rules the start sizes by, from the pack's meta and index sections alone. A model without one sets
     /// `out.reason` (the default).

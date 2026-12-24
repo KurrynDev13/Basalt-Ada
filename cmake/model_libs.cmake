@@ -24,6 +24,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/peers.cpp
   src/models/qwen4exp/load/split.cpp
   src/models/qwen4exp/load/dense_i8.cpp
+  src/models/qwen4exp/load/lora.cpp
   src/models/qwen4exp/load/helpers.cpp
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
@@ -182,6 +183,20 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dense_i8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dense_i8_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dense_i8_test COMMAND qwen4exp_dense_i8_test)
+  # --lora's three logic tests (host only): a real PEFT-shaped file merges through every stored order; every refusal
+  # names its cause and the metadata outlives its parser; the merge equals an independent reference bit for bit.
+  add_executable(qwen4exp_lora_positive_test tests/models/qwen4exp/lora_positive_test.cpp)
+  target_include_directories(qwen4exp_lora_positive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_positive_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_positive_test COMMAND qwen4exp_lora_positive_test)
+  add_executable(qwen4exp_lora_negative_test tests/models/qwen4exp/lora_negative_test.cpp)
+  target_include_directories(qwen4exp_lora_negative_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_negative_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_negative_test COMMAND qwen4exp_lora_negative_test)
+  add_executable(qwen4exp_lora_differential_test tests/models/qwen4exp/lora_differential_test.cpp)
+  target_include_directories(qwen4exp_lora_differential_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_differential_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_differential_test COMMAND qwen4exp_lora_differential_test)
   # what the DFlash 2 loader accepts from a pack: tensor spans and the shapes it rounds (host only)
   add_executable(qwen4exp_dflash2_checks_test tests/models/qwen4exp/dflash2_checks_test.cpp)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

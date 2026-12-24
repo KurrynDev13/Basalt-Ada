@@ -169,6 +169,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `expert-profile` | entry or engine | file | `data/profiles/<arch>-<layers>x<experts>.prof` | Which experts start in VRAM. |
 | `expert-profile-save` | entry or engine | file | off | Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it. |
 | `expert-profile-save-every` | entry or engine | minutes | 10 (`0` = on exit only) | Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only. |
+| `lora` | entry or engine | file | off | Qwen4-35B-A3B and Flash-Next: merge a bf16 PEFT LoRA safetensors file (rank/alpha from its metadata, or an adapter_config.json beside it; rslora and DoRA adapters are refused) into the pack's int8-row dense projections at start; every targeted tensor must be one of the pack's int8 copies. Layer splits, stage runs and peer prompt stages are refused. |
 | `resident-cpu-experts` | entry or engine | switch | off (implied by `resident-experts`) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM. |
 | `vram-elastic` | entry or engine | switch | off | Flash-Next only. Hold the expert cache in segments so `POST /v1/vram` can lend VRAM between requests ([queued while a request runs](../running.md#lending-vram-post-v1vram)). |
 | `vram-segment-mib` | entry or engine | MiB, at least 64 | 512 | Flash-Next only. Segment size for `vram-elastic`. |

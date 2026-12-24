@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/conversation_store.hpp"
 
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
 #include "qwen4exp_kernel_stack.hpp"
@@ -93,6 +94,19 @@ public:
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o,
                     int& code) const override {
         return qwen4exp::apply_flag(row, value, args, static_cast<Options&>(o), code);
+    }
+    // --lora merges an adapter into the pack's weights at start: a conversation saved under one adapter must never be
+    // restored under another, so the whole file joins the disk store's identity, as the direction bank does.
+    bool adapter_identity(const program::CommonOptions& o, std::string& words, std::string& err) const override {
+        const auto& qo = static_cast<const Options&>(o);
+        if (qo.lora_path.empty()) return true;
+        const std::optional<uint64_t> h = basalt::core::conversation_store_hash_file_full(qo.lora_path, 2);
+        if (!h) {
+            err = "the LoRA adapter " + qo.lora_path + " did not read in full";
+            return false;
+        }
+        words = "lora " + std::to_string(*h);
+        return true;
     }
     // The verifier includes the extra rows for prompt lookup. A pack's drafter defaults to 8.
     int planned_spec(const program::CommonOptions& o) const override {

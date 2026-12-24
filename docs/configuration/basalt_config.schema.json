@@ -144,6 +144,7 @@
     "yarn-beta-fast": {"type": ["string", "number"], "description": "Flash-Next and Qwen3.8-27B. YaRN parameters, as in llama.cpp."},
     "yarn-beta-slow": {"type": ["string", "number"], "description": "Flash-Next and Qwen3.8-27B. YaRN parameters, as in llama.cpp."},
     "greedy": {"type": "boolean", "description": "Argmax decoding."},
+    "lora": {"type": ["string", "number"], "description": "Qwen4-35B-A3B and Flash-Next: merge a bf16 PEFT LoRA safetensors file (rank/alpha from its metadata, or an adapter_config.json beside it; rslora and DoRA adapters are refused) into the pack's int8-row dense projections at start; every targeted tensor must be one of the pack's int8 copies. Layer splits, stage runs and peer prompt stages are refused."},
     "dump-residual": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
     "dump-routing": {"type": ["string", "number"], "description": "Routed expert ids and weights per layer and position."},
     "no-capture": {"type": "boolean", "description": "Run layers directly, not as graphs. Needs `--no-pool`."},

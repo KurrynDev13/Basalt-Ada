@@ -72,6 +72,8 @@
 "  --greedy             argmax (the default)\n"
 "  --seed S             enable sampling with this Philox seed\n"
 "  --top-k N --top-p F --temperature F\n"
+"  --lora FILE          a PEFT-style LoRA safetensors file to merge into the dense projections at start\n"
+"                       (every targeted tensor must be one of the pack's int8 copies)\n"
 "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
 "  --dump-routing PATH  write the routed expert ids and weights per layer per position\n"
 "  --no-capture         run the layers directly instead of replaying graphs\n"
