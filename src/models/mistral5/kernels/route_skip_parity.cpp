@@ -264,7 +264,7 @@ void test_route_tail_skip() {
 // ---- the grouped experts' plan past dropped entries ----------------------------------------------------------------
 
 // moe_plan with ids of -1 against the plan written out on the host: a dropped entry is in no group and in no tally, as an
-// expert off the card is. The last window has nothing left on the card.
+// expert off the card is. Every second window has nothing left on the card.
 void test_moe_plan_dropped() {
     const int k = 10;
     std::mt19937 g(31);

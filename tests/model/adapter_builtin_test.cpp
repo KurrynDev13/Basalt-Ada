@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
         const program::GpuModes gm = mt->gpu_modes();
         check(gm.peer == 6 && gm.split == 0 && gm.tensor == 0,
               "mistral5 peer takes the main card and five peers, no split");
-        // its only routing flag: refused without a pack's experts per token, and on more than one card
+        // its only routing flag: refused without a pack's experts per token, and marked as for one card
         const auto o = mt->make_options();
         std::vector<std::string> words = {"basalt", "--route-tail-skip", "3"};
         std::vector<char*> args;
