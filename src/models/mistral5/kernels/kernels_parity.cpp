@@ -65,6 +65,14 @@ std::vector<T> host(const T* p, size_t n) {
     return h;
 }
 
+// The largest |got - ref| over the values.
+double abs_err(const std::vector<float>& got, const std::vector<double>& ref) {
+    double e = 0;
+    for (size_t i = 0; i < ref.size(); ++i)
+        if (const double d = std::fabs((double) got[i] - ref[i]); !(d <= e) && !std::isnan(e)) e = d;
+    return e;
+}
+
 // The largest |got - ref| / (|ref| + floor) over the values.
 double rel_err(const std::vector<float>& got, const std::vector<double>& ref, double floor) {
     double m = 0;
@@ -262,10 +270,10 @@ void test_residual() {
 }
 
 // ---- 2. the DeltaProduct --------------------------------------------------------------------------------------------
-void test_gdp(int steps) {
+void test_gdp(int steps, int heads) {
     GdpShape s;
     s.n = steps;
-    s.heads = 4;   // the release's 24 heads are 24 of these; fewer keep the host reference short
+    s.heads = heads;
     const int R = 37, C = s.conv_cols(), H = s.heads, N = s.n, ABW = H * (1 + N);
     const int64_t ld = C + 64;
     auto proj = rnd((size_t) R * ld, -1, 1, 21), w = rnd((size_t) C * s.conv, -0.5f, 0.5f, 22);
@@ -436,9 +444,16 @@ void test_gdp(int steps) {
             cudaFree(d_S3);
             cudaFree(d_o3);
         }
-        std::printf("gdp %d steps vs FP64: gdp_scan output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", N, rel_err(out, oref, 1e-2),
-                    rel_err(host(d_S, S.size()), S, 1e-2), rel_err(host(d_o2, oref.size()), oref, 1e-2),
-                    rel_err(host(d_S2, S.size()), S, 1e-2));
+        const std::vector<double> scan(out.begin(), out.end());
+        const auto scan_S0 = host(d_S, S.size());
+        const std::vector<double> scan_S(scan_S0.begin(), scan_S0.end());
+        expect(rel_err(whole, scan, 1e-2) < 1e-3 && rel_err(whole_S, scan_S, 1e-2) < 1e-3, "gdp_scan_prompt vs gdp_scan");
+        if (ABW % 4 || LW % 4) expect(whole == out && whole_S == scan_S0, "gdp_scan_prompt off the 16-byte grid is gdp_scan");
+        std::printf("gdp %d heads, %d steps: gdp_scan_prompt max abs / rel error: vs FP64 output %.2e / %.2e, state %.2e / %.2e; "
+                    "vs gdp_scan output %.2e / %.2e, state %.2e / %.2e\n", H, N, abs_err(whole, oref), rel_err(whole, oref, 1e-2),
+                    abs_err(whole_S, S), rel_err(whole_S, S, 1e-2), abs_err(whole, scan), rel_err(whole, scan, 1e-2),
+                    abs_err(whole_S, scan_S), rel_err(whole_S, scan_S, 1e-2));
+        std::printf("gdp %d heads, %d steps: gdp_scan vs FP64: output %.2e state %.2e\n", H, N, rel_err(out, oref, 1e-2), rel_err(scan_S0, S, 1e-2));
         cudaFree(d_abw), cudaFree(d_S2), cudaFree(d_o2);
     }
 
@@ -973,7 +988,9 @@ int main() {
     }
     try {
         test_residual();
-        for (int n = 1; n <= 4; ++n) test_gdp(n);
+        for (int n = 1; n <= 4; ++n) test_gdp(n, 4);
+        test_gdp(2, 2);   // a prompt record off the 16-byte grid
+        test_gdp(GdpShape{}.n, GdpShape{}.heads);   // the release's shape
         bench_gdp();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);

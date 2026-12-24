@@ -939,6 +939,8 @@ void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpSh
 void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream) {
     if (rows <= 0) return;
+    if (ld_ab % 4 || s.heads * (1 + s.n) % 4)   // the records are off the staging's 16-byte grid (2 heads of 2 steps)
+        return gdp_scan(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
     const dim3 grid((unsigned) (s.heads * (kGdpV / kScanBlkRows)));
     const cudaStream_t st = (cudaStream_t) stream;
     const auto go = [&](auto kernel, int n) {
