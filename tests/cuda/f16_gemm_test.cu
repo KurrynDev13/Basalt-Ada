@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
     ok = accuracy(257, 126, 2560, 40, "outlier columns") && ok;
     ok = accuracy(64, 128, 2560, 30000, "past FP16's range") && ok;
     if (argc > 1 && !std::strcmp(argv[1], "--bench"))
-        for (int T : {64, 256, 512, 1024, 2048, 4096, 16384}) { bench(T, 10240, 2560); bench(T, 6144, 2560); bench(T, 2560, 6144); }
+        for (int T : {64, 256, 512, 1024, 2048, 4096, 16384}) { bench(T, 10240, 2560); bench(T, 6144, 2560); bench(T, 2560, 6144); bench(T, 320, 10240); }
     std::printf(ok ? "f16_gemm_test: PASSED\n" : "f16_gemm_test: FAILED\n");
     return ok ? 0 : 1;
 }

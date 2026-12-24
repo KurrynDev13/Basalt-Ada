@@ -14,6 +14,9 @@ namespace basalt::prefill::f16 {
 enum class Out { FP32, BF16 };
 /// Whether the kernel takes these operands on the current device (below sm_90 only: later cards have no such gap).
 bool supported(const uint16_t* X, const uint16_t* W, int64_t T, int64_t N, int64_t K);
+/// Whether T x N makes enough blocks for the card: with fewer than 5/8 of a block an SM, cuBLAS ends sooner (RTX 4090,
+/// N 320, K 10240: 0.037 against 0.189 ms at 512 tokens, the same at 4096).
+bool pays(int64_t T, int64_t N);
 /// Y rows are ldy values apart.  `force_fp32`: every block accumulates in FP32 (the reference form, for tests).
 void gemm(const uint16_t* X, const uint16_t* W, void* Y, Out out, int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream,
           bool force_fp32 = false);

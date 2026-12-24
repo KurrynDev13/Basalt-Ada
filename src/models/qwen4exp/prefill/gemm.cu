@@ -198,11 +198,11 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
     }
 }
 
-// Whether an FP16 product runs on the FP16-accumulate kernel (prefill/f16_gemm.hpp); the thin products stay on theirs.
-// Every width of a shape answers alike, so a token's bits still do not follow the launch.  --exp f16_gemm=0: cuBLAS.
+// Whether an FP16 product runs on the FP16-accumulate kernel (prefill/f16_gemm.hpp); the thin products stay on theirs, and
+// a launch too small to fill the card on cuBLAS.  --exp f16_gemm=0: cuBLAS.
 bool f16_wide(const uint16_t* X, const uint16_t* W, int64_t T, int64_t N, int64_t K) {
     static const bool on = basalt::core::exp_flag("f16_gemm", 1) != 0;
-    return on && N > kThinMaxN && f16::supported(X, W, T, N, K);
+    return on && N > kThinMaxN && f16::supported(X, W, T, N, K) && f16::pays(T, N);
 }
 
 // One handle made ahead of time per device, taken by the first Gemm that starts there.

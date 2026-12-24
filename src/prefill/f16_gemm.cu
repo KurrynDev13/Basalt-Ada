@@ -188,9 +188,13 @@ void launch_tile(Args p, cudaStream_t s) {
     });
     gemm_kernel<Bf16, Force32, kBt><<<(unsigned) (p.tok_tiles * p.row_tiles), threads_of(kBt), smem_of(kBt), s>>>(p);
 }
+int sm_count() {
+    static const int sms = [] { int d = 0, v = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d); return std::max(v, 1); }();
+    return sms;
+}
 template <bool Bf16, bool Force32>
 void launch(const Args& p, cudaStream_t s) {
-    static const int sms = [] { int d = 0, v = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d); return std::max(v, 1); }();
+    const int sms = sm_count();
     // the launch's waves times a tile's time: measured on an RTX 4090, a 256-token tile takes 1.65 times a 128-token one
     const auto cost = [&](int bt) { return ((p.T + bt - 1) / bt * p.row_tiles + sms - 1) / sms * (bt == 256 ? 1.65 : 1.0); };
     if (cost(256) <= cost(128)) launch_tile<Bf16, Force32, 256>(p, s);
@@ -206,6 +210,8 @@ bool supported(const uint16_t* X, const uint16_t* W, int64_t T, int64_t N, int64
     return T > 0 && N > 0 && N % 2 == 0 && K >= kBk && K % kBk == 0 && (((uintptr_t) X | (uintptr_t) W) & 15) == 0;
 #endif
 }
+
+bool pays(int64_t T, int64_t N) { return (T + 127) / 128 * ((N + kBr - 1) / kBr) >= 5 * sm_count() / 8; }
 
 void gemm(const uint16_t* X, const uint16_t* W, void* Y, Out out, int64_t T, int64_t N, int64_t K, int64_t ldy, void* stream,
           bool force_fp32) {
