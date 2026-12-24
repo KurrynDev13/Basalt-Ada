@@ -191,7 +191,10 @@ Flow Request::restore() {
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
     // every source checks its own control-vector state: a parked conversation may hold the wanted one when the live
     // conversation does not
-    if (runtime_.o.prompt_cache > 0) respell_prompt();
+    // Keep the model's prefill checkpoints and their matching KV rows. A live
+    // generated tail may already contain a state edit even on a cancelled turn.
+    if (runtime_.o.prefill_only_cache) runtime_.live_ok = false;
+    if (runtime_.o.prompt_cache > 0 && !runtime_.o.prefill_only_cache) respell_prompt();
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
         if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
         for (const ConvCheckpoint& c : runtime_.checks)
@@ -215,7 +218,7 @@ Flow Request::restore() {
         return starts_with(ids, imgs) && runtime_.slot_copy_possible(slot, (int64_t) ids.size());
     };
     SlotStart<ConvCheckpoint> from;
-    if (runtime_.o.prompt_cache > 0 && runtime_.slots_copy_checkpoints()) {
+    if (runtime_.o.prompt_cache > 0 && !runtime_.o.prefill_only_cache && runtime_.slots_copy_checkpoints()) {
         from = slot_start(runtime_.bs, own_slot, want_cvec, resume, runtime_.slots_share_cells() && !in_slot, eligible);
         // The solo session's chain is slot 0's conversation, a source for requests in another slot.
         if (in_slot && runtime_.slot0_solo() && solo_book.cvec == want_cvec)
