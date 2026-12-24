@@ -65,6 +65,10 @@ public:
     /// `n_rows` rows of `row_bytes`, which the opener keeps in memory until close() and fills before the first
     /// issue() (core::RamTable takes the memory and queues the fill in the start's one pass).
     bool open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err, uint32_t row_bytes);
+    /// Keeps the cached rows across restarts (call after `open`; direct mode with a row cache only): the rows saved at `path` are
+    /// loaded into the cache on a thread of their own, and those read from now on are appended to it (row_file.hpp). False when
+    /// the file cannot be used: the reader works on without it.
+    bool set_row_file(const std::string& path, std::string& err);
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;

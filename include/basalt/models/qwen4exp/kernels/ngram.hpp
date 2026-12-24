@@ -143,6 +143,7 @@ struct PleIoOptions {
     PleIo mode = PleIo::Direct;
     uint32_t max_inflight = 256;     ///< outstanding SSD reads (decode needs 16; a prompt chunk saturates the SSD at 256)
     uint64_t cache_rows = 1u << 20;  ///< bounded row cache: 1,048,576 rows x 90 B ~ 95 MB; 0 disables
+    std::string row_file;            ///< direct mode: the cached rows are kept here across restarts (PleReader::set_row_file); empty: not
     /// Mmap mode only (`--ple-io ram`): the whole table in RAM, held in physical memory from the open on
     /// (core::RamTable), so no SSD read ever sits on the prompt or token path. Needs RAM for the full table;
     /// `locked()` reports whether it is held.

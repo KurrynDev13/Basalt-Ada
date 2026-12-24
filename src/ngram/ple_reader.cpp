@@ -3,6 +3,7 @@
 
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
+#include "basalt/ngram/row_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -40,6 +41,8 @@ namespace {
 constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
+constexpr size_t SAVE_ROWS = 8192;         // new rows the row file takes at once,
+constexpr int SAVE_SECONDS = 20;           // and how long fewer of them wait
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
 
 /// Eight-way LRU. Each set keeps the most recent tag first. Slots never move.
@@ -96,7 +99,8 @@ struct RowCache {
         return address(slot);
     }
     const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
-    void insert(uint32_t row, const uint8_t* bytes) { touch(row, bytes); }
+    /// True when the row was not in the cache and now is.
+    bool insert(uint32_t row, const uint8_t* bytes) { return find(row) == nullptr && touch(row, bytes) != nullptr; }
 };
 
 struct Use {
@@ -201,6 +205,7 @@ struct TicketState {
 // A slot taken from `free_slots` belongs to the worker until it returns it there.
 struct PleReader::Impl {
     DirectFile file;
+    std::string path;
     const uint8_t* mapped_data = nullptr;   // RAM mode: the table, which the opener keeps in memory
     bool ram_mode = false;
     uint64_t table_offset = 0;
@@ -240,6 +245,87 @@ struct PleReader::Impl {
     std::vector<Sent> sending;            // the worker's batch of slots being submitted
     std::vector<platform::ReadRequest> batch_reqs;
     std::vector<size_t> batch_idx;
+
+    // The row file (`set_row_file`): its thread, the only one that touches it, loads it into the cache and then appends the
+    // rows read since, which wait in `fresh_*`.
+    RowFile saved;
+    std::thread saver;
+    std::condition_variable cv_save;
+    bool save_stop = false;
+    bool saving = false;                  // `fresh_*` are being collected
+    std::vector<uint32_t> fresh_rows;
+    std::vector<uint8_t> fresh_bytes;
+
+    /// Caches a row that was read, for the row file too (`mu` held).
+    void keep(uint32_t row, const uint8_t* bytes) {
+        if (!cache.insert(row, bytes) || !saving) return;
+        fresh_rows.push_back(row);
+        fresh_bytes.insert(fresh_bytes.end(), bytes, bytes + row_bytes);
+        if (fresh_rows.size() == SAVE_ROWS) cv_save.notify_one();
+    }
+
+    void save_loop() {
+        const uint64_t capacity = cache.sets * WAYS;
+        const double t0 = now_us();
+        const uint64_t n = saved.load([&](const uint32_t* rows, const uint8_t* bytes, size_t count) {
+            for (size_t at = 0; at < count; at += 1024) {   // the lock in short turns: a request may be waiting for it
+                std::lock_guard<std::mutex> lk(mu);
+                if (save_stop) return false;
+                for (size_t i = at; i < std::min(count, at + 1024); ++i)
+                    if (rows[i] < n_rows) (void) cache.insert(rows[i], bytes + i * row_bytes);
+            }
+            return true;
+        });
+        if (n > 0)
+            basalt::log::info("basalt", "n-gram rows of earlier runs: %.2f M loaded in %.1f s", (double) n / 1e6, (now_us() - t0) / 1e6);
+        std::unique_lock<std::mutex> lk(mu);
+        // Rows evicted and read again are in the file twice: it is written anew once it is half as large again as the cache.
+        if (n > capacity + capacity / 2 && !save_stop) {
+            lk.unlock();
+            (void) saved.rewrite([&](RowFile& to) {
+                std::vector<uint32_t> rows;
+                std::vector<uint8_t> bytes;
+                for (uint64_t set = 0; set < cache.sets;) {
+                    rows.clear();
+                    bytes.clear();
+                    {
+                        std::lock_guard<std::mutex> one(mu);
+                        if (save_stop) return false;
+                        for (; set < cache.sets && rows.size() < 1024; ++set)
+                            for (uint32_t w = WAYS; w-- > 0;) {   // the least recently used first
+                                const RowCache::Entry e = cache.index[set * WAYS + w];
+                                if (e.row == EMPTY) continue;
+                                const uint8_t* b = cache.address(e.slot);
+                                rows.push_back(e.row);
+                                bytes.insert(bytes.end(), b, b + row_bytes);
+                            }
+                    }
+                    if (!rows.empty() && !to.append(rows.data(), bytes.data(), rows.size())) return false;
+                }
+                return true;
+            });
+            lk.lock();
+        }
+        std::vector<uint32_t> rows;
+        std::vector<uint8_t> bytes;
+        for (;;) {
+            cv_save.wait_for(lk, std::chrono::seconds(SAVE_SECONDS), [&] { return save_stop || fresh_rows.size() >= SAVE_ROWS; });
+            rows.swap(fresh_rows);
+            bytes.swap(fresh_bytes);
+            const bool last = save_stop;
+            lk.unlock();
+            const bool ok = rows.empty() || saved.append(rows.data(), bytes.data(), rows.size());
+            rows.clear();
+            bytes.clear();
+            lk.lock();
+            if (ok && !last) continue;
+            if (!ok) basalt::log::warn("basalt", "the file of n-gram rows cannot be written: no more rows are saved");
+            saving = false;
+            fresh_rows.clear();
+            fresh_bytes.clear();
+            return;
+        }
+    }
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
     /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
@@ -405,7 +491,7 @@ struct PleReader::Impl {
         for (size_t ui = 0; ui < j.uses.size(); ++ui) {
             const Use& u = j.uses[ui];
             std::memcpy(u.dst, buf + u.in_page, u.bytes);
-            if (u.bytes == row_bytes) cache.insert(u.row, buf + u.in_page);
+            if (u.bytes == row_bytes) keep(u.row, buf + u.in_page);
         }
         auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
@@ -537,6 +623,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         close();
         return false;
     }
+    impl_->path = path;
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
@@ -571,6 +658,29 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             close();
             return false;
         }
+    }
+    return true;
+}
+
+bool PleReader::set_row_file(const std::string& path, std::string& err) {
+    Impl& m = *impl_;
+    if (m.ram_mode || m.cache.sets == 0 || m.saver.joinable()) return true;
+    const uint64_t id = RowFile::table_id(m.path, m.table_offset, m.n_rows, m.row_bytes);
+    if (id == 0) { err = "PleReader: cannot read the table to name it"; return false; }
+    if (!m.saved.open(path, id, m.row_bytes, err)) return false;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        m.save_stop = false;
+        m.saving = true;
+    }
+    try {
+        m.saver = std::thread([this] { impl_->save_loop(); });
+    } catch (const std::exception& e) {
+        err = std::string("PleReader: cannot create the row file's thread: ") + e.what();
+        std::lock_guard<std::mutex> lk(m.mu);
+        m.saving = false;
+        m.saved.close();
+        return false;
     }
     return true;
 }
@@ -614,6 +724,17 @@ void PleReader::close() {
         }
     }
     m.file.close();
+    if (m.saver.joinable()) {                      // after the last read: its rows are saved too
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            m.save_stop = true;
+        }
+        m.cv_save.notify_all();
+        m.saver.join();
+    }
+    m.saved.close();
+    m.fresh_rows.clear();
+    m.fresh_bytes.clear();
     m.mapped_data = nullptr;
     m.ram_mode = false;
     m.n_rows = 0;
@@ -835,7 +956,7 @@ bool PleReader::collect(Ticket t, std::string& err, bool spin) {
         m.tickets.erase(it);
         return false;
     }
-    for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
+    for (const auto& [row, dst] : it->second.split) m.keep(row, dst);
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
     return true;

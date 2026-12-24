@@ -396,6 +396,9 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             return false;
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+        std::string why;
+        if (!io.row_file.empty() && !impl_->reader.set_row_file(io.row_file, why))
+            basalt::log::warn("basalt", "the n-gram rows are not kept across restarts: %s", why.c_str());
         impl_->n_rows = n_rows;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {

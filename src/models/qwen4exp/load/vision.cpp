@@ -67,6 +67,7 @@ int vision(Context& context) {
         pio.consts = ple_consts;
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
+        pio.row_file = o.ple_row_file;
         // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first reads
         // after a short idle period.  The keepalive reads one page after a read-free interval, from the table open
         // on and for a window after the last row request; then the SSD may sleep until the next request.  The
