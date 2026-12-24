@@ -216,7 +216,8 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
 void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream);
 /// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
 /// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the prepared rows in `conv` (`ld` apart), in 16 floats at
-/// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).
+/// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n)).
+/// gdp_scan_prompt reads them if ld, ld_ab and heads * (1 + n) are multiples of 4 and falls back to gdp_scan otherwise.
 void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
 /// gdp_scan of a prompt slice from the inner products gdp_gram wrote: the same recurrence, each row's dots with the state
 /// reduced together in one pass and the steps' coupling from the inner products, so a row costs one reduction chain rather

@@ -746,7 +746,14 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t keep = one_conv(0) + floor_extras_[0];
         uint64_t room = pool_room(), remaining = 0, cached = 0;
         size_t count = 0;
-        auto shared = vision_copies_.begin();
+        struct ExtraCached {
+            Mat* mat;
+            const void* host;
+            void* dst;
+            uint64_t bytes;
+        };
+        std::vector<ExtraCached> extra_cached;
+        auto shared = vision_copies_.begin();   // place_vision_copies preserves the load order
         for (const auto& c : mapped_copies_) {
             if (shared_region_ && shared != vision_copies_.end() && shared->mat == c.mat) {
                 ++shared;
@@ -762,6 +769,8 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                             return {model::Status::Error, "museglimmer: cannot cache a mapped weight"};
                         c.mat->w = dst;
                         cached += c.bytes;
+                        extra_cached.push_back({c.mat, c.host, dst, c.bytes});
+                        room = pool_room();
                         continue;
                     }
                     cudaFree(dst);
@@ -774,6 +783,23 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             remaining += c.bytes;
             ++count;
         }
+        // Roll back optional cached matrices if allocator rounding or driver allocation drift
+        // left pool_room() below what one full-context conversation needs.
+        size_t evicted = 0;
+        while (!extra_cached.empty() && pool_room(0) < keep && !dev_.empty() && dev_.back().second == extra_cached.back().dst) {
+            const ExtraCached back = extra_cached.back();
+            extra_cached.pop_back();
+            back.mat->w = static_cast<uint8_t*>(const_cast<void*>(back.host));
+            cudaFree(back.dst);
+            dev_.pop_back();
+            cached -= back.bytes;
+            remaining += back.bytes;
+            ++count;
+            ++evicted;
+        }
+        if (evicted)
+            basalt::log::info("basalt museglimmer", "GGUF: released %zu cached %s back to mapped RAM to preserve KV room",
+                              evicted, evicted == 1 ? "matrix" : "matrices");
         basalt::log::info("basalt museglimmer", "GGUF text: %.2f GiB on device including %llu MiB cached, %llu MiB (%zu %s) over PCIe",
                           (double) (weight_bytes_ + cached) / (double) kGiB, (unsigned long long) (cached >> 20),
                           (unsigned long long) (remaining >> 20), count, count == 1 ? "matrix" : "matrices");
