@@ -669,6 +669,8 @@ public:
     /// Every how many layers one has full attention, when the file does not say (`full_attention_interval`); 0 for a model
     /// without such a pattern. It tells the next-token layers from the model's own in the pack key.
     virtual uint64_t default_full_attention_interval() const { return 0; }
+    /// Whether the file's block count holds the next-token layers; false for a model that counts them apart.
+    virtual bool block_count_has_nextn() const { return true; }
     virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
     virtual TokenizerSpec tokenizer_spec() const = 0;
     /// A model with its own start and serving runs them here to the exit code; nullopt: the shared server runs start()'s sessions.

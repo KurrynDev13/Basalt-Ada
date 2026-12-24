@@ -35,6 +35,7 @@ public:
         if (key != "mistral5-72x512") return {};
         return {key + ".prof"};
     }
+    bool block_count_has_nextn() const override { return false; }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
