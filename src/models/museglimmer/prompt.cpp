@@ -379,6 +379,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+        // A streamed FFN (one the placement policy left whole in mapped RAM, read in decode from the staging buffer) is
+        // read here straight from its mapped pointer: the prompt path is compute-bound, so only the decode path streams.
         if (g.native) {
             bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
             mul(w.gate, tmp_, gate_, F);

@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -164,6 +165,13 @@ MuseGlimmerModel::MuseGlimmerModel() = default;
 MuseGlimmerModel::~MuseGlimmerModel() {
     for (cudaStream_t s : clear_streams_)
         if (s) cudaStreamDestroy(s);
+    if (ffn_copy_stream_) cudaStreamDestroy(ffn_copy_stream_);
+    for (cudaEvent_t e : ffn_copy_done_)
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : ffn_compute_done_)
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : ffn_fork_)
+        if (e) cudaEventDestroy(e);
     for (const auto& [d, p] : dev_) {
         const core::OnDevice on(d);
         cudaFree(p);
@@ -178,6 +186,52 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
     dev_.push_back({load_dev_, p});
     return p;
+}
+
+// The staging buffer's copy schedule. One whole FFN of staging room, holding the current streamed FFN's three matrices
+// side by side (each at a 256 B aligned offset). One set of events per streamed FFN, recorded fresh inside the body, so
+// the sequence is always recorded and never replayed on an event from outside. ffn_prefetch, on the compute stream `st`:
+//   - record fork[index] on `st` and have the copy stream wait for it: the copy starts only after the compute stream has
+//     queued everything before it (the previous layer's work);
+//   - have the copy stream wait for compute_done[index - 1] when that exists (the previous streamed FFN has finished its
+//     down product, so the slot is free);
+//   - the three cudaMemcpyAsync of the layer's whole FFN into the slot on the copy stream, and copy_done[index].
+// There is no wait here: the compute stream goes on through the resident layers while the copy runs. The wait is at the
+// consumer (ffn_consume, just before the streamed layer's gate/up); waiting at the prefetch site would serialize every
+// copy with the compute. After the layer's down product, ffn_release records compute_done[index] on the compute stream:
+// the slot is free again and ffn_prefetch queues the next streamed FFN's copy into it.
+void MuseGlimmerModel::ffn_prefetch(int index, cudaStream_t st) const {
+    if (index < 0 || index >= (int) ffn_stream_.size() || !ffn_stage_ || !ffn_copy_stream_) return;
+    const StreamedFfn& f = ffn_stream_[(size_t) index];
+    cudaEventRecord(ffn_fork_[(size_t) index], st);
+    cudaStreamWaitEvent(ffn_copy_stream_, ffn_fork_[(size_t) index], 0);
+    if (index > 0) cudaStreamWaitEvent(ffn_copy_stream_, ffn_compute_done_[(size_t) (index - 1)], 0);
+    for (int k = 0; k < 3; ++k)
+        cudaMemcpyAsync(ffn_stage_ + f.off[k], f.host[k], f.bytes[k], cudaMemcpyHostToDevice, ffn_copy_stream_);
+    cudaEventRecord(ffn_copy_done_[(size_t) index], ffn_copy_stream_);
+}
+
+// The consumer's wait: `st` waits for the copy of streamed FFN `index` to finish, right before the streamed layer's
+// gate/up read the staging buffer. This is the only place the compute stream waits on the DMA.
+void MuseGlimmerModel::ffn_consume(int index, cudaStream_t st) const {
+    if (index >= 0 && index < (int) ffn_copy_done_.size() && ffn_copy_done_[(size_t) index])
+        cudaStreamWaitEvent(st, ffn_copy_done_[(size_t) index], 0);
+}
+
+void MuseGlimmerModel::ffn_release(int index, cudaStream_t st) const {
+    if (index >= 0 && index < (int) ffn_compute_done_.size()) cudaEventRecord(ffn_compute_done_[(size_t) index], st);
+}
+
+const StreamedFfn* MuseGlimmerModel::streamed_ffn(int l) const {
+    for (const StreamedFfn& f : ffn_stream_)
+        if (f.layer == l) return &f;
+    return nullptr;
+}
+
+int MuseGlimmerModel::streamed_index(int l) const {
+    for (size_t i = 0; i < ffn_stream_.size(); ++i)
+        if (ffn_stream_[i].layer == l) return (int) i;
+    return -1;
 }
 
 // A norm's BF16 weights as the fp32 factors the kernels read: 1 + w for a layer's centered norms, w for the final one.
@@ -409,24 +463,220 @@ uint64_t card_weights(const Pack& pack, int64_t want, bool drafter) {
     return weights;
 }
 
-uint64_t place_native(const Pack& pack, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights,
-                      std::set<std::string>* mapped) {
-    if (!pack.geo.native || free <= need) return 0;
+}  // namespace
+
+// ---- the interleaved FFN placement policy ---------------------------------------------------------------------------
+
+namespace {
+bool& ffn_stream_off_flag() {
+    static bool off = false;
+    return off;
+}
+}  // namespace
+
+// Test hook only: a test compares one start's output against the streamed placement's by planning them without it.
+// Nothing a real start reads reaches this.
+void ffn_stream_off_for_test(bool off) { ffn_stream_off_flag() = off; }
+
+bool ffn_stream_enabled() { return !ffn_stream_off_flag(); }
+
+std::vector<int> ffn_spread_layers(int n_layers, int m, int first, int min_gap, int max_small) {
+    std::vector<int> out;
+    if (m < 1 || n_layers <= first) return out;
+    // M <= max_small: at least `min_gap` layers apart; more: as uniform as the span allows.
+    const int gap = m > 1 ? (m <= max_small ? std::max(min_gap, (n_layers - 1 - first) / (m - 1))
+                                           : std::max(1, (n_layers - 1 - first) / (m - 1)))
+                          : 0;
+    const auto tap = [](int l) {
+        for (int j = 0; j < kTaps; ++j)
+            if (kTapLayers[j] == l) return true;
+        return false;
+    };
+    for (int i = 0; i < m; ++i) {
+        int p = m > 1 ? first + i * gap : first;
+        while (p < n_layers && (tap(p) || (!out.empty() && p - out.back() < gap))) ++p;
+        if (p >= n_layers) {
+            out.clear();
+            return out;
+        }
+        out.push_back(p);
+    }
+    return out;
+}
+
+uint64_t ffn_staging_bytes(const Pack& pack) {
+    if (!pack.geo.native) return 0;
+    uint64_t most = 0;
+    for (int l = 0; l < pack.geo.n_layers; ++l) {
+        uint64_t sum = 0;
+        bool ok = true;
+        for (const char* suffix : {".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"}) {
+            const TensorRef* t = pack.find("blk." + std::to_string(l) + suffix);
+            if (!t) {
+                ok = false;
+                break;
+            }
+            sum += (t->bytes + 255) & ~(uint64_t) 255;   // each matrix 256 B aligned in the buffer
+        }
+        if (ok) most = std::max(most, sum);
+    }
+    return core::cuda_malloc_bytes(most);
+}
+
+bool ffn_stream_worth(uint64_t spill, uint64_t stage, uint64_t vision_extra) {
+    if (stage == 0 || spill <= stage) return false;
+    // The spill the projections themselves cause: the card had already given the vision workspace up before the
+    // placement, so only what the weights spill past the staging buffer beyond it pays for the streamed FFNs.
+    const uint64_t projection = spill > vision_extra ? spill - vision_extra : 0;
+    return projection > stage;
+}
+
+namespace {
+
+// The smallest gap between two streamed FFNs that still pays: the copy of one FFN has to be hidden by the resident layers
+// in between, and a tight spread both loses that window and moves more weight over PCIe than the lexicographic placement.
+constexpr int kMinStreamGap = 4;
+
+}  // namespace
+
+FfnStreamPlan plan_ffn_stream(const Pack& pack, uint64_t shortfall, uint64_t room) {
+    FfnStreamPlan best;
+    if (!pack.geo.native || shortfall == 0) return best;
+    const int n_layers = pack.geo.n_layers;
+    for (int m = 1; m <= n_layers; ++m) {
+        const std::vector<int> sel = ffn_spread_layers(n_layers, m);
+        if ((int) sel.size() != m) break;   // no room for m spaced layers: fewer fit even less
+        // Reject a candidate whose spread closes the gap below kMinStreamGap: the resident window has to hide the copy.
+        // Larger M only shrinks the gap, so when nothing within the limit covers the shortfall the plan stays empty
+        // (m = 0) and place_native leaves the lexicographic placement and its budget untouched.
+        int gap = kMinStreamGap;
+        for (size_t i = 1; i < sel.size(); ++i) gap = std::min(gap, sel[i] - sel[i - 1]);
+        if (gap < kMinStreamGap) continue;
+        uint64_t pinned = 0, total = 0;
+        bool fits = true;
+        for (const int l : sel) {
+            for (const char* suffix : {".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"}) {
+                const TensorRef* t = pack.find("blk." + std::to_string(l) + suffix);
+                if (!t) {
+                    fits = false;
+                    break;
+                }
+                const uint64_t rounded = core::cuda_malloc_bytes(t->bytes);
+                if (rounded > room - pinned) {
+                    fits = false;
+                    break;
+                }
+                pinned += rounded;
+                total += t->bytes;
+            }
+            if (!fits) break;
+        }
+        if (!fits) continue;
+        if (total >= shortfall) {
+            best.m = m;
+            best.layers = sel;
+            best.bytes = pinned;
+            return best;
+        }
+    }
+    return best;
+}
+
+namespace {
+
+// The layer index of a "blk.<l>.<...>" tensor name, or -1.
+int blk_layer(const std::string& name) {
+    if (!name.starts_with("blk.")) return -1;
+    return std::atoi(name.c_str() + 4);
+}
+
+// Whether `name` is one of the three FFN matrices of a layer.
+bool is_ffn_matrix(const std::string& name) {
+    if (!name.starts_with("blk.")) return false;
+    const size_t dot = name.find('.', 4);
+    return dot != std::string::npos && name.compare(dot + 1, 4, "ffn_") == 0;
+}
+
+// Keep the single-card math. A GGUF embedding only needs one row per token, so move it first.
+// If necessary, let the same GPU kernels read a bounded set of projections over PCIe.
+//
+// When the spill is a real one, the mapped set is the WHOLE FFN (ffn_gate, ffn_up, ffn_down) of M layers spread over the
+// layers (avoiding the DFlash tap layers) instead of single matrices in lexicographic order, which cuts a layer's FFN in
+// half: an ffn_gate over PCIe with its ffn_up resident reads the layer's MLP from two places and has no whole block to
+// copy. A whole FFN is one contiguous copy into the staging buffer, so the copies hide behind the resident layers'
+// compute. Attention matrices stay resident as long as possible: the policy never takes an attn_* matrix while a whole
+// FFN still fits, and only falls back to the lexicographic sweep for what is left after the whole FFNs. The staging
+// buffer is paid out of `need` before the placement, so the planner maps one more whole FFN to pay for it and the KV
+// pool's budget is untouched. `vision_extra` is the card the vision workspace takes: it is already in `need`, so the
+// spill measured here grows with it and the gate takes it back out before enabling the policy.
+NativePlacement place_native(const Pack& pack, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights,
+                             std::set<std::string>* mapped, uint64_t vision_extra = 0) {
+    NativePlacement out;
+    if (!pack.geo.native || free <= need) return out;
+    // WDDM and CUDA allocations can reduce free memory between planning and loading.
     need += std::min<uint64_t>(128 * kMiB, free - need);
     uint64_t pinned = 0;
-    const auto take = [&](const TensorRef& t) {
-        if (weights <= free - need || t.bytes > budget - pinned) return;
+    const auto short_of = [&]() -> bool { return weights > free - need; };
+    const auto take = [&](const TensorRef& t) -> bool {
+        if (!short_of() || t.bytes > budget - pinned) return false;
         pinned += t.bytes;
         weights -= core::cuda_malloc_bytes(t.bytes);
         if (mapped) mapped->insert(t.name);
+        return true;
     };
     if (const auto* t = pack.find("token_embd.weight")) take(*t);
-    for (const auto& [name, t] : pack.tensors) {
-        if (weights <= free - need) break;
-        if (name.starts_with("blk.") && t.shape.size() == 2) take(t);
+    if (short_of()) {
+        // The spill past the embedding. Only a spill bigger than the staging buffer is a real one: a smaller one the
+        // leftover cache (attach) absorbs whole. The policy fires only when the spill is a real one AND the projections,
+        // not the vision workspace, are what cause it.
+        const uint64_t stage = ffn_stream_enabled() ? ffn_staging_bytes(pack) : 0;
+        const uint64_t spill = weights - (free - need);
+        if (ffn_stream_worth(spill, stage, vision_extra)) {
+            // The shortfall the streamed FFNs must cover is the spill PLUS the staging buffer (the card gives the staging
+            // bytes to the buffer, so the mapped set has to relieve `spill + stage`), measured before `need` grows: an
+            // empty plan (the min-gap gate refused every M) then costs no staging bytes and leaves the lexicographic
+            // placement exactly as it was.
+            const FfnStreamPlan plan = plan_ffn_stream(pack, spill + stage, budget - pinned);
+            if (plan.m > 0) {
+                need += stage;   // the staging is paid from `need`, not from the KV pool's budget
+                for (const int l : plan.layers) {
+                    const std::string b = "blk." + std::to_string(l);
+                    const TensorRef* t[3] = {pack.find(b + ".ffn_gate.weight"), pack.find(b + ".ffn_up.weight"),
+                                             pack.find(b + ".ffn_down.weight")};
+                    if (!t[0] || !t[1] || !t[2]) break;
+                    // A streamed FFN is whole or not at all: the three are placed together (a half-placed FFN would read
+                    // one matrix over PCIe per token, exactly what the policy exists to avoid).
+                    uint64_t bytes = 0;
+                    for (const TensorRef* x : t) bytes += x->bytes;
+                    if (bytes > budget - pinned) break;
+                    for (const TensorRef* x : t) {
+                        pinned += x->bytes;
+                        weights -= core::cuda_malloc_bytes(x->bytes);
+                        if (mapped) mapped->insert(x->name);
+                    }
+                    out.streamed_layers.push_back(l);
+                    if (!short_of()) break;
+                }
+                if (out.streamed_layers.empty())
+                    need -= stage;   // nothing streamed: the lexicographic sweep as it was
+                else
+                    out.staging = stage;
+            }
+        }
     }
-    return pinned;
+    // The lexicographic sweep for what is left. A matrix of a streamed FFN is never taken here: a streamed FFN stays whole
+    // in mapped RAM, and the leftover cache in attach respects the same rule.
+    std::set<int> streamed(out.streamed_layers.begin(), out.streamed_layers.end());
+    for (const auto& [name, t] : pack.tensors) {
+        if (!short_of()) break;
+        if (!name.starts_with("blk.") || t.shape.size() != 2) continue;
+        if (!streamed.empty() && is_ffn_matrix(name) && streamed.count(blk_layer(name))) continue;
+        take(t);
+    }
+    out.pinned = pinned;
+    return out;
 }
+
 
 uint64_t slot_room(const Geometry& g, int sessions, KvType kv, bool draft) {
     return (uint64_t) std::max(0, sessions - 1) * conv_bytes(g, 256, kv, draft, kRows);
@@ -502,12 +752,25 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                               conversation_budget(pack_, want, kv_, slots, draft, gran) +
                               slot_room(g, req.sessions, kv_, draft);
         uint64_t weights = card_weights(pack_, want, draft);
-        const uint64_t pinned = place_native(pack_, free, need, mapped_budget(platform::available_memory(), req.resident_budget),
-                                             weights, &mapped_);
+        // The staging buffer is paid out of `need` before place_native: the planner then moves one more whole FFN to
+        // mapped RAM to pay for it and the KV pool's budget is untouched. place_native adds it itself, only when a
+        // projection spill is big enough to stream, so a start with no spill plans exactly as before.
+        const uint64_t vision_extra = vision_room(pack_, req.vision, draft);
+        const NativePlacement placed = place_native(pack_, free, need, mapped_budget(platform::available_memory(), req.resident_budget),
+                                                    weights, &mapped_, vision_extra);
+        ffn_stage_total_ = placed.staging;   // `need` paid this
+        ffn_stream_layers_ = placed.streamed_layers;
         if (weights > free || need > free - weights)
             return fail("GGUF weights and context exceed available VRAM and mapped RAM budget; try --spec 0 or a smaller quant");
-        if (pinned) basalt::log::info("basalt museglimmer", "GGUF: %llu MiB in mapped RAM (%zu matrices before caching)",
-                                      (unsigned long long) (pinned >> 20), mapped_.size());
+        if (placed.pinned) basalt::log::info("basalt museglimmer", "GGUF: %llu MiB in mapped RAM (%zu matrices before caching)",
+                                             (unsigned long long) (placed.pinned >> 20), mapped_.size());
+        if (ffn_stage_total_) {
+            std::string list;
+            for (const int l : ffn_stream_layers_) list += (list.empty() ? "" : " ") + std::to_string(l);
+            basalt::log::info("basalt museglimmer", "FFN stream: M=%zu layers %s, staging %llu MiB, mapped %llu MiB (%zu matrices)",
+                              ffn_stream_layers_.size(), list.c_str(), (unsigned long long) (ffn_stage_total_ >> 20),
+                              (unsigned long long) (placed.pinned >> 20), mapped_.size());
+        }
     }
     if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
                   : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
@@ -664,22 +927,68 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     return {};
 }
 
-uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, uint64_t region) {
-    uint64_t used = 0, end = prompt;
-    size_t kept = 0;
-    for (auto copy : copies) {
-        const uint64_t padding = (256 - end % 256) % 256;
-        if (end > region || padding > region - end) break;
-        copy.offset = end + padding;
-        if (copy.bytes > region - copy.offset) continue;
-        end = copy.offset + copy.bytes;
-        used += copy.bytes;
-        copies[kept++] = copy;
+uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, uint64_t region,
+                             const std::vector<LayerWeights>& layers) {
+    // A layer's whole FFN is one unit: the interleaved FFN streaming reads a whole FFN or nothing, so the workspace must
+    // not take ffn_gate alone and leave ffn_up/ffn_down mapped. The load order is preserved, so attach's leftover cache
+    // still walks vision_copies_ in the same order.
+    const int n_lay = (int) layers.size();
+    const auto layer_of = [&](const Mat* m) {
+        for (int l = 0; l < n_lay; ++l)
+            if (m == &layers[(size_t) l].gate || m == &layers[(size_t) l].up || m == &layers[(size_t) l].down) return l;
+        return -1;
+    };
+    const auto fits_next = [&](uint64_t at, const VisionCopy& c, uint64_t& offset) {
+        const uint64_t padding = (256 - at % 256) % 256;
+        if (at > region || padding > region - at) return false;
+        offset = at + padding;
+        return c.bytes <= region - offset;
+    };
+    std::vector<VisionCopy> out;
+    std::set<int> done_ffn;
+    uint64_t end = prompt, used = 0;
+    for (const VisionCopy& c : copies) {
+        const int l = layer_of(c.mat);
+        if (l < 0) {
+            uint64_t off = 0;
+            if (!fits_next(end, c, off)) break;   // the workspace is full: the rest stays mapped
+            VisionCopy copy = c;
+            copy.offset = off;
+            end = off + copy.bytes;
+            used += copy.bytes;
+            out.push_back(copy);
+            continue;
+        }
+        if (done_ffn.count(l)) continue;
+        done_ffn.insert(l);
+        // The layer's three FFN matrices, in load order: all three are placed, or none is.
+        std::vector<const VisionCopy*> three;
+        for (const VisionCopy& k : copies)
+            if (layer_of(k.mat) == l) three.push_back(&k);
+        if (three.size() != 3) continue;   // not a whole FFN in the table: the matrices stay mapped
+        uint64_t try_end = end, add = 0;
+        std::vector<VisionCopy> placed;
+        bool fits = true;
+        for (const VisionCopy* v : three) {
+            uint64_t off = 0;
+            if (!fits_next(try_end, *v, off)) {
+                fits = false;
+                break;
+            }
+            VisionCopy copy = *v;
+            copy.offset = off;
+            try_end = off + copy.bytes;
+            add += copy.bytes;
+            placed.push_back(copy);
+        }
+        if (!fits) continue;   // the whole FFN does not fit: all three stay mapped (and over PCIe as one FFN)
+        end = try_end;
+        used += add;
+        for (const VisionCopy& c2 : placed) out.push_back(c2);
     }
-    copies.resize(kept);
+    copies = std::move(out);
     return used;
 }
-
 bool MuseGlimmerModel::restore_projections() const {
     for (const auto& c : vision_copies_)
         if (core::device_copy(shared_region_ + c.offset, c.host, c.bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
@@ -695,8 +1004,8 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         vision_copies_ = mapped_copies_;
         const uint64_t region = vis_.region_bytes();
         const int64_t stage_cells = kv_ != KvType::F16 ? ctx_ : 0;
-        const uint64_t cached =
-            place_vision_copies(vision_copies_, PromptPath::bytes(geo(), false, pack_.has_stq, stage_cells, pack_.mx8), region);
+        const uint64_t cached = place_vision_copies(
+            vision_copies_, PromptPath::bytes(geo(), false, pack_.has_stq, stage_cells, pack_.mx8), region, layers_);
         if (cached) {
             shared_region_ = static_cast<uint8_t*>(device_buf(region));
             if (shared_region_) {
@@ -743,7 +1052,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
     if (cache) {
-        const uint64_t keep = one_conv(0) + floor_extras_[0];
+        const uint64_t keep = one_conv(0) + floor_extras_[0] + ffn_stage_total_;
         uint64_t room = pool_room(), remaining = 0, cached = 0;
         size_t count = 0;
         struct ExtraCached {
@@ -753,11 +1062,79 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             uint64_t bytes;
         };
         std::vector<ExtraCached> extra_cached;
+        // A streamed FFN is a whole-FFN unit: the leftover cache must not take ffn_gate alone and leave ffn_up/ffn_down
+        // over PCIe (which would break the streamed block and make the layer read over the bus anyway). A layer's three
+        // FFN matrices are cached together or not at all. Attention matrices and the embedding keep the
+        // matrix-by-matrix rule.
+        std::vector<int> ffn_of(mapped_copies_.size(), -1);   // a mapped FFN matrix's layer, -1 otherwise
+        std::map<int, std::vector<size_t>> ffn_at;             // that layer's three indices in mapped_copies_
+        const int n_lay = geo().n_layers;
+        for (size_t i = 0; i < mapped_copies_.size(); ++i) {
+            for (int l = 0; l < n_lay; ++l) {
+                const LayerWeights& w = layers_[(size_t) l];
+                const Mat* m = mapped_copies_[i].mat;
+                if (m == &w.gate || m == &w.up || m == &w.down) {
+                    ffn_of[i] = l;
+                    ffn_at[l].push_back(i);
+                    break;
+                }
+            }
+        }
+        std::set<size_t> done;   // already handled (cached whole or skipped whole)
+        std::set<int> cached_ffn;   // layers whose whole FFN the leftover cache made resident
         auto shared = vision_copies_.begin();   // place_vision_copies preserves the load order
-        for (const auto& c : mapped_copies_) {
+        for (size_t i = 0; i < mapped_copies_.size(); ++i) {
+            const VisionCopy& c = mapped_copies_[i];
             if (shared_region_ && shared != vision_copies_.end() && shared->mat == c.mat) {
                 ++shared;
                 cached += c.bytes;
+                continue;
+            }
+            if (done.count(i)) continue;
+            const int ffn_layer = ffn_of[i];
+            if (ffn_layer >= 0 && ffn_at[ffn_layer].size() == 3) {
+                // Try the whole FFN: all three must fit in the room left, else none is cached.
+                const std::vector<size_t>& at = ffn_at[ffn_layer];
+                uint64_t need_room = 0;
+                for (const size_t k : at) need_room += core::cuda_malloc_bytes(mapped_copies_[k].bytes);
+                if (room >= keep && need_room <= room - keep) {
+                    bool ok = true;
+                    std::vector<uint8_t*> dsts;
+                    for (const size_t k : at) {
+                        auto* dst = static_cast<uint8_t*>(device_buf(mapped_copies_[k].bytes));
+                        if (!dst) {
+                            ok = false;
+                            cudaGetLastError();
+                            break;
+                        }
+                        dsts.push_back(dst);
+                    }
+                    room = pool_room();
+                    if (ok && room >= keep) {
+                        for (size_t n = 0; n < at.size(); ++n) {
+                            const VisionCopy& v = mapped_copies_[at[n]];
+                            if (core::device_copy(dsts[n], v.host, v.bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                                return {model::Status::Error, "museglimmer: cannot cache a mapped weight"};
+                            v.mat->w = dsts[n];
+                            cached += v.bytes;
+                            extra_cached.push_back({v.mat, v.host, dsts[n], v.bytes});
+                        }
+                        for (const size_t k : at) done.insert(k);
+                        cached_ffn.insert(ffn_layer);
+                        continue;
+                    }
+                    for (uint8_t* d : dsts) {
+                        cudaFree(d);
+                        dev_.pop_back();
+                    }
+                    room = pool_room();
+                }
+                // The whole FFN does not fit: leave all three mapped and count them over PCIe.
+                for (const size_t k : at) {
+                    done.insert(k);
+                    remaining += mapped_copies_[k].bytes;
+                    ++count;
+                }
                 continue;
             }
             if (room >= keep && core::cuda_malloc_bytes(c.bytes) <= room - keep) {
@@ -803,6 +1180,72 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         basalt::log::info("basalt museglimmer", "GGUF text: %.2f GiB on device including %llu MiB cached, %llu MiB (%zu %s) over PCIe",
                           (double) (weight_bytes_ + cached) / (double) kGiB, (unsigned long long) (cached >> 20),
                           (unsigned long long) (remaining >> 20), count, count == 1 ? "matrix" : "matrices");
+        // A streamed layer whose whole FFN the leftover cache took is resident now: drop it from the streamed list, so the
+        // staging copy is only for the layers that really stay over PCIe.
+        if (!cached_ffn.empty())
+            ffn_stream_layers_.erase(std::remove_if(ffn_stream_layers_.begin(), ffn_stream_layers_.end(),
+                                                    [&](int l) { return cached_ffn.count(l) != 0; }),
+                                     ffn_stream_layers_.end());
+    }
+    // The staging buffer and its copy stream: one contiguous device buffer holding a streamed layer's whole FFN (gate, up,
+    // down, each 256 B aligned), copied on its own stream with one event triple per streamed FFN. The budget was already
+    // paid from `need` before place_native; this allocates it after the sessions' scratch and the leftover cache, before
+    // graph capture (so the buffer's address is fixed for any captured graph).
+    if (cache && ffn_stage_total_) {
+        const auto host_of = [&](const Mat* m) -> const void* {
+            for (const VisionCopy& c : mapped_copies_)
+                if (c.mat == m) return c.host;
+            return nullptr;
+        };
+        std::vector<StreamedFfn> stream;
+        for (const int l : ffn_stream_layers_) {
+            StreamedFfn f;
+            f.layer = l;
+            const LayerWeights& w = layers_[(size_t) l];
+            f.mat[0] = &w.gate, f.mat[1] = &w.up, f.mat[2] = &w.down;
+            const TensorRef* t[3] = {pack_.find("blk." + std::to_string(l) + ".ffn_gate.weight"),
+                                     pack_.find("blk." + std::to_string(l) + ".ffn_up.weight"),
+                                     pack_.find("blk." + std::to_string(l) + ".ffn_down.weight")};
+            if (!t[0] || !t[1] || !t[2]) continue;
+            // Only a layer whose three FFNs are still mapped is streamed: a leftover-cached whole FFN is resident already.
+            bool mapped_all = true;
+            uint64_t off = 0;
+            for (int k = 0; k < 3; ++k) {
+                off = (off + 255) & ~(uint64_t) 255;
+                f.off[k] = off;
+                f.bytes[k] = t[k]->bytes;
+                f.host[k] = host_of(f.mat[k]);
+                if (!f.host[k]) mapped_all = false;
+                off += f.bytes[k];
+            }
+            if (!mapped_all) continue;
+            stream.push_back(f);
+        }
+        if (!stream.empty()) {
+            auto* stage = static_cast<uint8_t*>(device_buf(ffn_stage_total_));
+            const size_t n = stream.size();
+            ffn_copy_done_.assign(n, nullptr);
+            ffn_compute_done_.assign(n, nullptr);
+            ffn_fork_.assign(n, nullptr);
+            bool ev_ok = stage && cudaStreamCreateWithFlags(&ffn_copy_stream_, cudaStreamNonBlocking) == cudaSuccess;
+            for (size_t i = 0; ev_ok && i < n; ++i)
+                ev_ok = cudaEventCreateWithFlags(&ffn_copy_done_[i], cudaEventDisableTiming) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&ffn_compute_done_[i], cudaEventDisableTiming) == cudaSuccess &&
+                        cudaEventCreateWithFlags(&ffn_fork_[i], cudaEventDisableTiming) == cudaSuccess;
+            if (ev_ok) {
+                ffn_stage_ = stage;
+                ffn_stream_ = std::move(stream);
+                std::string list;
+                for (const StreamedFfn& f : ffn_stream_) list += (list.empty() ? "" : " ") + std::to_string(f.layer);
+                basalt::log::info("basalt museglimmer", "FFN stream stage: %llu MiB for %zu streamed FFNs (layers %s), copy stream "
+                                  "and %zu event triples; prefetch at layer 0, then after each previous down; wait at the "
+                                  "consumer layer's gate/up",
+                                  (unsigned long long) (ffn_stage_total_ >> 20), ffn_stream_.size(), list.c_str(), n);
+            } else {
+                cudaGetLastError();
+                basalt::log::warn("basalt museglimmer", "cannot set up the FFN staging buffer: streamed FFNs read mapped RAM");
+            }
+        }
     }
     std::vector<core::KvFloorCheck> floors;
     uint64_t all = 0;
@@ -918,9 +1361,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                               ? conversation_budget(shape_pack, want, kv, (int) n_sess, drafter, gran)
                               : kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
     uint64_t need = shared + c.reserve + conv;
-    if (g.native)
-        p.host.pinned = place_native(pack, c.free, need + slot_room(g, req.sessions, kv, drafter),
-                                     mapped_budget(ask.host_available, req.resident_budget), c.weights, nullptr);
+    if (g.native) {
+        const NativePlacement placed = place_native(pack, c.free, need + slot_room(g, req.sessions, kv, drafter),
+                                                    mapped_budget(ask.host_available, req.resident_budget), c.weights, nullptr,
+                                                    vision_room(pack, req.vision, drafter));
+        p.host.pinned = placed.pinned;
+    }
     if (g.hierarchical) p.host.pinned += 2ull * want * std::count(g.swa.begin(), g.swa.end(), false) * zha::row_bytes(false, g.n_kv);
     c.workspace = shared;
     c.kv_full = conv;

@@ -43,16 +43,34 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
+    // A window whose body streams an FFN runs direct: a captured graph replays the cross-stream copy serialized with the
+    // compute, while the same body launched direct overlaps it behind the resident layers. Every other shape keeps its
+    // captured graph.
+    if (m_.has_ffn_stream()) {
+        body(rows, head, keys, logits_, tree);
+        return check(err);
+    }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
         body(rows, head, keys, logits_, tree);
         return check(err);
     }
+    if (graphless_.count(key)) {   // a shape whose capture was refused: run direct, no graph
+        body(rows, head, keys, logits_, tree);
+        return check(err);
+    }
     core::CapturedGraph gr;
     if (!gr.begin(stream_, err)) return false;
     body(rows, head, keys, logits_, tree);
-    if (!gr.end(stream_, err)) return false;
+    if (!gr.end(stream_, err)) {
+        // A cross-stream capture the driver will not record: run this shape direct from now on.
+        cudaGetLastError();
+        err.clear();
+        graphless_.insert(key);
+        body(rows, head, keys, logits_, tree);
+        return check(err);
+    }
     if (!gr.launch(stream_, err)) return false;
     graphs_.emplace(key, std::move(gr));
     return check(err);
@@ -161,6 +179,22 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    // Streamed FFNs: whole FFNs the placement policy kept in mapped RAM. At the entry of layers() the copy of the first
+    // streamed FFN of this range is queued on the copy stream; after a streamed layer's down product the copy of the next
+    // one follows into the slot that layer just freed. The resident layers in between hide the copy, and the compute
+    // stream waits for it only at the consumer layer's gate/up.
+    const bool streaming = m_.has_ffn_stream();
+    int first_stream = -1;
+    if (streaming) {
+        for (size_t i = 0; i < m_.ffn_stream().size(); ++i) {
+            const int l = m_.ffn_stream()[i].layer;
+            if (l >= l0 && l < l1) {
+                first_stream = (int) i;
+                break;
+            }
+        }
+        if (first_stream >= 0) m_.ffn_prefetch(first_stream, st);
+    }
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
@@ -218,6 +252,24 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
+        //
+        // A streamed FFN reads the staging buffer: the compute stream waits for the copy here (the consumer's wait) and
+        // the kernels read the staged bytes through stack copies of Mat, so the layer's shared LayerWeights is never
+        // mutated.
+        const StreamedFfn* sf = streaming ? m_.streamed_ffn(l) : nullptr;
+        const int stream_index = sf ? m_.streamed_index(l) : -1;
+        Mat gate_c, up_c, down_c;
+        const Mat* gate_m = &w.gate;
+        const Mat* up_m = &w.up;
+        const Mat* down_m = &w.down;
+        if (sf) {
+            m_.ffn_consume(stream_index, st);
+            uint8_t* slot = m_.ffn_stage();
+            gate_c = *sf->mat[0], gate_c.w = slot + sf->off[0];
+            up_c = *sf->mat[1], up_c.w = slot + sf->off[1];
+            down_c = *sf->mat[2], down_c.w = slot + sf->off[2];
+            gate_m = &gate_c, up_m = &up_c, down_m = &down_c;
+        }
         if (m_.pack().mx8) {
             mx8_mlp(x, w, rows, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
@@ -226,22 +278,28 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         } else if (w.stq_gate.blob && w.stq_up.blob) {
             stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
                              nullptr, rows, x.stq, st);
-            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            product(x, *down_m, x.mlp, E, rows, x.act_h, st);
         } else if (g_.native) {
-            native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
-            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            native_swiglu(*gate_m, *up_m, x.act, x.act_h, nullptr, rows, x.ws, st);
+            product(x, *down_m, x.mlp, E, rows, x.act_h, st);
         } else {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
             c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
+            c.m[0] = {gate_m->w, gate_m->rows, gate_m->scale, nullptr, g_.n_ff};
+            c.m[1] = {up_m->w, up_m->rows, up_m->scale, nullptr, g_.n_ff};
             c.n = 2;
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;
             wg::gemm(c, x.act, rows, x.ws, st);
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
-            else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            else product(x, *down_m, x.mlp, E, rows, x.act_h, st);
+        }
+        if (sf) {
+            m_.ffn_release(stream_index, st);   // after down: the staging slot is free for the next streamed FFN
+            const int next = stream_index + 1;
+            if (next < (int) m_.ffn_stream().size() && m_.ffn_stream()[(size_t) next].layer < l1)
+                m_.ffn_prefetch(next, st);
         }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;

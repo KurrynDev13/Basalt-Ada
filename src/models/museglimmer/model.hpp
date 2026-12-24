@@ -54,13 +54,50 @@ struct Mat {
     bool native() const { return type != 45; }
 };
 
-// A fixed address for each cached projection, including across replays of captured graphs.
+/// A fixed address for each cached projection, including across replays of captured graphs.
 struct VisionCopy {
     Mat* mat;
     const void* host;
     uint64_t bytes, offset = 0;
 };
-uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, uint64_t region);
+
+/// A streamed FFN: a layer whose whole FFN (gate, up, down) the placement policy keeps in mapped RAM. A decode window
+/// copies the three matrices into the staging buffer before the layer's MLP and reads the copies.
+struct StreamedFfn {
+    int layer = 0;
+    uint64_t off[3] = {};      ///< gate, up, down: their byte offsets in the staging buffer (256 B aligned)
+    uint64_t bytes[3] = {};    ///< their bytes
+    const void* host[3] = {};  ///< their mapped host pointers (gate, up, down)
+    const Mat* mat[3] = {};    ///< the layer's Mat (never mutated: the kernels get stack copies)
+};
+
+/// The layers whose whole FFN the interleaved policy streams: `m` layers spread over [first, n_layers), skipping the
+/// DFlash tap layers, at least `min_gap` apart while m <= `max_small`. Empty when m layers cannot be placed.
+std::vector<int> ffn_spread_layers(int n_layers, int m, int first = 8, int min_gap = 12, int max_small = 4);
+/// The device bytes of the FFN staging buffer: the largest whole FFN (gate, up, down), 256 B aligned, page rounded.
+uint64_t ffn_staging_bytes(const Pack& pack);
+/// The policy's answer for a spill of `shortfall` bytes past the embedding: the smallest M whose spaced whole FFNs cover it
+/// within `room` bytes of mapped budget (m 0, no layers: nothing fits, or no M keeps the minimum gap).
+struct FfnStreamPlan {
+    int m = 0;
+    std::vector<int> layers;
+    uint64_t bytes = 0;   ///< their page-rounded bytes (what the card gives back)
+};
+FfnStreamPlan plan_ffn_stream(const Pack& pack, uint64_t shortfall, uint64_t room);
+/// Whether the interleaved FFN policy is paid for at this spill: a spill the leftover cache cannot absorb (bigger than the
+/// staging buffer) that the projection weights themselves cause, not the vision workspace, which the card had already
+/// given up before the placement.
+bool ffn_stream_worth(uint64_t spill, uint64_t stage, uint64_t vision_extra);
+/// What place_native did: the mapped bytes it pinned, the streamed layers it placed whole, and the staging bytes it
+/// reserved out of `need` to pay for their copies (0: no spill, nothing streamed).
+struct NativePlacement {
+    uint64_t pinned = 0;
+    uint64_t staging = 0;
+    std::vector<int> streamed_layers;
+};
+/// Test hook: plan the starts that follow without the interleaved FFN stream, so a test can compare one start's output
+/// against the streamed placement's. It is not a setting: no flag or config entry reaches it.
+void ffn_stream_off_for_test(bool off);
 
 void embedding_rows(const Mat& m, const int32_t* ids, int rows, float eps, float* out, cudaStream_t st, bool norm = true);
 void native_product(const Mat& m, const void* act, float* y, int rows, const kernels::wgemm::Workspace& ws, cudaStream_t st);
@@ -83,6 +120,11 @@ struct LayerWeights {
 };
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
+
+/// Places the mapped projections in the vision workspace at `prompt` bytes in. A layer's whole FFN (gate, up, down) is one
+/// unit: all three are placed when all three fit in the room left, else all three stay mapped. Returns the bytes placed.
+uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, uint64_t region,
+                             const std::vector<LayerWeights>& layers);
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
@@ -122,6 +164,22 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
+    /// The streamed FFNs: whole FFNs the placement policy kept in mapped RAM, copied into the staging buffer before
+    /// their layer's MLP.
+    const std::vector<StreamedFfn>& ffn_stream() const { return ffn_stream_; }
+    const std::vector<int>& ffn_stream_layers() const { return ffn_stream_layers_; }   ///< the policy's layers
+    const StreamedFfn* streamed_ffn(int l) const;
+    int streamed_index(int l) const;        ///< index of layer l in the streamed list, -1 when it is not streamed
+    bool has_ffn_stream() const { return !ffn_stream_.empty() && ffn_stage_ != nullptr; }
+    uint8_t* ffn_stage() const { return ffn_stage_; }
+    uint64_t ffn_stage_bytes() const { return ffn_stage_total_; }
+    /// The prefetch of streamed FFN `index` on `st`: the copy stream waits for `st`'s work so far and for the FFN that
+    /// last held the slot, copies the layer's three matrices into it and records `copy_done`. No wait on `st`: the
+    /// compute stream runs on through the resident layers while the copy runs; only the consumer (ffn_consume, before
+    /// the streamed layer's gate/up) waits for it.
+    void ffn_prefetch(int index, cudaStream_t st) const;
+    void ffn_consume(int index, cudaStream_t st) const;   ///< `st` waits for the copy of `index` (the consumer's wait)
+    void ffn_release(int index, cudaStream_t st) const;   ///< the compute of `index` is done: its slot is free again
     int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
@@ -198,6 +256,12 @@ private:
     std::vector<core::KvFloorShape> floor_shapes_;   ///< per card: its cells' share of a conversation
     mutable vision::ImageEncoder vis_;       ///< [vision]
     uint64_t card_spare_ = 0;
+    std::vector<int> ffn_stream_layers_;     ///< the placement policy's streamed layers
+    std::vector<StreamedFfn> ffn_stream_;    ///< their copies into the staging buffer (attach)
+    uint8_t* ffn_stage_ = nullptr;           ///< one whole FFN of staging room, 256 B aligned regions (attach)
+    uint64_t ffn_stage_total_ = 0;           ///< the staging buffer's bytes `need` paid for (0: nothing streamed)
+    cudaStream_t ffn_copy_stream_ = nullptr;
+    std::vector<cudaEvent_t> ffn_copy_done_, ffn_compute_done_, ffn_fork_;   // per streamed FFN
 };
 
 /// The embedding's rows of `tokens` (device) into `out` [rows][n_embd], normed without a weight unless `norm` is false
