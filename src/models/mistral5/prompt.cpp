@@ -245,7 +245,7 @@ void PromptPath::use(int s) {
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) {   // a fresh read tries the widest buffers and two staging rings again
-        fit_ = kMaxChunk;
+        fit_ = cap_;
         stage_rings_ = 2;
     }
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
@@ -263,6 +263,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     tier->settle();
     const auto fallback = [&] {
         free_all();
+        cap_ = kMaxChunk;
         if (!restore_tier(st, err)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
@@ -412,7 +413,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const cudaError_t status = alloc_all();
     if (status != cudaSuccess) {
         cudaGetLastError();
-        if (status == cudaErrorMemoryAllocation) return fallback();
+        if (status == cudaErrorMemoryAllocation) {
+            if (!sliced_ || rows_ == kMinChunk) return fallback();
+            // The room was there but in pieces: narrower slices' buffers. The staging's clear may have written over lent
+            // copies, so the loan ends first.
+            free_all();
+            cap_ = std::max(kMinChunk, rows_ * 3 / 4 / kMinChunk * kMinChunk);
+            return restore_tier(st, err) && begin(st, rows, windows, err);
+        }
         free_all();
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
         return false;
@@ -544,6 +552,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     if (sliced_)
         basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows, each layer's experts in slices of %d", rows_, kSlice);
+    fit_ = std::min(fit_, cap_), cap_ = kMaxChunk;   // (a retry's width holds for this read)
     began_ = true;
     return true;
 }
