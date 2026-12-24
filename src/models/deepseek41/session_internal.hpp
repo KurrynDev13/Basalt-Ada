@@ -435,6 +435,7 @@ private:
     int64_t replay_floor_ = 0;   ///< --prompt-replay: windows from layer replay_layer_ on start here at the earliest
     int replay_layer_ = 0;
     void set_replay_floor(int64_t floor) {
+        if (floor == 0 && replay_floor_ > 0) whole_from_ = 0;   // back at the start, or restored: no replayed row is held
         if (floor > 0 && floor < replay_floor_)   // rows from before it lower it, and with it where a state is saved from
             whole_from_ = prefillp::whole_from(0, kWindow, floor, kWindowSlots - kWindow);
         replay_floor_ = floor;
