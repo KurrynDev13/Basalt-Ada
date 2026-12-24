@@ -60,7 +60,7 @@ inline int64_t whole_from(int64_t stop, int window, int64_t floor, int64_t rewin
     return std::max(whole_from(stop, window), floor > 0 ? floor + window - 1 + rewind : 0);
 }
 /// `held`: the positions read. Forward and the start need nothing behind them; nor, under a floor, does a rewind in place
-/// to any row from it on, since every one of those was computed.
+/// to any row from it on, since every one of those was computed (and is still held until decoding overwrites the ring).
 inline bool may_resume(int64_t pos, int64_t held, int64_t whole, int64_t floor = 0) {
     return pos == 0 || pos >= held || pos >= whole || (floor > 0 && pos >= floor);
 }
