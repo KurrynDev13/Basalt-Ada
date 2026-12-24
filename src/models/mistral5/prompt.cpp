@@ -182,15 +182,20 @@ void* PromptBuffers::take(size_t bytes, bool& ok) {
     return base + left;
 }
 
-cudaError_t PromptPath::alloc_all() {
+cudaError_t PromptPath::alloc_all(int n) {
     const Geometry& g = m_.geo();
     const int64_t R = rows_, P = R * g.n_used;
     // When both fit in the loan, put work at the deep end. The first layers have many
     // copies there and we can read them before work starts. On a smaller loan take staging first.
     const size_t bytes = staging_bytes();   // includes a zeroed page past the last blob
-    const bool deep = stage_n_ > 0 && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true);
+    // A sliced pass's expert rows are one large block beside the staging: the larger of the two first, as blocks_need counts.
+    const size_t run = n > 1 ? (size_t) n * P * g.n_latent * sizeof(float) : 0;
+    const bool deep = run == 0 && stage_n_ > 0 && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true);
     bool ok = true;
+    if (run > bytes) pass_rows_ = (float*) bufs_.take(run, ok);
     if (stage_n_ > 0 && !deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
+    if (run > 0 && run <= bytes) pass_rows_ = (float*) bufs_.take(run, ok);
+    pass_bytes_ += run;
     if (ok) ok = work_layout(*w_, g, rows_, m_.context(), bufs_);
     if (ok && deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
     const auto a = [&](size_t b) { return bufs_.take(b, ok); };
@@ -242,6 +247,7 @@ void PromptPath::free_all() {
     chunks_.clear();
     pass_eb_ = ExpertBufs{};
     pass_xq_ = nullptr;
+    pass_rows_ = nullptr;
     pass_bytes_ = 0;
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
     hold_ = false;
@@ -269,7 +275,6 @@ bool PromptPath::open_pass(int n) {
         pass_bytes_ += b;
         return bufs_.take(b, ok);
     };
-    float* ex_rows = (float*) take(G * P * LT * 4);   // the largest first
     float* lat = (float*) take(G * R * LT * 4);
     float* rw = (float*) take(G * P * 4);
     int32_t* ids = (int32_t*) take(G * P * 4);
@@ -290,7 +295,7 @@ bool PromptPath::open_pass(int n) {
             chunks_.push_back(c);
         }
         Chunk& c = chunks_.back();
-        c.lat = lat + s * R * LT, c.rw = rw + s * P, c.ids = ids + s * P, c.ex_rows = ex_rows + s * P * LT;
+        c.lat = lat + s * R * LT, c.rw = rw + s * P, c.ids = ids + s * P, c.ex_rows = pass_rows_ + s * P * LT;
     }
     return ok;
 }
@@ -338,7 +343,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         return selective_ ? std::min(most, iq::kGroup) : most;
     };
     // the room: the buffers, and the staging rings of the experts off the card, which grow as the tier lends
-    uint64_t own = work_bytes(rows_) + kMargin;
     const auto savings_at = [&](int w) {
         const uint64_t budget = prompt_work_bytes(g, w, m_.context(), false) + input_bytes(g, w, false);
         const uint64_t used = prompt_work_bytes(g, w, m_.context(), true) + input_bytes(g, w, true);
@@ -348,6 +352,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     int most = most_off();
     sliced_ = false;
     slice_ = kSlice;
+    // Slices are what a card short of memory reads in, and their width sets the passes over the experts: they count the
+    // buffers as laid out. Otherwise the full budget is kept, as at the start's placement.
+    const auto own_bytes = [&] { return work_bytes(rows_) + kMargin - (sliced_ ? savings() : 0); };
+    uint64_t own = own_bytes();
     const bool can_slice = prompt_tight_staging() && !selective_ && tier->peers().empty() &&
                            std::all_of(m_.pack().experts.begin(), m_.pack().experts.begin() + NL, [](const ExpertLayer& e) {
                                return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4;
@@ -395,7 +403,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         const uint64_t short_b = need - avail;
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, staged_layers());
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, (sliced_ ? 0 : savings()) + kMargin, staged_layers());
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
@@ -418,7 +426,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
             if (!sliced_)
                 basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                                   (unsigned long long) (short_b >> 20));
-            own = work_bytes(rows_) + kMargin;
+            own = own_bytes();
             // Retry the shared expert pass at the new width. Its extra streams shrank too.
             extra = sliced_ ? 0 : rows_ * extra_per_row;
             round = -1;
@@ -431,7 +439,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
             if (slices) sliced_ = true, stage_rings_ = 2;
             else stage_rings_ = 1;
             rows_ = want, fit_ = kMaxChunk;   // the new mode's widest is still to be found
-            own = work_bytes(rows_) + kMargin;
+            own = own_bytes();
             if (!slices)
                 basalt::log::info("basalt mistral5", "prompt path: one staging layer (the card is %llu MiB short for two)",
                                   (unsigned long long) (short_b >> 20));
@@ -441,7 +449,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         if (!lent && sliced_ && slice_ > kMinSlice) {   // narrower slices: smaller rings
             slice_ /= 2;
             rows_ = want, fit_ = kMaxChunk;
-            own = work_bytes(rows_) + kMargin;
+            own = own_bytes();
             round = -1;
             continue;
         }
@@ -475,18 +483,18 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         const int64_t read = std::max({rows, left, 1});
         struct Plan {
             int slice, w, n, passes;
-            uint64_t need, block;   // its bytes, and the largest it takes in one piece
+            uint64_t need, staging, run;   // its bytes, and the two large blocks among them
         };
         std::vector<Plan> plans;
         const int widest = rows_;
         for (int w = widest; w >= kMinChunk; w -= kMinChunk) {
-            const uint64_t base = work_bytes(w) + kMargin - savings_at(w);
+            const uint64_t base = work_bytes(w) + kMargin - savings_at(w);   // as own_bytes
             for (int slice = slice_; slice >= kMinSlice; slice /= 2) {
                 const uint64_t staging = (uint64_t) stage_rings_ * (uint64_t) std::min(most, slice) * slot;
                 for (int n = (int) std::min<int64_t>(limit_, (read + w - 1) / w); n >= 1; --n) {
                     const uint64_t run = n > 1 ? (uint64_t) n * w * g.n_used * g.n_latent * 4 : 0;
                     plans.push_back({slice, w, n, (int) ((read + (int64_t) n * w - 1) / ((int64_t) n * w)),
-                                     base + staging + sliced_pass_bytes(g, w, n), std::max(staging, run) + kStageRoom});
+                                     base + staging + sliced_pass_bytes(g, w, n), staging + kStageRoom, run});
                 }
             }
         }
@@ -505,10 +513,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         uint64_t refused = UINT64_MAX;   // a lend that failed: nothing as large is asked for again
         for (const Plan& p : plans) {
             if (!known) break;
-            const auto need = [&] { return staging_need(p.need, avail, tier->lent_bytes(), tier->free_floor(), p.block); };
+            const auto need = [&] { return blocks_need(p.need, avail, tier->lent_bytes(), tier->free_floor(), p.staging, p.run); };
             if (const uint64_t ask = need(); ask > avail) {
                 if (ask >= refused) continue;
-                const bool lent = tier->partial_lend() && tier->lend(ask, true, savings_at(p.w) + kMargin, 0);
+                const bool lent = tier->partial_lend() && tier->lend(ask, true, kMargin, 0);
                 if (tier->tier_failed()) {
                     err = "could not move the expert copies for the prompt";
                     return false;
@@ -534,14 +542,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     bufs_.base = tier->lent_data();
     // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
-    // (A sliced pass of several counted the savings as room for its own buffers.)
-    const bool protect = loan && loan <= savings() && !(sliced_ && pass > 1);
+    const bool protect = loan && loan <= savings() && !sliced_;   // (slices spent the savings on their width)
     bufs_.left = protect ? 0 : loan;
     stage_n_ = ring_n();
-    const cudaError_t status = alloc_all();
+    // The buffers of a sliced pass did not fit after all: fewer chunks. The staging's clear has written over lent copies, so
+    // the loan ends first; the next begin takes a new one.
+    const auto narrower = [&] {
+        free_all();
+        limit_ = pass / 2;
+        return restore_tier(st, err) && begin(st, rows, left, windows, err);
+    };
+    const cudaError_t status = alloc_all(sliced_ ? pass : 1);
     if (status != cudaSuccess) {
         cudaGetLastError();
-        if (status == cudaErrorMemoryAllocation) return fallback();
+        if (status == cudaErrorMemoryAllocation) return sliced_ && pass > 1 ? narrower() : fallback();
         free_all();
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
         return false;
@@ -559,13 +573,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     if (sliced_ && pass > 1) {
         if (!open_pass(pass)) {   // fewer chunks a pass
             const cudaError_t e = cudaGetLastError();
+            if (e == cudaErrorMemoryAllocation) return narrower();
             free_all();
-            if (e != cudaErrorMemoryAllocation) {
-                err = std::string("cannot allocate the prompt pass: ") + cudaGetErrorString(e);
-                return false;
-            }
-            limit_ = pass / 2;
-            return begin(st, rows, left, windows, err);
+            err = std::string("cannot allocate the prompt pass: ") + cudaGetErrorString(e);
+            return false;
         }
         use(0);
     }

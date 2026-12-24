@@ -33,6 +33,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
     }
+    if (prompt_->sliced()) rows = left;   // its passes are planned over the whole read, not the chunks handed over at a time
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
     const int R = prompt_->chunk_rows();
@@ -185,7 +186,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, left, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, bulk, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;

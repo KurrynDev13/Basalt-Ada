@@ -159,7 +159,7 @@ private:
     bool selective_ = false;   // native text layers, without peer homes
     uint8_t* file_buf_ = nullptr;   // pinned [2][stage_n_] for the settled tier's SSD reader
     int64_t used_ = 0, transfers_ = 0, file_count_ = 0;
-    cudaError_t alloc_all();
+    cudaError_t alloc_all(int n);   // for passes of n sliced chunks (1: any other)
     void free_all();
     uint64_t work_bytes(int R) const;
 
@@ -234,12 +234,13 @@ private:
     std::vector<Chunk> chunks_;
     ExpertBufs pass_eb_;                // a sliced pass's sorted pairs, and its latents' MXFP8 planes
     void* pass_xq_ = nullptr;
+    float* pass_rows_ = nullptr;        // its experts' rows, chunk after chunk
     int64_t hidden_ = 0;                // the pairs its hidden rows hold at a time
     std::vector<int32_t> bounds_h_;     // its sort's bounds, read back
     uint64_t pass_bytes_ = 0;           // what it takes beside chunk 0's own buffers
     int planned_ = 0;                   // the rows the open sliced plan counted its passes over
     int limit_ = kSlicedChunks;         // fewer chunks after a sliced pass's buffers did not allocate
-    bool open_pass(int n);              // the buffers of a sliced pass of n chunks
+    bool open_pass(int n);              // the other buffers of a sliced pass of n chunks
     float* tail_streams_ = nullptr;     // the short last chunk's streams [tail_rows_][kStreams][E] and its rows [2][rows_]
     int32_t* tail_io_ = nullptr;
     int tail_rows_ = 0;
