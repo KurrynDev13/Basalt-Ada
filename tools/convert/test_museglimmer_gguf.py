@@ -127,7 +127,7 @@ class GlimmerBlocks(unittest.TestCase):
 
         def files(kv, to):
             (to / "tokenizer").mkdir()
-            (to / "tokenizer" / "kv.json").write_text("{}")
+            (to / "tokenizer" / "kv.json").write_text(json.dumps(kv))
 
         def die(message):
             raise AssertionError(message)
@@ -137,9 +137,14 @@ class GlimmerBlocks(unittest.TestCase):
         m = mg.ModelFile(out)
         meta = json.loads(m.read("meta"))
         self.assertEqual((meta["arch"], set(meta["tensors"])), ("museglimmer", {"q", "norm"}))
+        self.assertEqual(meta["gguf_kv"], {"general.name": "tiny"})
+        self.assertEqual(json.loads(m.read("tokenizer/kv.json")), {"general.name": "tiny"})
         data = m.read("gguf")
         for name, raw in (("q", self.q.tobytes()), ("norm", self.norm.tobytes())):
             t = meta["tensors"][name]
+            entry = next(i for i in self.plan.items if i[0] == name)
+            self.assertEqual((t["type"], t["type_id"], t["shape"], t["bytes"], t["how"]),
+                             (entry[1], entry[2], [int(x) for x in entry[3]], entry[4], entry[6]))
             self.assertEqual(bytes(data[t["offset"]:t["offset"] + t["bytes"]]), raw)
 
     def test_reject_wrong_shape_type_and_truncation(self):
