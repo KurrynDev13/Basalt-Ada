@@ -202,6 +202,8 @@ private:
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
+/// --prompt-tight-staging: the prompt path may read with less expert staging than two whole layers.
+bool& prompt_tight_staging();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.

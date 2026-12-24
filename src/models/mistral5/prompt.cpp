@@ -253,7 +253,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
     sliced_ = false;
-    const bool can_slice = !selective_ && tier->peers().empty() &&
+    const bool can_slice = prompt_tight_staging() && !selective_ && tier->peers().empty() &&
                            std::all_of(m_.pack().experts.begin(), m_.pack().experts.begin() + NL, [](const ExpertLayer& e) {
                                return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4;
                            });
@@ -297,7 +297,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             round = -1;
             continue;
         }
-        if (!lent && !sliced_ && !selective_ && stage_layers_ > 1) {   // one staging ring instead of two: half the expert copies
+        if (prompt_tight_staging() && !lent && !sliced_ && !selective_ && stage_layers_ > 1) {   // one staging ring instead of two: half the expert copies
             stage_layers_ = 1;
             rows_ = want, fit_ = kMaxChunk;   // the new mode's widest is still to be found
             own = work_bytes(rows_) + kMargin;

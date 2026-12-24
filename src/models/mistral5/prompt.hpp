@@ -143,13 +143,13 @@ private:
     ExpertBufs eb_;
     void* xq_lat_ = nullptr;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of the layers ahead's experts off
-    // the card (two rings; one for a second card or mixed experts when memory is short)
+    // the card (two rings; one with --prompt-tight-staging when memory is short and slices do not apply)
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
-    int stage_layers_ = 2;   // staging rings: 2 overlaps a layer's copies with the layer before, 1 when memory is short
-    // With no room for a whole layer's experts off the card, each layer is staged and multiplied in slices of kSlice of them,
+    int stage_layers_ = 2;   // staging rings: 2 overlaps a layer's copies with the layer before, 1: --prompt-tight-staging, memory short
+    // With --prompt-tight-staging and no room for two layers' staging of the experts off the card, each layer is staged and multiplied in slices of kSlice of them,
     // one ring a slice, and a pass takes one chunk (a layer's experts are not all there for the next one).
     static constexpr int kSlice = 64;
     bool sliced_ = false;

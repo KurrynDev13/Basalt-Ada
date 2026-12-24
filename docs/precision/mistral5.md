@@ -68,6 +68,21 @@ scales) is the format the model was trained in.
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
 
+## Tight staging
+
+`--prompt-tight-staging` (off by default) keeps a long prompt in chunks on a card without room for the prompt path's expert
+staging, where the default reads it in 16-row decode windows. The chunks round activations as [Prompt](#where-each-stage-rounds)
+says, the windows as Decode says, so the flag moves the output further from the reference. Scored paired on the 27 of the
+suite's 417 conversations whose first turn is over 320 tokens (44,355 assistant rows), on an 8 GB RTX 4070 laptop:
+
+| | default | `--prompt-tight-staging` |
+|---|---:|---:|
+| Mean KLD | 0.00483 ± 0.00040 | 0.00612 ± 0.00062 |
+| Top-1 agreement | 97.84 ± 0.15 % | 97.55 ± 0.19 % |
+| PPL ratio | 1.0044 ± 0.0006 | 1.0062 ± 0.0007 |
+
+Paired, with the flag against without: mean KLD +0.00129 ± 0.00027, top-1 −0.29 ± 0.08 points.
+
 ## Reproduce
 
 ```sh
