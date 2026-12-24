@@ -20,6 +20,7 @@ constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one'
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
+constexpr int kStqStages = 8;                      // expert blobs staged for the STQ/EXL3 path, in flight at once
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
@@ -145,9 +146,10 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
-    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
+    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ).
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    const uint64_t stages = d.stq_dq_bytes > 0 ? (uint64_t) kStqStages : 2ull;
+    return q8 + R * (uint64_t) d.n_ff_exp * 8 + stages * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
            d.stq_dq_bytes;
 }
 

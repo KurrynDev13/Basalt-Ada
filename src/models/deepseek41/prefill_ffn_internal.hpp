@@ -229,7 +229,7 @@ private:
         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
     };
-    Stage stage_[2];
+    Stage stage_[prefillp::kStqStages];
     prefillp::EarlyExperts early_;
     int early_layer_ = -1;
     std::vector<std::vector<int>> recent_;   // first main-card experts of each layer in the previous chunk
@@ -284,7 +284,7 @@ private:
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
     // Only the STQ path uses these banks. A bank is writable after the last H2D
-    // from it, independently of the two device stages consumed by the kernels.
+    // from it, independently of the device stages consumed by the kernels.
     core::FileReads stq_reads_;
     size_t file_stride_ = 0;
     cudaEvent_t file_free_[prefillp::kFileBanks] = {};

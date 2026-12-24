@@ -7,8 +7,8 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/platform/memory.hpp"
+#include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
-#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -54,7 +54,9 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
 }
 
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) hrows, (void*) engram_rows})
+        if (p) cudaFreeHost(p);
+    for (uint8_t* p : stage)
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -65,8 +67,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     bool all_stq = !m.pack().experts.empty();
     for (const ExpertLayer& e : m.pack().experts) {
         slot = std::max<size_t>(slot, (size_t) staged_stride(e));
-        const bool is_stq = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
-        all_stq = all_stq && is_stq;
+        all_stq = all_stq && layer_is_exl3(e);   // as PrefillFfnImpl::init counts them
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
     // The CPU takes at most as many rows as there are pinned experts. Each distinct input serves at least one row.
@@ -82,9 +83,8 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
     ring_pieces = pieces;
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
-              pin(stage[0], stage_cap * slot, kPortable) &&
-              pin(stage[1], stage_cap * slot, kPortable) &&
               pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
+    for (int i = 0; ok && i < (stage_cap == 1 ? prefillp::kStqStages : 2); ++i) ok = pin(stage[i], stage_cap * slot, kPortable);
     act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
         cudaGetLastError();
