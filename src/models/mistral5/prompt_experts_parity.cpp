@@ -1,7 +1,9 @@
 // src/models/mistral5/prompt_experts_parity.cpp - the prompt's expert products run in slices of the experts against one call
 // over all of them, bit for bit: random MXFP4 experts of the model's matrix shape, random routes (some pairs left out).
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "kernels/cpu/sectors/async.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -97,22 +99,23 @@ int main() {
     ExpertBufs b;
     b.sort_scr = alloc<uint8_t>(basalt::kernels::moe_sort_scratch(P, NE));
     b.bounds = alloc<int32_t>(NE + 1), b.blk = alloc<int32_t>(NE + 1);
-    b.tok = alloc<int32_t>(P), b.dst = alloc<int32_t>(P), b.exp = alloc<int32_t>(P);
+    b.tok = alloc<int32_t>(P), b.dst = alloc<int32_t>(P);
     b.xq_h = alloc<uint8_t>(mx::act_bytes(P, F));
     void* xq = alloc<uint8_t>(mx::act_bytes(R, LT));
     mx::quantize_tokens(d_lat, R, LT, LT, xq, nullptr);
 
     const size_t n_out = (size_t) P * LT;
     auto* d_out = alloc<float>(n_out);
+    bool colmajor = false, sectors = false;   // how the products read the down weights: the tier's stored layouts
     const auto run = [&](const std::vector<int>& cuts, std::vector<float>& out) {
         if (cudaMemset(d_out, 0, n_out * 4) != cudaSuccess) return false;
         // junk in everything a run writes before it reads, so a slice that skips a write cannot pass on the last run's data
         for (const auto& [p, bytes] : {std::pair<void*, size_t>{b.sort_scr, basalt::kernels::moe_sort_scratch(P, NE)},
                                        {b.bounds, (size_t) (NE + 1) * 4}, {b.blk, (size_t) (NE + 1) * 4}, {b.tok, (size_t) P * 4},
-                                       {b.dst, (size_t) P * 4}, {b.exp, (size_t) P * 4}, {b.xq_h, mx::act_bytes(P, F)}})
+                                       {b.dst, (size_t) P * 4}, {b.xq_h, mx::act_bytes(P, F)}})
             if (cudaMemset(p, 0xA5, bytes) != cudaSuccess) return false;
         for (size_t i = 0; i + 1 < cuts.size(); ++i)
-            expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, P, d_out, nullptr, cuts[i], cuts[i + 1]);
+            expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, P, d_out, nullptr, colmajor, sectors, nullptr, cuts[i], cuts[i + 1]);
         out.resize(n_out);
         return cudaMemcpy(out.data(), d_out, n_out * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
     };
@@ -194,7 +197,7 @@ int main() {
         void* xq_n = alloc<uint8_t>(mx::act_bytes(n, LT));
         mx::quantize_tokens(d_lat + (size_t) first * LT, n, LT, LT, xq_n, nullptr);
         if (cudaMemset(d_out, 0, n_out * 4) != cudaSuccess) return 1;
-        expert_products(g, b, d_up, d_dn, xq_n, n, d_ids + (size_t) first * K, n, n * K, d_out, nullptr, 0, NE);
+        expert_products(g, b, d_up, d_dn, xq_n, n, d_ids + (size_t) first * K, n, n * K, d_out, nullptr);
         sliced.resize((size_t) n * K * LT);
         CHECK(cudaMemcpy(sliced.data(), d_out, sliced.size() * 4, cudaMemcpyDeviceToHost));
         const bool same = std::memcmp(whole.data() + (size_t) first * K * LT, sliced.data(), sliced.size() * 4) == 0;
@@ -202,18 +205,38 @@ int main() {
         failed += !same;
         cudaFree(xq_n);
     }
-    for (const std::vector<int>& cuts : {std::vector<int>{0, 64, NE}, {0, 1, 2, 9, 40, 48, 95, NE}, {0, 17, 34, 51, 68, 85, NE}}) {
-        if (!run(cuts, sliced)) return std::fprintf(stderr, "a sliced product failed\n"), 1;
-        const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
-        std::printf("%zu slices: %s\n", cuts.size() - 1, same ? "identical" : "FAIL differs");
-        failed += !same;
-    }
     // The hidden rows counted from each range's first pair, in the front of a buffer too small for all the pairs (a pass of
     // several chunks): the caller sorts, reads the bounds back and cuts the experts into ranges whose pairs fit, and nothing
-    // is written past the pairs given. Then again with one expert chosen by every row, which alone fills a buffer of R pairs.
+    // is written past the pairs given.
     std::vector<int32_t> bounds((size_t) NE + 1);
+    const auto ranged = [&](int cap, const char* what) {
+        const size_t given = mx::act_bytes(cap, F), held = mx::act_bytes(P, F);
+        if (cudaMemset(d_out, 0, n_out * 4) != cudaSuccess || cudaMemset(b.xq_h, 0xA5, held) != cudaSuccess) return false;
+        basalt::kernels::moe_sort(d_ids, R, K, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, nullptr);
+        if (cudaMemcpy(bounds.data(), b.bounds, bounds.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        int ranges = 0;
+        for (int e0 = 0, e1 = 0; e0 < NE; e0 = e1) {
+            while (e1 < NE && bounds[(size_t) e1 + 1] - bounds[(size_t) e0] <= cap) ++e1;
+            if (e1 == e0) return std::fprintf(stderr, "FAIL expert %d alone does not fit %d pairs\n", e0, cap), false;
+            if (bounds[(size_t) e1] == bounds[(size_t) e0]) continue;
+            expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, cap, d_out, nullptr, colmajor, sectors, nullptr, e0, e1, true);
+            ++ranges;
+        }
+        sliced.resize(n_out);
+        std::vector<uint8_t> past(held - given);
+        if (cudaMemcpy(sliced.data(), d_out, n_out * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(past.data(), (const uint8_t*) b.xq_h + given, past.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
+        const bool inside = std::all_of(past.begin(), past.end(), [](uint8_t v) { return v == 0xA5; });
+        std::printf("%s, %d ranges of at most %d pairs: %s\n", what, ranges, cap,
+                    !inside ? "FAIL wrote past the pairs given" : same ? "identical" : "FAIL differs");
+        failed += !same || !inside;
+        return true;
+    };
+    const std::vector<int32_t> drawn = ids;
     for (const bool popular : {false, true}) {
-        if (popular) {
+        if (popular) {   // one expert chosen by every row, which alone fills a buffer of R pairs
             for (int r = 0; r < R; ++r) {
                 bool has = false;
                 for (int k = 0; k < K; ++k) has = has || ids[r * K + k] == 5;
@@ -224,28 +247,59 @@ int main() {
             frozen("one expert in every row", 0xb66d782b8bde5714ull);
         }
         for (const int cap : {R, 2 * R, P / 3}) {   // R: one expert's pairs at most
-            const size_t given = mx::act_bytes(cap, F), held = mx::act_bytes(P, F);
-            if (cudaMemset(d_out, 0, n_out * 4) != cudaSuccess || cudaMemset(b.xq_h, 0xA5, held) != cudaSuccess) return 1;
-            basalt::kernels::moe_sort(d_ids, R, K, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, nullptr);
-            CHECK(cudaMemcpy(bounds.data(), b.bounds, bounds.size() * 4, cudaMemcpyDeviceToHost));
+            if (!ranged(cap, popular ? "one expert in every row" : "routes as drawn")) return std::fprintf(stderr, "a ranged product failed\n"), 1;
             if (popular && bounds[6] - bounds[5] != R) return std::fprintf(stderr, "FAIL expert 5 has not every row\n"), 1;
-            int ranges = 0;
-            for (int e0 = 0, e1 = 0; e0 < NE; e0 = e1) {
-                while (e1 < NE && bounds[(size_t) e1 + 1] - bounds[(size_t) e0] <= cap) ++e1;
-                if (e1 == e0) return std::fprintf(stderr, "FAIL expert %d alone does not fit %d pairs\n", e0, cap), 1;
-                if (bounds[(size_t) e1] == bounds[(size_t) e0]) continue;
-                expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, cap, d_out, nullptr, e0, e1, true);
-                ++ranges;
+        }
+    }
+    ids = drawn;
+    CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
+    for (const bool skewed : {false, true}) {
+        if (skewed) {   // experts 5 and 70 on every row: many blocks of rows an expert, in two different slices
+            for (int r = 0; r < R; ++r)
+                for (int k = 0; k < K; ++k) {
+                    int32_t& e = ids[r * K + k];
+                    if (k < 2) e = k ? 70 : 5;
+                    else if (e == 5 || e == 70) e = -1;
+                }
+            CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
+        }
+        std::vector<float> by_rows;   // the first layout's rows: the others hold the same weights
+        for (const char* layout : {"rows", "columns", "sectors"}) {
+            colmajor = !std::strcmp(layout, "columns"), sectors = !std::strcmp(layout, "sectors");
+            // the down weights as the tier stores them in this layout: read as anything else, codes would pass for scales
+            std::vector<uint8_t> stored = host;
+            if (colmajor)
+                for (int e = 0; e < NE; ++e) basalt::kernels::cpu::mxfp4_permute_down_colmajor(stored.data() + e * stride + mat, LT, F);
+            CHECK(cudaMemcpy(blobs, stored.data(), stored.size(), cudaMemcpyHostToDevice));
+            if (sectors) {
+                std::vector<uint8_t*> planes(NE);
+                for (int e = 0; e < NE; ++e) planes[e] = blobs + e * stride + mat;
+                bool valid = false;
+                if (!basalt::kernels::resident_mxfp4(planes.data(), NE, false, valid) || !valid)
+                    return std::fprintf(stderr, "FAIL the down weights did not go into sectors\n"), 1;
             }
-            sliced.resize(n_out);
-            CHECK(cudaMemcpy(sliced.data(), d_out, n_out * 4, cudaMemcpyDeviceToHost));
-            std::vector<uint8_t> past(held - given);
-            CHECK(cudaMemcpy(past.data(), (const uint8_t*) b.xq_h + given, past.size(), cudaMemcpyDeviceToHost));
-            const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
-            const bool inside = std::all_of(past.begin(), past.end(), [](uint8_t v) { return v == 0xA5; });
-            std::printf("%d ranges of at most %d pairs%s: %s\n", ranges, cap, popular ? ", one expert in every row" : "",
-                        !inside ? "FAIL wrote past the pairs given" : same ? "identical" : "FAIL differs");
-            failed += !same || !inside;
+            if (!run({0, NE}, whole))
+                return std::fprintf(stderr, "the whole product failed: %s\n", cudaGetErrorString(cudaGetLastError())), 1;
+            size_t nonzero = 0;
+            for (float v : whole) {
+                if (!std::isfinite(v)) return std::fprintf(stderr, "FAIL the whole product wrote a value that is not finite\n"), 1;
+                nonzero += v != 0.0f;
+            }
+            if (nonzero < n_out / 2)
+                return std::fprintf(stderr, "FAIL the whole product wrote only %zu of %zu values\n", nonzero, n_out), 1;
+            if (by_rows.empty()) by_rows = whole;
+            const bool alike = std::memcmp(by_rows.data(), whole.data(), n_out * 4) == 0;
+            std::printf("%s routes, down %s, against rows: %s\n", skewed ? "skewed" : "even", layout, alike ? "identical" : "FAIL differs");
+            failed += !alike;
+            if (!ranged(2 * R, layout)) return std::fprintf(stderr, "a ranged product failed\n"), 1;
+            for (const std::vector<int>& cuts :
+                 {std::vector<int>{0, 64, NE}, {0, 1, 2, 9, 40, 48, 95, NE}, {0, 17, 34, 51, 68, 85, NE}}) {
+                if (!run(cuts, sliced)) return std::fprintf(stderr, "a sliced product failed\n"), 1;
+                const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
+                std::printf("%s routes, down %s, %zu slices: %s\n", skewed ? "skewed" : "even", layout, cuts.size() - 1,
+                            same ? "identical" : "FAIL differs");
+                failed += !same;
+            }
         }
     }
     return failed ? 1 : 0;
