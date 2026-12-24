@@ -147,7 +147,7 @@ bool apply_lora(const std::string& path, basalt::core::WeightTable& wt, const ba
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info("basalt lora",
-                      "merged %zu LoRA tensors (rank %lld, alpha %lld, scale %.4f) into the int8 projections "
+                      "merged %zu LoRA A/B pairs (rank %lld, alpha %lld, scale %.4f) into their int8 projections "
                       "(%.0f MiB moved) in %.1f s",
                       merged, (long long) rank, (long long) alpha, (double) lora_scale,
                       (double) bytes_moved / 1048576.0, secs);
