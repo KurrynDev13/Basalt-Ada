@@ -4,6 +4,7 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
+#include "models/qwen4exp/load/lora_internal.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
@@ -15,7 +16,6 @@
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "basalt/core/elastic_kv.hpp"
-#include "basalt/core/conversation_store.hpp"
 
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
 #include "qwen4exp_kernel_stack.hpp"
@@ -96,16 +96,18 @@ public:
         return qwen4exp::apply_flag(row, value, args, static_cast<Options&>(o), code);
     }
     // --lora merges an adapter into the pack's weights at start: a conversation saved under one adapter must never be
-    // restored under another, so the whole file joins the disk store's identity, as the direction bank does.
+    // restored under another, so what the merge consumed joins the disk store's identity - the hash of exactly the
+    // bytes read during load plus the effective rank and alpha. Without that snapshot (identity queried before any
+    // merge ran) the disk tier stays off rather than name weights nothing merged.
     bool adapter_identity(const program::CommonOptions& o, std::string& words, std::string& err) const override {
         const auto& qo = static_cast<const Options&>(o);
         if (qo.lora_path.empty()) return true;
-        const std::optional<uint64_t> h = basalt::core::conversation_store_hash_file_full(qo.lora_path, 2);
-        if (!h) {
-            err = "the LoRA adapter " + qo.lora_path + " did not read in full";
+        const std::optional<lora_internal::AppliedAdapter> snap = lora_internal::applied_adapter();
+        if (!snap) {
+            err = "the LoRA adapter " + qo.lora_path + " left no merge snapshot to identify";
             return false;
         }
-        words = "lora " + std::to_string(*h);
+        words = lora_internal::applied_adapter_words(*snap);
         return true;
     }
     // The verifier includes the extra rows for prompt lookup. A pack's drafter defaults to 8.

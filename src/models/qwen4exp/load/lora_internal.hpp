@@ -4,9 +4,9 @@
 // tests/models/qwen4exp are the other half of this boundary - they include this header directly and never touch a GPU.
 //
 // The conventions reproduced here are the converter's (tools/convert i8_quantize and model_sections gdn_index); see
-// lora.cpp for which and why. Fixes carried from the closed PR #102's review, marked [fix] below:
-//   * metadata lifetime - parse_safetensors hands back an owned value, never a pointer into its own frame;
-//   * PEFT key naming - checkpoint keys arrive wrapped as base_model.model.<path>.lora_A.weight and are unwrapped.
+// lora.cpp for which and why. Two invariants hold throughout: parse_safetensors hands back an owned value, never a
+// pointer into its own frame; checkpoint keys arrive wrapped as base_model.model.<path>.lora_A.weight and are
+// unwrapped before the module rules see them.
 #pragma once
 
 #include "basalt/artifact/dequant.hpp"
@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -57,9 +58,9 @@ inline bool read_file(const std::string& path, std::vector<uint8_t>& out, std::s
     return true;
 }
 
-// [fix] The metadata comes back as an owned value: PR #102 returned a pointer into this function's local header, and
-// by the time apply_lora read rank and alpha through it the header was already destroyed. `metadata` is reset here -
-// a file without __metadata__ leaves it Null, which meta_number reads as "no such key".
+// The metadata comes back as an owned value: callers read rank and alpha only after this function returns, so
+// nothing may point into its frame. `metadata` is reset here - a file without __metadata__ leaves it Null, which
+// meta_number reads as "no such key".
 inline bool parse_safetensors(const std::vector<uint8_t>& buf, std::map<std::string, Entry>& entries, uint64_t& data_base,
                               Json& metadata, std::string& err) {
     if (buf.size() < 8) {
@@ -68,7 +69,9 @@ inline bool parse_safetensors(const std::vector<uint8_t>& buf, std::map<std::str
     }
     uint64_t hdr_len = 0;
     std::memcpy(&hdr_len, buf.data(), 8);
-    if (hdr_len == 0 || 8 + hdr_len > buf.size()) {
+    // buf.size() >= 8 is established above, so this subtraction cannot underflow; adding instead would wrap for a
+    // length near UINT64_MAX and hand parse_json an out-of-bounds end pointer.
+    if (hdr_len == 0 || hdr_len > buf.size() - 8) {
         err = "invalid safetensors header length";
         return false;
     }
@@ -207,31 +210,51 @@ enum class Perm { None, Rows, Cols };
 
 // rank/alpha for a merge, from the file's own statements: PEFT-style safetensors metadata first ("rank"/"alpha",
 // numbers or strings), then - because save_pretrained keeps them only in the sibling adapter_config.json, its header
-// saying just {"format": "pt"} - that config beside the file. rslora and DoRA scale or extend the delta beyond
-// B @ A * alpha / rank, which v1 does not merge: refused by name rather than silently mis-scaled. False with err.
+// saying just {"format": "pt"} - that config beside the file. The config is read either way and decides the mode:
+// rslora and DoRA scale or extend the delta beyond B @ A * alpha / rank, which v1 does not merge, so they are refused
+// by name even when the header states usable numbers. False with err.
 inline bool resolve_rank_alpha(const std::string& safetensors_path, const Json& metadata, int64_t& rank, int64_t& alpha,
                                std::string& err) {
-    if (meta_number(&metadata, "rank", rank) && meta_number(&metadata, "alpha", alpha)) return true;
     AdapterConfig cfg;
     std::string cerr;
-    if (read_adapter_config(safetensors_path, cfg, cerr) && cfg.rank > 0 && cfg.alpha > 0) {
-        if (cfg.rslora || cfg.dora) {
-            err = safetensors_path + ": its adapter scales the delta with " + (cfg.rslora ? "rslora" : "DoRA") +
-                  "; v1 merges B @ A * alpha / rank only";
-            return false;
-        }
+    const bool have_cfg = read_adapter_config(safetensors_path, cfg, cerr);   // absent: false with an empty cerr
+    if (have_cfg && (cfg.rslora || cfg.dora)) {
+        err = safetensors_path + ": its adapter scales the delta with " + (cfg.rslora ? "rslora" : "DoRA") +
+              "; v1 merges B @ A * alpha / rank only";
+        return false;
+    }
+    if (!have_cfg && !cerr.empty()) {   // present but unreadable: its mode cannot be ruled out either way
+        err = safetensors_path + ": " + cerr;
+        return false;
+    }
+    if (meta_number(&metadata, "rank", rank) && meta_number(&metadata, "alpha", alpha)) return true;   // values come from the file itself first
+    if (have_cfg && cfg.rank > 0 && cfg.alpha > 0) {
         rank = cfg.rank;
         alpha = cfg.alpha;
         return true;
     }
-    if (!cerr.empty()) {
-        err = safetensors_path + ": " + cerr + "; its metadata lacks a usable rank/alpha (PEFT writes both into the "
-              "safetensors header, or keeps them in an adapter_config.json beside the file); --lora needs them";
-    } else {
-        err = "its metadata lacks a usable rank/alpha (PEFT writes both into the safetensors header, or keeps them in "
-              "an adapter_config.json beside the file); --lora needs them";
-    }
+    err = "its metadata lacks a usable rank/alpha (PEFT writes both into the safetensors header, or keeps them in "
+          "an adapter_config.json beside the file); --lora needs them";
     return false;
+}
+
+// ---- what a successful merge consumed. apply_lora records the hash of exactly the bytes it read from the adapter
+// file together with the effective rank and alpha; the disk conversation identity is built from this snapshot, so it
+// names the weights that were merged rather than whatever sits at the path when identity is queried later.
+struct AppliedAdapter {
+    uint64_t hash = 0;
+    int64_t rank = 0, alpha = 0;
+};
+
+inline std::optional<AppliedAdapter>& applied_adapter() {
+    static std::optional<AppliedAdapter> slot;
+    return slot;
+}
+
+// The words a snapshot contributes to the conversation store's identity text. Same bytes under different rank or
+// alpha yield different words, so effective configurations cannot share an identity.
+inline std::string applied_adapter_words(const AppliedAdapter& a) {
+    return "lora " + std::to_string(a.hash) + " rank " + std::to_string(a.rank) + " alpha " + std::to_string(a.alpha);
 }
 
 // model_sections.py gdn_block_source / gdn_index for one position: the checkpoint row or column a GGUF position
@@ -273,12 +296,11 @@ inline std::string canonical_name(const ModuleRule& rule, int64_t layer) {
     return buf;
 }
 
-// ---- [fix] PEFT checkpoint key naming. save_pretrained stores each adapter tensor as
+// ---- PEFT checkpoint key naming. save_pretrained stores each adapter tensor as
 // base_model.model.<path>.lora_A.weight / .lora_B.weight: the LoraModel/PeftModel wrapper prefix and the
-// nn.Parameter's ".weight" attribute (peft v0.17.1 docs/source/developer_guides/checkpoint.md). PR #102 matched only
-// bare keys ending in .lora_A/.lora_B, so a real checkpoint held nothing it could map and died at "holds no mappable
-// LoRA tensors". unwrap removes exactly those two decorations - the suffix first, then the prefix - and nothing else,
-// so files written without either wrapper still match as before. `bare` is the key with both removed; callers judge
+// nn.Parameter's ".weight" attribute (peft v0.17.1 docs/source/developer_guides/checkpoint.md). unwrap removes
+// exactly those two decorations - the suffix first, then the prefix - and nothing else, so files written without
+// either wrapper still match as before. `bare` is the key with both removed; callers judge
 // A/B-ness on it and report errors under the ORIGINAL name.
 inline void peft_unwrap(const std::string& key, std::string& bare) {
     bare = key;
@@ -395,6 +417,13 @@ inline bool pair_tensors_ok(const std::string& canon, const Entry& ae, const Ent
         err = canon + ": B is [" + std::to_string(be.shape.size() > 0 ? be.shape[0] : -1) + ", " +
               std::to_string(be.shape.size() > 1 ? be.shape[1] : -1) + "], expected [out=" + std::to_string(out) +
               ", rank=" + std::to_string(rank) + "]";
+        return false;
+    }
+    // The products must not wrap before they are compared: dimensions declared near 2^64 could make a wrapped
+    // product equal a small payload's byte counts and send the merge past its buffers.
+    const uint64_t rr = (uint64_t) rank, ii = (uint64_t) in, oo = (uint64_t) out;
+    if ((ii != 0 && rr > UINT64_MAX / 2 / ii) || (rr != 0 && oo > UINT64_MAX / 2 / rr)) {
+        err = canon + ": its declared rank and shapes overflow the expected byte counts";
         return false;
     }
     if ((uint64_t)(ae.end - ae.begin) != (uint64_t) 2 * rank * in ||

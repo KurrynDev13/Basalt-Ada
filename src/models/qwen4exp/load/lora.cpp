@@ -28,6 +28,7 @@
 
 #include "lora_internal.hpp"
 
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -52,7 +53,7 @@ bool apply_lora(const std::string& path, basalt::core::WeightTable& wt, const ba
 
     std::map<std::string, Entry> entries;
     uint64_t data_base = 0;
-    basalt::core::Json metadata;   // owned: the parse copies what it finds (PR #102's dangling pointer)
+    basalt::core::Json metadata;   // owned: the parse copies what it finds
     if (!parse_safetensors(buf, entries, data_base, metadata, err)) {
         err = path + ": " + err;
         return false;
@@ -144,6 +145,11 @@ bool apply_lora(const std::string& path, basalt::core::WeightTable& wt, const ba
         err = "the merged copies did not settle on the device";
         return false;
     }
+
+    // The identity of what was consumed: the hash of exactly these bytes plus the effective rank and alpha, so the
+    // disk conversation store names the weights merged here rather than whatever sits at the path when it is queried.
+    applied_adapter().emplace(AppliedAdapter{basalt::core::conversation_store_hash(buf.data(), buf.size(), 2), rank,
+                                             alpha});
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info("basalt lora",

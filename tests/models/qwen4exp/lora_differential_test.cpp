@@ -174,8 +174,8 @@ int main() {
         std::vector<float> base_scales;
         fx::synth_projection(in, out, 99, base_codes, base_scales);
         std::memset(base_codes.data() + (size_t) in, 0, (size_t) in);   // row 1 starts all zero
-        const std::vector<float> a = {3.0f};                            // its value cannot matter: B's row is zero
-        const std::vector<float> b = {1.0f, 0.0f, -2.0f};
+        const std::vector<float> a((size_t) rank * (size_t) in, 3.0f);  // every element allocated: rows 0 and 2 read all of A
+        const std::vector<float> b = {1.0f, 0.0f, -2.0f};               // only row 1 is zero; its delta cannot land
 
         const Merged prod = merge_once(in, out, rank, (float) 4.0, a, b, li::Perm::None, 0, nullptr, base_codes,
                                        base_scales, 16);

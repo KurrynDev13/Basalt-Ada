@@ -102,7 +102,7 @@ int main() {
     check(li::read_file(wrapped.string(), buf, err), "the file reads");
     std::map<std::string, li::Entry> entries;
     uint64_t data_base = 0;
-    basalt::core::Json metadata;   // owned by the caller - PR #102's dangling pointer, fixed
+    basalt::core::Json metadata;   // owned by the caller
     check(li::parse_safetensors(buf, entries, data_base, metadata, err), "the safetensors header parses");
 
     int64_t rank = 0, alpha = 0;
@@ -204,6 +204,18 @@ int main() {
         int64_t r2 = 0, al2 = 0;
         check(li::resolve_rank_alpha(bare.string(), md2, r2, al2, err) && r2 == 8 && al2 == 16,
               "rank/alpha resolve from the sibling adapter_config.json (8/16)");
+    }
+
+    // ---- identity words for a merge snapshot: the same bytes under different effective configurations must not share one.
+    {
+        const li::AppliedAdapter snap{0x9A7B5C3D2E1Fu, 8, 16};
+        li::AppliedAdapter other = snap;
+        other.alpha = 32;   // same file bytes, different effective alpha: the config beside it said so
+        const std::string w = li::applied_adapter_words(snap);
+        check(w.rfind("lora ", 0) == 0 && w.find("rank 8 alpha 16") != std::string::npos,
+              "the words carry the snapshot's hash and effective configuration");
+        check(li::applied_adapter_words(other) != w, "different effective configurations get different identities");
+        check(li::applied_adapter_words(snap) == w, "the same snapshot always yields the same words");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

@@ -1,4 +1,4 @@
-// tests/models/qwen4exp/lora_negative_test.cpp - every way --lora can say no, and the one bug PR #102 was closed for:
+// tests/models/qwen4exp/lora_negative_test.cpp - every way --lora can say no, and why each one must:
 // each refusal returns false with a reason naming what it refused (the file, the key, the tensor, the geometry); the
 // metadata survives its parser; rslora/DoRA adapters are named rather than silently mis-scaled. Host only.
 #include "lora_fixture.hpp"
@@ -116,6 +116,13 @@ int main() {
 
         const std::string meta_only = "{\"__metadata__\":{\"format\":\"pt\"}}";   // metadata and nothing else
         expect_refuse(!parse_bytes(st_of(meta_only)), err, "holds no tensors", "a file whose only entry is its metadata");
+
+        {   // a header length near UINT64_MAX must be refused by the guard itself: adding 8 would wrap past every bound.
+            std::string raw(10, '\0');
+            for (int i = 0; i < 8; ++i) raw[i] = (char) 0xFF;
+            expect_refuse(!parse_bytes(raw), err, "invalid safetensors header length",
+                          "a header length of UINT64_MAX in a 10-byte buffer");
+        }
     }
 
     // ---- rank/alpha: what the file states, and what PEFT's sibling config states. Each case gets its own directory
@@ -210,6 +217,21 @@ int main() {
         int64_t r = 0, a = 0;
         expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "adapter_config.json",
                       "a sibling config that is not JSON");
+    }
+    {   // the header states usable numbers and the sibling config says rslora: the mode decides before the values do.
+        const fs::path d = fresh_dir();
+        const fs::path f = d / "a.safetensors";
+        write_raw(f, minimal_st("{\"rank\":\"8\",\"alpha\":\"16\"}"), err);
+        std::ofstream(d / "adapter_config.json") << R"({"peft_type":"LORA","r":4,"lora_alpha":8,"use_rslora":true})";
+        std::vector<uint8_t> buf;
+        std::map<std::string, li::Entry> entries;
+        uint64_t db = 0;
+        basalt::core::Json md;
+        check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err),
+              "the header-with-numbers file parses");
+        int64_t r = 0, a = 0;
+        expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "rslora",
+                      "usable header numbers beside an rslora config");
     }
 
     // ---- key naming and pairing. collect_pairs only reads names, so the entries are hand-built around one dummy.
@@ -309,6 +331,20 @@ int main() {
         flat.shape = {64};
         expect_refuse(!li::pair_tensors_ok("blk.0.attn_q.weight", flat, be, 16, 8, 4, e2), e2,
                       "expected [rank=4, in=16]", "a one-dimensional A");
+
+        {   // dimensions whose products wrap must be refused before any comparison: rank 2^62 over in=4 and out=8
+            // makes both expected byte counts wrap to zero, which empty payloads would otherwise match.
+            li::Entry ha = ae;
+            ha.shape = {(int64_t) 1 << 62, 4};
+            ha.begin = 0;
+            ha.end = 0;   // an empty payload the wrapped counts would accept
+            li::Entry hb = be;
+            hb.shape = {8, (int64_t) 1 << 62};
+            hb.begin = 512;
+            hb.end = 512;
+            expect_refuse(!li::pair_tensors_ok("blk.0.attn_q.weight", ha, hb, 4, 8, (int64_t) 1 << 62, e2), e2,
+                          "overflow the expected byte counts", "a rank whose products wrap past UINT64_MAX");
+        }
     }
 
     // ---- the stored order against the model's geometry.
@@ -357,7 +393,7 @@ int main() {
         check(bare == "encoder.layer.0.x", "the prefix comes off even where no A/B follows");
     }
 
-    // ---- the bug PR #102 was closed for: metadata that outlives its parser. 400 files, each with its own rank and
+    // ---- metadata that outlives its parser. 400 files, each with its own rank and
     // alpha; every parse keeps only what it copied out, the heap is churned between them, then the FILES ARE DELETED -
     // whatever still reads correctly came out of parsing alone.
     {
