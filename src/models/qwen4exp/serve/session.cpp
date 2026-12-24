@@ -176,6 +176,10 @@ bool Session::batch_forward(const basalt::model::BatchView& v, std::string& err)
         ss[i] = static_cast<Session*>(v.ss[i]);   // the driver checked they are this model's
         ss[i]->solo_win_ = false;                    // (a slot that ran alone before runs in this window's rows now)
     }
+    if (e_.lptune_weights_) {
+        for (int i = 0; i < v.n; ++i)
+            if (v.reqs[i].first_continuation && !e_.edit_response(ss[i]->b_, v.reqs[i], err)) return false;
+    }
     return e_.slot_windows(ss, v.reqs, v.n, err);
 }
 
@@ -259,6 +263,8 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_ || r.pos == 0) clear_drawn();
+    if (r.first_continuation && e_.lptune_weights_ && !e_.edit_response(b_, r, err))
+        return {Status::Error, err};
     if (solo_win_) return e_.solo_window(*this, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};

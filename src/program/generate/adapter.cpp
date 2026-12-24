@@ -420,6 +420,10 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
+    if (o.lptune) {
+        lreq.lptune_strength = o.lptune_strength;
+        lreq.lptune_file = o.lptune_file;
+    }
     const std::string key = profile_key(model_file.meta(), adapter.default_full_attention_interval());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
         std::vector<std::string> need;
