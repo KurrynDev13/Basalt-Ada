@@ -223,8 +223,8 @@ int main(int argc, char** argv) {
     }
     if (const model::ModelAdapter* mt = model::find_adapter("mistral5")) {
         const program::GpuModes gm = mt->gpu_modes();
-        check(gm.peer == 6 && gm.split == 0 && gm.tensor == 0,
-              "mistral5 peer takes the main card and five peers, no split");
+        check(gm.peer == 6 && gm.split == 0 && gm.tensor == 2,
+              "mistral5 peer takes the main card and five peers, tensor takes two cards, no split");
         // its only routing flag: refused without a pack's experts per token, and marked as for one card
         const auto o = mt->make_options();
         std::vector<std::string> words = {"basalt", "--route-tail-skip", "3"};
