@@ -545,8 +545,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     const bool protect = loan && loan <= savings() && !sliced_;   // (slices spent the savings on their width)
     bufs_.left = protect ? 0 : loan;
     stage_n_ = ring_n();
-    // The room for the slices' buffers was there but in pieces: fewer chunks, then a narrower one. The staging's clear has written over lent copies, so
-    // the loan ends first; the next begin takes a new one.
+    // The room for the slices' buffers was there but in pieces: fewer chunks, then a narrower one. The staging's clear
+    // has written over lent copies, so the loan ends first; the next begin takes a new one.
     const auto narrower = [&] {
         free_all();
         if (pass > 1) limit_ = pass / 2;
