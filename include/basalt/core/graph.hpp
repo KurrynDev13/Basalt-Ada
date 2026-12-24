@@ -80,6 +80,7 @@ public:
 
 private:
     void reset();
+    void* capturing_ = nullptr;   // the stream between begin and end; reset() ends a capture a throw left open
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;
     cudaEvent_t done_ = nullptr;

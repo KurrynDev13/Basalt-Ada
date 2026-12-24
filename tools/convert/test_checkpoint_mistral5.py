@@ -128,6 +128,31 @@ def verify(pack: pathlib.Path, root: pathlib.Path):
                           capture_output=True, text=True, check=False, timeout=60)
 
 
+class TestCheckpointChecks(unittest.TestCase):
+    def test_a_record_shorter_than_its_shape_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "params.json").write_text(json.dumps(params()))
+            (root / "tekken.json").write_text("{}")
+            file = root / "consolidated-00001-of-00001.safetensors"
+            write_safetensors(file, {"a": ("BF16", np.zeros((2, 4), "<u2")), "b": ("BF16", np.zeros((2, 4), "<u2"))})
+            M.Checkpoint(root)
+            raw = file.read_bytes()
+            n = struct.unpack("<Q", raw[:8])[0]
+            head = json.loads(raw[8:8 + n])
+            head["a"]["shape"] = [2, 5]   # its last value would come from b
+            hb = json.dumps(head).encode()
+            file.write_bytes(struct.pack("<Q", len(hb)) + hb + raw[8 + n:])
+            with self.assertRaisesRegex(S.ConvertError, "a: 16 bytes for BF16"):
+                M.Checkpoint(root)
+
+    def test_only_one_mtp_layer_is_converted(self):
+        for n in (0, 2):
+            with self.assertRaisesRegex(S.ConvertError, "mtp.n_layers"):
+                M.Geometry(params() | {"mtp": {"n_layers": n, "depth": 3}})
+        self.assertFalse(M.Geometry(params() | {"mtp": None}).mtp)
+
+
 @needs_regex
 class TestMistral5Pack(unittest.TestCase):
     @classmethod

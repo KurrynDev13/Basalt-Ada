@@ -3,6 +3,7 @@
 // pictures: one upscaled to its cells, one within the limit, one shrunk to 1,540 pixels.
 #include "models/mistral5/vision.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -56,6 +57,19 @@ int main() {
                         std::fabs(s0 - t.s0) < 2e-3 && std::fabs(s1 - t.s1) < 2e-3 && std::fabs(s2 - t.s2) < 2e-3;
         std::printf("%s %dx%d: %dx%d, %d rows, sum %.4f (want %.4f), abs %.4f (want %.4f), samples %.5f %.5f %.5f\n",
                     ok ? "ok" : "FAIL", t.w, t.h, W, H, p.block_rows(), sum, t.sum, abs, t.abs, s0, s1, s2);
+        fail += !ok;
+    }
+    {   // a one-pixel-wide picture of one color: every source row is far more than its plan reads
+        basalt::vision::Image im;
+        im.w = 1;
+        im.h = 4'000'000;
+        im.rgb.assign((size_t) im.h * 3, 200);
+        const ImagePlan p = plan_image(im.w, im.h, 1540);
+        std::vector<float> img;
+        preprocess(im, p, img);
+        const auto [lo, hi] = std::minmax_element(img.begin(), img.begin() + (std::ptrdiff_t) (img.size() / 3));
+        const bool ok = p.cols == 1 && p.rows == 55 && *hi - *lo < 1e-4f && std::fabs(*lo - 1.12744f) < 1e-3f;
+        std::printf("%s 1x4000000: %d x %d cells, red %.5f to %.5f\n", ok ? "ok" : "FAIL", p.cols, p.rows, *lo, *hi);
         fail += !ok;
     }
     return fail ? 1 : 0;

@@ -88,7 +88,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.qf = chunk ? (pack && w.xa ? w.xa + out : temp(out, w.xr)) : f(idx);
     w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? scratch : f(att);
-    const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
+    const int64_t wide = g.widest_product();
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
@@ -532,7 +532,10 @@ bool Session::settle(int64_t pos, std::string& err) {
             // State i predicts token i+1. The previous state sits immediately before the window's taps.
             const size_t first = (size_t) (from + 1 - win_pos_);
             const float* h = h_last_ + first * g_.n_embd;
-            if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) return false;
+            if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) {
+                stale_ = true;   // the state moved on above: settling the same rows again would apply them twice
+                return false;
+            }
         }
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;

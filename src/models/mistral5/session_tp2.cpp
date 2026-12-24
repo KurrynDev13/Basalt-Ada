@@ -505,6 +505,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     m_.tp_worker().run_pair([&] { ok0 = run_settle(0, e0); }, [&] { ok1 = run_settle(1, e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
+        stale_ = true;   // a card's state may have moved on (see settle)
         return false;
     }
     if (m_.mtp(0)) mtp_next_ = to;

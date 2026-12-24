@@ -27,6 +27,8 @@ CapturedGraph& CapturedGraph::operator=(CapturedGraph&& o) noexcept {
         done_ = o.done_;
         nodes_ = o.nodes_;
         status_ = o.status_;
+        capturing_ = o.capturing_;
+        o.capturing_ = nullptr;
         o.graph_ = nullptr;
         o.exec_ = nullptr;
         o.done_ = nullptr;
@@ -36,6 +38,8 @@ CapturedGraph& CapturedGraph::operator=(CapturedGraph&& o) noexcept {
 }
 
 void CapturedGraph::reset() {
+    if (capturing_) (void) cudaStreamEndCapture((cudaStream_t) capturing_, &graph_);   // a launch threw: the stream must not stay in capture
+    capturing_ = nullptr;
     // Destroying the executable can defer cleanup until outstanding launches complete.
     // Callers must order reuse of captured buffers independently of graph destruction.
     if (exec_) { cudaGraphExecDestroy(exec_); exec_ = nullptr; }
@@ -48,10 +52,12 @@ bool CapturedGraph::begin(void* stream, std::string& err) {
     if (graph_ || exec_) { err = "begin: this CapturedGraph is already recorded"; return false; }
     const cudaError_t e = cudaStreamBeginCapture((cudaStream_t) stream, cudaStreamCaptureModeThreadLocal);
     if (e != cudaSuccess) { status_ = e; return fail(err, "cudaStreamBeginCapture", e); }
+    capturing_ = stream;
     return true;
 }
 
 bool CapturedGraph::end(void* stream, std::string& err, Priority priority) {
+    capturing_ = nullptr;
     cudaError_t e = cudaStreamEndCapture((cudaStream_t) stream, &graph_);
     if (e != cudaSuccess) { graph_ = nullptr; status_ = e; return fail(err, "cudaStreamEndCapture", e); }
 
