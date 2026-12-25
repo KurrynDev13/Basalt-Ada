@@ -159,7 +159,8 @@ modes it runs.
   a PCIe 4 x16 card.
 - When the short-prompt workspace does not fit beside the expert tier (a long context), a prompt under 48 tokens runs through
   decode windows without lending the tier; a longer one borrows the tier's memory and is read as a chunk. With STQ or EXL3
-  experts in the pack the limit is 128, except where the CPU shares the experts (the item above). The last tail of a long
+  experts in the pack the limit is 128, except where the CPU shares the experts (the item above): there a prompt of 48 to
+  127 tokens borrows the memory first and runs as windows only if the workspace still does not fit. The last tail of a long
   read that closed for other slots' windows also runs as windows: under 48 tokens, or under 128 with STQ or EXL3 experts.
 - `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
