@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 07176dec7cc965974f02aacd8f8d54aff1eab9f159cc4ec77d55ba80a03f65e5
+// table sha256 90485c612db2edc66261f86d2cdb4e09afb606ae112027d05bcd009463da0c5b
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -93,6 +93,7 @@ BASALT_FLAG(loop_depth, "--loop-depth", I64, false, false, 0x1, 0x7ff, 0, "", ""
 BASALT_FLAG(loopcd_omega, "--loopcd-omega", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(loopcd_outlier_thresh, "--loopcd-outlier-thresh", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(loopcd_ref, "--loopcd-ref", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(lora, "--lora", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(lptune, "--lptune", Switch, false, false, 0x5, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(lptune_file, "--lptune-file", String, false, false, 0x5, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(lptune_strength, "--lptune-strength", F64, false, false, 0x5, 0x0, 0, "", "", "basalt")
@@ -127,6 +128,8 @@ BASALT_FLAG(profile, "--profile", Switch, false, false, 0x1, 0x0, 0, "", "", "ba
 BASALT_FLAG(prompt_cache, "--prompt-cache", Int, true, false, 0x0, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(prompt_cache_every, "--prompt-cache-every", I64, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(prompt_cache_root, "--prompt-cache-root", I64, true, false, 0x0, 0x7ff, 0, "", "", "basalt")
+BASALT_FLAG(prompt_replay, "--prompt-replay", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(prompt_tight_staging, "--prompt-tight-staging", Switch, false, false, 0x200, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ram_reserve_mib, "--ram-reserve-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(relaxed_drafting, "--relaxed-drafting", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(release_vram_commit, "--release-vram-commit", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
@@ -139,7 +142,7 @@ BASALT_FLAG(rope_freq_scale, "--rope-freq-scale", F64, false, false, 0xd, 0x0, 0
 BASALT_FLAG(rope_scale, "--rope-scale", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(rope_scaling, "--rope-scaling", String, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_prior, "--route-prior", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x253, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|ban-latin|off", "--script-filter: auto, ban-cjk, ban-latin or off", "basalt")
 BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(serve, "--serve", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
