@@ -122,9 +122,14 @@ bool test_schedule() {
 
 int main() {
     int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
+    const cudaError_t found = cudaGetDeviceCount(&ndev);
+    if (found == cudaErrorNoDevice || found == cudaErrorInsufficientDriver || (found == cudaSuccess && ndev == 0)) {
         std::printf("SKIP: no CUDA device\n");
         return 77;
+    }
+    if (found != cudaSuccess) {
+        std::printf("FAIL: %s\n", cudaGetErrorString(found));
+        return 1;
     }
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -246,7 +251,8 @@ int main() {
             cudaDeviceSynchronize();
             auto got1 = d2h(dout, kD);
             for (int64_t i = 0; i < kD; ++i) {
-                max_inv_diff = std::max(max_inv_diff, std::abs((double) got1[i] - (double) got8[t * kD + i]));
+                const double d = std::abs((double) got1[i] - (double) got8[t * kD + i]);
+                max_inv_diff = std::max(max_inv_diff, std::isfinite(d) ? d : HUGE_VAL);   // a NaN must not pass
             }
         }
         const bool inv_ok = (max_inv_diff == 0.0);
@@ -326,7 +332,8 @@ int main() {
             cudaDeviceSynchronize();
             auto got1 = d2h(dx + t * kD, kD);
             for (int64_t i = 0; i < kD; ++i) {
-                max_inv_diff = std::max(max_inv_diff, std::abs((double) got1[i] - (double) got8[t * kD + i]));
+                const double d = std::abs((double) got1[i] - (double) got8[t * kD + i]);
+                max_inv_diff = std::max(max_inv_diff, std::isfinite(d) ? d : HUGE_VAL);   // a NaN must not pass
             }
         }
         const bool inv_ok = (max_inv_diff == 0.0);
