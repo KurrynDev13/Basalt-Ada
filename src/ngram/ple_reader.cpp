@@ -265,8 +265,15 @@ struct PleReader::Impl {
     /// Caches a row that was read, for the row file too (`mu` held).
     void keep(uint32_t row, const uint8_t* bytes) {
         if (!cache.insert(row, bytes) || !saving) return;
-        fresh_rows.push_back(row);
-        fresh_bytes.insert(fresh_bytes.end(), bytes, bytes + row_bytes);
+        try {
+            fresh_rows.push_back(row);
+            fresh_bytes.insert(fresh_bytes.end(), bytes, bytes + row_bytes);
+        } catch (const std::bad_alloc&) {
+            saving = false;   // the row file is optional: its pending rows are dropped, reads carry on from memory
+            fresh_rows.clear();
+            fresh_bytes.clear();
+            return;
+        }
         if (fresh_rows.size() == SAVE_ROWS) cv_save.notify_one();
     }
 
@@ -285,36 +292,37 @@ struct PleReader::Impl {
         if (n > 0)
             basalt::log::info("basalt", "n-gram rows of earlier runs: %.2f M loaded in %.1f s", (double) n / 1e6, (now_us() - t0) / 1e6);
         std::unique_lock<std::mutex> lk(mu);
-        // Rows evicted and read again are in the file twice: it is written anew once it is half as large again as the cache.
-        if (n > capacity + capacity / 2 && !save_stop) {
-            lk.unlock();
-            (void) saved.rewrite([&](RowFile& to) {
-                std::vector<uint32_t> rows;
-                std::vector<uint8_t> bytes;
-                for (uint64_t set = 0; set < cache.sets;) {
-                    rows.clear();
-                    bytes.clear();
-                    {
-                        std::lock_guard<std::mutex> one(mu);
-                        if (save_stop) return false;
-                        for (; set < cache.sets && rows.size() < 1024; ++set)
-                            for (uint32_t w = WAYS; w-- > 0;) {   // the least recently used first
-                                const RowCache::Entry e = cache.index[set * WAYS + w];
-                                if (e.row == EMPTY) continue;
-                                const uint8_t* b = cache.address(e.slot);
-                                rows.push_back(e.row);
-                                bytes.insert(bytes.end(), b, b + row_bytes);
-                            }
-                    }
-                    if (!rows.empty() && !to.append(rows.data(), bytes.data(), rows.size())) return false;
-                }
-                return true;
-            });
-            lk.lock();
-        }
         std::vector<uint32_t> rows;
         std::vector<uint8_t> bytes;
         for (;;) {
+            // Rows evicted and read again are in the file twice: it is written anew once it is half as large again as the cache.
+            if (saved.rows() > capacity + capacity / 2) {
+                lk.unlock();
+                (void) saved.rewrite([&](RowFile& to) {
+                    std::vector<uint32_t> rows;
+                    std::vector<uint8_t> bytes;
+                    for (uint64_t set = 0; set < cache.sets;) {
+                        rows.clear();
+                        bytes.clear();
+                        {
+                            std::lock_guard<std::mutex> one(mu);
+                            if (save_stop) return false;
+                            for (; set < cache.sets && rows.size() < 1024; ++set)
+                                for (uint32_t w = WAYS; w-- > 0;) {   // the least recently used first
+                                    const RowCache::Entry e = cache.index[set * WAYS + w];
+                                    if (e.row == EMPTY) continue;
+                                    const uint8_t* b = cache.address(e.slot);
+                                    rows.push_back(e.row);
+                                    bytes.insert(bytes.end(), b, b + row_bytes);
+                                }
+                        }
+                        if (!rows.empty() && !to.append(rows.data(), bytes.data(), rows.size())) return false;
+                    }
+                    return true;
+                });
+                lk.lock();
+            }
+            if (save_stop) return;
             cv_save.wait_for(lk, std::chrono::seconds(SAVE_SECONDS), [&] { return save_stop || fresh_rows.size() >= SAVE_ROWS; });
             rows.swap(fresh_rows);
             bytes.swap(fresh_bytes);
