@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
 
 namespace basalt::ngram {
 
@@ -58,6 +60,12 @@ uint64_t RowFile::table_id(const std::string& path, uint64_t offset, uint64_t n_
 bool RowFile::start(std::string& err) {
     if (f_ != nullptr) std::fclose(f_);
     f_ = platform::open_file_utf8(path_, "w+b");
+    if (f_ != nullptr) {
+        // the file holds model-derived rows: an engine's own permissions, not the process umask's
+        std::error_code ec;
+        std::filesystem::permissions(path_, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                                     std::filesystem::perm_options::replace, ec);
+    }
     Header h;
     h.table = id_;
     h.row_bytes = row_bytes_;
