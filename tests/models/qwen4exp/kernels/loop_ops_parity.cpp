@@ -121,6 +121,11 @@ bool test_schedule() {
 }  // namespace
 
 int main() {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     auto rand_f = [&](size_t n, float scale = 1.0f) {
