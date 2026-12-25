@@ -257,6 +257,18 @@ const int32_t* Session::batch_draw(const basalt::model::BatchView& v, int i, std
     return e_.chain(chain_).out + r0_ + rows_ - v.head[i];
 }
 
+basalt::model::Result Session::replay_lptune(int64_t pos) {
+    if (!e_.lptune_weights_) return {};
+    int32_t dummy = 0;
+    basalt::model::DecodeRequest r{};
+    r.pos = pos;
+    r.n_tokens = 1;
+    r.tokens = &dummy;
+    std::string err;
+    if (!e_.edit_response(b_, r, err)) return {Status::Error, err};
+    return {};
+}
+
 Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     Session* self = this;
     std::string err;
