@@ -9,6 +9,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "lora.hpp"
+#include "lora_internal.hpp"
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
@@ -309,14 +310,22 @@ int weights(Context& context) {
     }
 
     // --lora: the PEFT LoRA merges into the int8 copies just placed - the main card's, so a layer split or stage run
-    // would leave other stages' copies unmerged; refuse those until the merge follows the placement. A serve run with
+    // would leave other stages' copies unmerged and tensor parallelism shards those copies across cards; refuse every
+    // sharding mode until the merge follows the placement. A serve run with
     // a peer expert card reads its prompt stages from the BASE file's weights (engine_run.cpp's split_want), which the
     // merge never touches, so that counts as a stage run here too - conservatively: the split may still turn off later
     // on what the cards can do.
     if (!o.lora_path.empty()) {
-        if (multi_gpu || o.gpu_stages || (o.serve && o.peer_device >= 1)) {
-            err = "--lora merges the main card's int8 projections and does not support layer splits, stage runs or "
-                  "peer prompt stages yet; drop them, or start without --lora";
+        if (multi_gpu || tp_on || o.gpu_stages || (o.serve && o.peer_device >= 1)) {
+            err = "--lora merges the main card's int8 projections and does not support tensor parallelism, layer "
+                  "splits, stage runs or peer prompt stages yet; drop them, or start without --lora";
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
+        }
+        // The file is validated before the model loads: a wrong path, an unsupported mode or pattern, a tensor that
+        // is not part of a mergeable adapter or a wrong dtype refuses now rather than after the whole load. The deferred
+        // merge repeats every check on the bytes it actually consumes.
+        if (!lora_internal::validate_adapter_file(o.lora_path, g.n_layers, err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }

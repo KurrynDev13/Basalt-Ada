@@ -5,8 +5,10 @@
 // bit for bit; a zero row requantizing to zero codes and a zero scale. Host only.
 #include "lora_fixture.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -185,6 +187,75 @@ int main() {
         check(zero_row, "a zero row keeps a zero scale and zero codes");
 
         diff_check("zero-row case", in, out, rank, 4.0, a, b, base_codes, base_scales, prod, nullptr, nullptr);
+    }
+
+    // ---- F: the stored order at the model's own head counts. At k=2/v=4 the block map swaps pairs and is its own
+    // inverse, so an implementation that inverted it would pass every case above; at 16 key heads / 48 value heads of
+    // dim 128 - ModelGeometry's real GDN fields - it no longer is: production must match a reference given the forward
+    // map and NOT one given the inverted map.
+    {
+        const int64_t RK = 16, RV = 48, RD = 128;
+        const int64_t first = 2 * RK * RD;               // 4096: q and k channels ahead of the value rows
+        const int64_t in = 16, out = first + RV * RD;    // 10240 stored rows
+        const int64_t rank = 2;
+
+        std::vector<uint8_t> base_codes;
+        std::vector<float> base_scales;
+        fx::synth_projection(in, out, 77, base_codes, base_scales);
+        const std::vector<float> a = fx::small_matrix(rank, in, 501);
+        const std::vector<float> b = fx::small_matrix(out, rank, 502);
+
+        // model_sections.py gdn_index recomputed independently: h maps checkpoint blocks to stored positions' sources.
+        const int64_t grp = RV / RK;
+        auto h = [&](int64_t x) { return (x % RK) * grp + x / RK; };
+        auto h_inv = [&](int64_t s) { return (s % grp) * RK + s / grp; };   // the functional inverse of h
+        std::vector<int64_t> fwd((size_t) out), inv((size_t) out);
+        for (int64_t j = 0; j < out; ++j) {
+            if (j < first) { fwd[(size_t) j] = j; inv[(size_t) j] = j; continue; }
+            const int64_t blk = (j - first) / RD, lane = (j - first) % RD;
+            fwd[(size_t) j] = first + h(blk) * RD + lane;
+            inv[(size_t) j] = first + h_inv(blk) * RD + lane;
+        }
+        for (const std::vector<int64_t>* m : {&fwd, &inv}) {   // both maps must be permutations of the region
+            std::vector<int64_t> sorted(m->begin() + first, m->end());
+            std::sort(sorted.begin(), sorted.end());
+            std::vector<int64_t> want(out - first);
+            std::iota(want.begin(), want.end(), first);
+            check(sorted == want, "the map under test is a permutation of the stored region");
+        }
+
+        Merged prod{base_codes, base_scales};
+        li::merge_rows(in, out, rank, 4.0f, a.data(), b.data(), li::Perm::Rows, first, RK, RV, RD, nullptr,
+                       prod.first.data(), prod.second.data());
+
+        auto run_ref = [&](const std::vector<int64_t>& row_src, std::vector<uint8_t>* rc, std::vector<float>* rs,
+                           std::vector<double>* q) {
+            *rc = base_codes;
+            *rs = base_scales;
+            q->assign((size_t) out * (size_t) in, 0.0);
+            fx::ref_merge(in, out, rank, 4.0, a.data(), b.data(), &row_src, nullptr, *rc, *rs, q);
+        };
+
+        std::vector<uint8_t> fcodes;
+        std::vector<float> fscales;
+        std::vector<double> fq;
+        run_ref(fwd, &fcodes, &fscales, &fq);
+        const fx::DiffReport rf = fx::compare_merged(prod.first, prod.second, fcodes, fscales, in, &fq);
+        check(rf.unexplained == 0 && rf.worst_delta <= 1,
+              "production matches the forward map at real head counts (worst step " +
+                  std::to_string(rf.worst_delta) + ")");
+
+        std::vector<uint8_t> icodes;
+        std::vector<float> iscales;
+        std::vector<double> iq;
+        run_ref(inv, &icodes, &iscales, &iq);
+        const fx::DiffReport ri = fx::compare_merged(prod.first, prod.second, icodes, iscales, in, &iq);
+        size_t map_diffs = 0;
+        for (size_t i = 0; i < fcodes.size(); ++i)
+            if (fcodes[i] != icodes[i]) ++map_diffs;
+        check(map_diffs > 0 && ri.mismatches > rf.mismatches,
+              "forward and inverted maps diverge here (" + std::to_string(map_diffs) +
+                  " differing codes), so a reversed implementation would be caught");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

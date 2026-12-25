@@ -14,10 +14,12 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <optional>
@@ -158,16 +160,45 @@ inline bool meta_number(const Json* md, const char* key, int64_t& out) {
     return false;
 }
 
+// The same statement shape for a value that may be fractional: alpha scales the delta continuously (rank stays whole,
+// being a matrix dimension), so lora_alpha is kept as written instead of truncated. Accepts an Int, a Float or a
+// string holding either; requires positive and finite.
+inline bool json_to_double(const Json* v, double& out) {
+    if (v == nullptr) return false;
+    if (v->type == Json::Type::Int) {
+        out = (double) v->i64();
+    } else if (v->type == Json::Type::Float) {
+        out = v->f;
+    } else if (v->is_string()) {
+        errno = 0;
+        char* endp = nullptr;
+        const double d = std::strtod(v->s.c_str(), &endp);
+        if (errno != 0 || endp == v->s.c_str() || *endp != '\0') return false;
+        out = d;
+    } else {
+        return false;
+    }
+    return std::isfinite(out) && out > 0;
+}
+
+inline bool meta_positive(const Json* md, const char* key, double& out) {
+    if (md == nullptr) return false;
+    return json_to_double(md->get(key), out);
+}
+
 // ---- the adapter's own config, beside the file: what PEFT actually saves rank and alpha in. save_pretrained writes
 // adapter_config.json next to adapter_model.safetensors with "r" and "lora_alpha", and its safetensors header only
 // ever says {"format": "pt"} (peft v0.17.1, peft_model.py's save_pretrained). --lora takes the file alone, so the
 // config is consulted when the header lacks a usable pair; a missing config is not an error by itself - the caller
-// reports what it could not find. rslora and DoRA scale or extend the delta beyond B @ A * alpha / rank, which v1
-// does not merge: they are refused by name rather than silently mis-scaled.
+// reports what it could not find. rslora and DoRA scale or extend the delta beyond B @ A * alpha / rank, non-empty
+// alpha_pattern/rank_pattern give modules their own ranks and scales: v1 merges one whole-number rank and one global
+// scale, so all of these are refused by name rather than silently mis-applied.
 struct AdapterConfig {
     bool found = false;
-    int64_t rank = 0, alpha = 0;
+    int64_t rank = 0;
+    double alpha = 0;   // kept as written: lora_alpha may be fractional
     bool rslora = false, dora = false;
+    bool alpha_pattern = false, rank_pattern = false;   // per-module patterns the config declares and v1 cannot apply
 };
 
 inline bool read_adapter_config(const std::string& safetensors_path, AdapterConfig& cfg, std::string& err) {
@@ -175,7 +206,14 @@ inline bool read_adapter_config(const std::string& safetensors_path, AdapterConf
     const std::string dir = slash == std::string::npos ? std::string() : safetensors_path.substr(0, slash + 1);
     const std::string path = dir + "adapter_config.json";
     std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return false;   // absent: the caller's own message covers it
+    if (!f) {
+        // Absence is not an error: resolve's own message covers that case. But a config that EXISTS and cannot be
+        // opened (permissions, I/O fault, a directory at the path) leaves the adapter's mode unknowable, so it must
+        // read as unreadable rather than absent - otherwise rslora/DoRA/pattern checks would silently pass over it.
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) err = "cannot open '" + path + "'";
+        return false;   // genuinely absent: the error stays empty
+    }
     const std::streamoff sz = f.tellg();
     std::vector<uint8_t> buf((size_t) sz);
     f.seekg(0);
@@ -194,13 +232,18 @@ inline bool read_adapter_config(const std::string& safetensors_path, AdapterConf
     }
     cfg.found = true;
     const Json* r = j.get("r");
-    const Json* a = j.get("lora_alpha");
     if (r != nullptr && r->is_number()) cfg.rank = r->i64();
-    if (a != nullptr && a->is_number()) cfg.alpha = a->i64();
+    const Json* ap = j.get("alpha_pattern");
+    if (ap != nullptr && ap->type == Json::Type::Object && !ap->members.empty()) cfg.alpha_pattern = true;
+    const Json* rp = j.get("rank_pattern");
+    if (rp != nullptr && rp->type == Json::Type::Object && !rp->members.empty()) cfg.rank_pattern = true;
     const Json* rs = j.get("use_rslora");
     if (rs != nullptr && rs->type == Json::Type::Bool && rs->b) cfg.rslora = true;
     const Json* d = j.get("use_dora");
     if (d != nullptr && d->type == Json::Type::Bool && d->b) cfg.dora = true;
+    const Json* a = j.get("lora_alpha");
+    double ad = 0;
+    if (a != nullptr && json_to_double(a, ad)) cfg.alpha = ad;   // fractional alphas survive the whole-number cut
     return true;
 }
 
@@ -209,11 +252,12 @@ inline bool read_adapter_config(const std::string& safetensors_path, AdapterConf
 enum class Perm { None, Rows, Cols };
 
 // rank/alpha for a merge, from the file's own statements: PEFT-style safetensors metadata first ("rank"/"alpha",
-// numbers or strings), then - because save_pretrained keeps them only in the sibling adapter_config.json, its header
-// saying just {"format": "pt"} - that config beside the file. The config is read either way and decides the mode:
-// rslora and DoRA scale or extend the delta beyond B @ A * alpha / rank, which v1 does not merge, so they are refused
-// by name even when the header states usable numbers. False with err.
-inline bool resolve_rank_alpha(const std::string& safetensors_path, const Json& metadata, int64_t& rank, int64_t& alpha,
+// numbers or strings; alpha keeps any fractional value), then - because save_pretrained keeps them only in the sibling
+// adapter_config.json, its header saying just {"format": "pt"} - that config beside the file. The config is read
+// either way and decides the adapter's shape before values: rslora and DoRA scale or extend the delta beyond B @ A * alpha / rank,
+// non-empty alpha_pattern/rank_pattern give modules their own ranks and scales, and v1 merges one whole-number rank
+// and one global scale - all three are refused by name even when the header states usable numbers. False with err.
+inline bool resolve_rank_alpha(const std::string& safetensors_path, const Json& metadata, int64_t& rank, double& alpha,
                                std::string& err) {
     AdapterConfig cfg;
     std::string cerr;
@@ -223,11 +267,17 @@ inline bool resolve_rank_alpha(const std::string& safetensors_path, const Json& 
               "; v1 merges B @ A * alpha / rank only";
         return false;
     }
-    if (!have_cfg && !cerr.empty()) {   // present but unreadable: its mode cannot be ruled out either way
+    if (have_cfg && (cfg.alpha_pattern || cfg.rank_pattern)) {
+        err = safetensors_path + ": its adapter sets " + (cfg.alpha_pattern ? "alpha_pattern" : "rank_pattern") +
+              "; v1 merges one rank and one global scale for every module, so per-module patterns are refused";
+        return false;
+    }
+    if (!have_cfg && !cerr.empty()) {   // present but unreadable: its shape cannot be ruled out either way
         err = safetensors_path + ": " + cerr;
         return false;
     }
-    if (meta_number(&metadata, "rank", rank) && meta_number(&metadata, "alpha", alpha)) return true;   // values come from the file itself first
+    if (meta_number(&metadata, "rank", rank) && meta_positive(&metadata, "alpha", alpha))
+        return true;   // values come from the file itself first
     if (have_cfg && cfg.rank > 0 && cfg.alpha > 0) {
         rank = cfg.rank;
         alpha = cfg.alpha;
@@ -243,7 +293,8 @@ inline bool resolve_rank_alpha(const std::string& safetensors_path, const Json& 
 // names the weights that were merged rather than whatever sits at the path when identity is queried later.
 struct AppliedAdapter {
     uint64_t hash = 0;
-    int64_t rank = 0, alpha = 0;
+    int64_t rank = 0;
+    double alpha = 0;   // the effective value, fractional ones included
 };
 
 inline std::optional<AppliedAdapter>& applied_adapter() {
@@ -251,10 +302,17 @@ inline std::optional<AppliedAdapter>& applied_adapter() {
     return slot;
 }
 
+// Deterministic text for a number in identity words: integers print without a decimal point, fractions round-trip.
+inline std::string num_to_words(double d) {
+    char b[40];
+    std::snprintf(b, sizeof b, "%.17g", d);
+    return b;
+}
+
 // The words a snapshot contributes to the conversation store's identity text. Same bytes under different rank or
 // alpha yield different words, so effective configurations cannot share an identity.
 inline std::string applied_adapter_words(const AppliedAdapter& a) {
-    return "lora " + std::to_string(a.hash) + " rank " + std::to_string(a.rank) + " alpha " + std::to_string(a.alpha);
+    return "lora " + std::to_string(a.hash) + " rank " + std::to_string(a.rank) + " alpha " + num_to_words(a.alpha);
 }
 
 // model_sections.py gdn_block_source / gdn_index for one position: the checkpoint row or column a GGUF position
@@ -320,9 +378,10 @@ struct LoraPair {
     std::string a_key, b_key;
 };
 
-// Collect the file's A/B pairs by canonical name.  Entries that are not LoRA tensors at all are ignored; a LoRA
-// tensor whose module v1 does not merge is refused by name. Keys are unwrapped first (peft_unwrap); every message
-// names the key as the file wrote it.
+// Collect the file's A/B pairs by canonical name. Every entry must be one: anything that is not a mappable
+// lora_A/lora_B tensor - a bias vector, a modules_to_save copy, a DoRA magnitude - is refused by name instead of
+// skipped, so a file holding extra pieces can never start quietly merged in part. Keys are unwrapped first
+// (peft_unwrap); every message names the key as the file wrote it.
 inline bool collect_pairs(const std::map<std::string, Entry>& entries, int64_t n_layers,
                           std::map<std::string, LoraPair>& pairs, std::string& err) {
     const std::string prefix = "model.layers.";
@@ -330,10 +389,13 @@ inline bool collect_pairs(const std::map<std::string, Entry>& entries, int64_t n
         const std::string& key = kv.first;
         std::string bare;
         peft_unwrap(key, bare);
-        if (bare.size() < 7) continue;
-        const bool is_a = std::equal(bare.end() - 7, bare.end(), ".lora_A");
-        const bool is_b = !is_a && std::equal(bare.end() - 7, bare.end(), ".lora_B");
-        if (!is_a && !is_b) continue;
+        const bool is_a = bare.size() >= 7 && std::equal(bare.end() - 7, bare.end(), ".lora_A");
+        const bool is_b = !is_a && bare.size() >= 7 && std::equal(bare.end() - 7, bare.end(), ".lora_B");
+        if (!is_a && !is_b) {
+            err = key + ": is not a lora_A/lora_B tensor; --lora merges whole adapters only (v1 does not merge "
+                  "modules_to_save weights, bias vectors or DoRA magnitude vectors)";
+            return false;
+        }
         const std::string base = bare.substr(0, bare.size() - 7);
         if (base.compare(0, prefix.size(), prefix) != 0) {
             err = key + ": not a model.layers.<n>.<module>.lora_A/B tensor";
@@ -395,6 +457,51 @@ inline bool collect_pairs(const std::map<std::string, Entry>& entries, int64_t n
             return false;
         }
     }
+    return true;
+}
+
+// The converter refuses non-finite checkpoint weights before storing them: a NaN would decode to code -127 through
+// the fmaxf chain and an Inf would make its row's scale Inf, so both are checked on the decoded matrices before any
+// delta lands.
+inline bool finite_ok(const std::string& canon, const float* v, size_t n, std::string& err) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(v[i])) {
+            err = canon + ": holds a non-finite weight at index " + std::to_string(i) +
+                  "; v1 refuses NaN and Inf, as the converter does";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Validate the adapter file without a device, before the model loads: read it, parse its header, resolve rank/alpha,
+// collect the pairs and check their dtype, so a wrong path, an unsupported mode or pattern, a non-adapter tensor or
+// a wrong dtype is refused while aborting is still cheap. The deferred merge repeats every check on the bytes it
+// actually consumes; nothing here touches weights.
+inline bool validate_adapter_file(const std::string& path, int64_t n_layers, std::string& err) {
+    std::vector<uint8_t> buf;
+    if (!read_file(path, buf, err)) return false;
+    std::map<std::string, Entry> entries;
+    uint64_t data_base = 0;
+    basalt::core::Json metadata;   // owned: the parse copies what it finds
+    if (!parse_safetensors(buf, entries, data_base, metadata, err)) {
+        err = path + ": " + err;
+        return false;
+    }
+    int64_t rank = 0;
+    double alpha = 0;
+    if (!resolve_rank_alpha(path, metadata, rank, alpha, err)) return false;
+    std::map<std::string, LoraPair> pairs;
+    if (!collect_pairs(entries, n_layers, pairs, err)) return false;
+    for (const auto& kv : pairs) {
+        const Entry& ae = entries.at(kv.second.a_key);
+        const Entry& be = entries.at(kv.second.b_key);
+        if (ae.dtype != "BF16" || be.dtype != "BF16") {
+            err = kv.first + ": its A/B matrices are " + ae.dtype + "/" + be.dtype + "; v1 merges BF16 only";
+            return false;
+        }
+    }
+    (void) rank;   // resolved to prove the file states usable values; the merge resolves again on what it consumes
     return true;
 }
 

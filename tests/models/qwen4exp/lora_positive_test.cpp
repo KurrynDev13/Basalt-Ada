@@ -105,9 +105,29 @@ int main() {
     basalt::core::Json metadata;   // owned by the caller
     check(li::parse_safetensors(buf, entries, data_base, metadata, err), "the safetensors header parses");
 
-    int64_t rank = 0, alpha = 0;
+    int64_t rank = 0;
+    double alpha = 0;
     check(li::resolve_rank_alpha(wrapped.string(), metadata, rank, alpha, err) && rank == 4 && alpha == 8,
           "rank/alpha resolve from the header's string metadata (4/8)");
+
+    // ---- a fractional lora_alpha survives end to end: PEFT writes whatever it was configured with, and the scale is
+    // alpha / rank in floating point. Both statement forms must arrive untruncated.
+    for (const char* md_json : {"{\"rank\":\"4\",\"alpha\":12.5}", "{\"rank\":\"4\",\"alpha\":\"12.5\"}"}) {
+        const fs::path frac = dir / (std::string(md_json).find(":12.5}") != std::string::npos ? "frac_num.safetensors"
+                                                                                              : "frac_str.safetensors");
+        check(fx::write_safetensors(frac.string(), {{"t", "BF16", {2}, {0x00, 0x3F, 0x00, 0x3F}}}, md_json, err),
+              std::string("the fractional-alpha file writes: ") + md_json);
+        std::vector<uint8_t> fbuf;
+        std::map<std::string, li::Entry> fentries;
+        uint64_t fdb = 0;
+        basalt::core::Json fmd;
+        check(li::read_file(frac.string(), fbuf, err) && li::parse_safetensors(fbuf, fentries, fdb, fmd, err),
+              std::string("it parses: ") + md_json);
+        int64_t fr = 0;
+        double fa = 0;
+        check(li::resolve_rank_alpha(frac.string(), fmd, fr, fa, err) && fr == 4 && fa == 12.5,
+              std::string("alpha resolves as written, not truncated (12.5): ") + md_json);
+    }
 
     std::map<std::string, li::LoraPair> pairs;
     check(li::collect_pairs(entries, 48, pairs, err), "every mappable tensor is collected");
@@ -201,7 +221,8 @@ int main() {
         basalt::core::Json md2;
         check(li::read_file(bare.string(), buf2, err) && li::parse_safetensors(buf2, entries2, db2, md2, err),
               "the config-shaped file parses");
-        int64_t r2 = 0, al2 = 0;
+        int64_t r2 = 0;
+        double al2 = 0;
         check(li::resolve_rank_alpha(bare.string(), md2, r2, al2, err) && r2 == 8 && al2 == 16,
               "rank/alpha resolve from the sibling adapter_config.json (8/16)");
     }
@@ -216,6 +237,10 @@ int main() {
               "the words carry the snapshot's hash and effective configuration");
         check(li::applied_adapter_words(other) != w, "different effective configurations get different identities");
         check(li::applied_adapter_words(snap) == w, "the same snapshot always yields the same words");
+        li::AppliedAdapter frac = snap;
+        frac.alpha = 12.5;   // a fractional alpha reaches the identity exactly as written
+        check(li::applied_adapter_words(frac).find("alpha 12.5") != std::string::npos,
+              "the words carry a fractional alpha untruncated");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

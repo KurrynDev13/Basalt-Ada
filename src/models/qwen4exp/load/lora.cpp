@@ -2,10 +2,12 @@
 // dense projections at start (see lora.hpp).  This file is the device I/O around the arithmetic in
 // lora_internal.hpp; everything order- and value-related lives there so it can be tested without a card.
 //
-// The quantization convention reproduced here is the converter's, so merged weights are exactly what tools/convert
-// would have written (checkpoint_tensors.py i8_quantize): one FP32 scale per row - the row's amax / 127 stored as
-// float32 - and codes rounded against that stored scale to nearest with ties to even, clamped to +/-127; a zero
-// scale's codes are zero.
+// The requantization rule is the converter's (checkpoint_tensors.py i8_quantize): one FP32 scale per row - the row's
+// amax / 127 stored as float32 - and codes rounded against that stored scale to nearest with ties to even, clamped
+// to +/-127; a zero scale's codes are zero. The delta lands on the DEQUANTIZED int8 rows rather than on the original
+// checkpoint weights: every base weight sits exactly on a code, so a change under half a step of its row leaves that
+// code unchanged and the adapter does not show up there (a large adapter moves nearly everything; the merge logs the
+// share of codes it changed). Non-finite A/B weights are refused before anything lands, as the converter refuses them.
 //
 // The order convention is the converter's too (model_sections.py gdn_index): above `first`, GGUF position p holds
 // checkpoint row/col first + block_source((p - first) / d) * d + (p - first) % d, where
@@ -15,10 +17,11 @@
 // The geometry is the model's own (ModelGeometry's GDN fields, which the converter reads as linear_num_key_heads /
 // linear_num_value_heads / linear_key_head_dim); a pack whose stored order disagrees with it is refused by name.
 //
-// rank/alpha come from the file: PEFT-style safetensors metadata first ("rank"/"alpha", numbers or strings), and -
-// because save_pretrained writes those only into the sibling adapter_config.json, its header saying just
-// {"format": "pt"} - that config beside the file when the header lacks a usable pair.  rslora and DoRA adapters are
-// refused: v1 merges B @ A * alpha / rank and nothing else.
+// rank/alpha come from the file: PEFT-style safetensors metadata first ("rank"/"alpha", numbers or strings, alpha
+// kept as written - fractional included), and - because save_pretrained writes those only into the sibling
+// adapter_config.json, its header saying just {"format": "pt"} - that config beside the file when the header lacks a
+// usable pair.  rslora and DoRA adapters are refused, as is any config setting per-module alpha_pattern/rank_pattern:
+// v1 merges B @ A * alpha / rank with one whole-number rank and nothing else.
 //
 // The merge runs on the host: each tensor's codes and scales come off the device, every row is dequantized, the
 // delta B @ A scaled by alpha / rank is added, and the row is requantized by the rule above; results go back in
@@ -59,7 +62,8 @@ bool apply_lora(const std::string& path, basalt::core::WeightTable& wt, const ba
         return false;
     }
 
-    int64_t rank = 0, alpha = 0;
+    int64_t rank = 0;
+    double alpha = 0;   // as written: fractional lora_alpha scales the delta exactly
     if (!resolve_rank_alpha(path, metadata, rank, alpha, err)) return false;
     const float lora_scale = (float)((double) alpha / (double) rank);
 
@@ -75,6 +79,7 @@ bool apply_lora(const std::string& path, basalt::core::WeightTable& wt, const ba
 
     size_t merged = 0;
     uint64_t bytes_moved = 0;
+    uint64_t codes_total = 0, codes_changed = 0;   // how much of the int8 mass the adapters actually moved
     for (const auto& kv : pairs) {
         const LoraPair& pr = kv.second;
         const Entry& ae = entries.at(pr.a_key);
@@ -118,15 +123,26 @@ bool apply_lora(const std::string& path, basalt::core::WeightTable& wt, const ba
         for (size_t i = 0; i < a_f32.size(); ++i) a_f32[i] = basalt::bf16_to_fp32(a_raw[i]);
         for (size_t i = 0; i < b_f32.size(); ++i) b_f32[i] = basalt::bf16_to_fp32(b_raw[i]);
 
+        // The converter refuses non-finite weights before storing them; a NaN or Inf here would otherwise requantize
+        // to code -127 or an Inf row scale instead of stopping the start.
+        if (!finite_ok(pr.canonical, a_f32.data(), a_f32.size(), err) ||
+            !finite_ok(pr.canonical, b_f32.data(), b_f32.size(), err)) return false;
+
         std::vector<int64_t> col_src;
         if (pr.rule->perm == Perm::Cols) {
             col_src.resize((size_t) in);
             for (int64_t c = 0; c < in; ++c) col_src[(size_t) c] = gdn_src(c, 0, g.ssm_v_heads, g.ssm_k_heads, g.ssm_state_size);
         }
 
+        std::vector<uint8_t> orig_codes = codes;   // what the rows held before their deltas landed
+
         merge_rows(in, out, rank, lora_scale, a_f32.data(), b_f32.data(), pr.rule->perm, first, g.ssm_k_heads,
                    g.ssm_v_heads, g.ssm_state_size, pr.rule->perm == Perm::Cols ? &col_src : nullptr, codes.data(),
                    scales.data());
+
+        for (size_t i = 0; i < codes.size(); ++i)
+            if (codes[i] != orig_codes[i]) ++codes_changed;
+        codes_total += codes.size();
 
         void* d_codes = (void*) ref->i8;
         void* d_scales = (void*) ref->i8_scales;
@@ -153,9 +169,10 @@ bool apply_lora(const std::string& path, basalt::core::WeightTable& wt, const ba
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info("basalt lora",
-                      "merged %zu LoRA A/B pairs (rank %lld, alpha %lld, scale %.4f) into their int8 projections "
-                      "(%.0f MiB moved) in %.1f s",
-                      merged, (long long) rank, (long long) alpha, (double) lora_scale,
+                      "merged %zu LoRA A/B pairs (rank %lld, alpha %s, scale %.4f) into their int8 projections: "
+                      "%.1f%% of the merged codes changed (%.0f MiB moved, %.1f s)",
+                      merged, (long long) rank, num_to_words(alpha).c_str(), (double) lora_scale,
+                      codes_total ? 100.0 * (double) codes_changed / (double) codes_total : 0.0,
                       (double) bytes_moved / 1048576.0, secs);
     return true;
 }

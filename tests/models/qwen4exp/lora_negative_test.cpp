@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -143,7 +144,8 @@ int main() {
         uint64_t db = 0;
         basalt::core::Json md;
         check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err), "the bare file parses");
-        int64_t r = 0, a = 0;
+        int64_t r = 0;
+        double a = 0;
         expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "lacks a usable rank/alpha",
                       "a file with no metadata and no config");
         check(err.find("adapter_config.json") != std::string::npos, "the refusal names the sibling config it looked for");
@@ -157,13 +159,16 @@ int main() {
         uint64_t db = 0;
         basalt::core::Json md;
         check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err), "the half file parses");
-        int64_t r = 0, a = 0;
+        int64_t r = 0;
+        double a = 0;
         expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "lacks a usable rank/alpha",
                       "a header with rank but no alpha and no config");
     }
-    {   // stated but not usable: zero, negative, non-numeric.
+    {   // stated but not usable: zero/negative/non-numeric rank; alpha unusable in any form.
         for (const char* md_json : {"{\"rank\":\"0\",\"alpha\":\"8\"}", "{\"rank\":\"-3\",\"alpha\":\"8\"}",
-                                    "{\"rank\":\"abc\",\"alpha\":\"8\"}", "{\"rank\":0,\"alpha\":8}"}) {
+                                    "{\"rank\":\"abc\",\"alpha\":\"8\"}", "{\"rank\":0,\"alpha\":8}",
+                                    "{\"rank\":\"4\",\"alpha\":\"abc\"}", "{\"rank\":\"4\",\"alpha\":0}",
+                                    "{\"rank\":\"4\",\"alpha\":\"nan\"}"}) {
             const fs::path d = fresh_dir();
             const fs::path f = d / "a.safetensors";
             write_raw(f, minimal_st(md_json), err);
@@ -173,7 +178,8 @@ int main() {
             basalt::core::Json md;
             check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err),
                   std::string("the ") + md_json + " file parses");
-            int64_t r = 0, a = 0;
+            int64_t r = 0;
+            double a = 0;
             expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "lacks a usable rank/alpha",
                           std::string("a header stating ") + md_json);
         }
@@ -188,7 +194,8 @@ int main() {
         uint64_t db = 0;
         basalt::core::Json md;
         check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err), "the rslora file parses");
-        int64_t r = 0, a = 0;
+        int64_t r = 0;
+        double a = 0;
         expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "rslora", "an rslora adapter");
     }
     {   // DoRA carries a magnitude vector v1 does not merge: refused by name.
@@ -201,7 +208,8 @@ int main() {
         uint64_t db = 0;
         basalt::core::Json md;
         check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err), "the DoRA file parses");
-        int64_t r = 0, a = 0;
+        int64_t r = 0;
+        double a = 0;
         expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "DoRA", "a DoRA adapter");
     }
     {   // a config that is not JSON at all: the refusal carries its parse error.
@@ -214,7 +222,8 @@ int main() {
         uint64_t db = 0;
         basalt::core::Json md;
         check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err), "the file parses");
-        int64_t r = 0, a = 0;
+        int64_t r = 0;
+        double a = 0;
         expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "adapter_config.json",
                       "a sibling config that is not JSON");
     }
@@ -229,16 +238,71 @@ int main() {
         basalt::core::Json md;
         check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err),
               "the header-with-numbers file parses");
-        int64_t r = 0, a = 0;
+        int64_t r = 0;
+        double a = 0;
         expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "rslora",
                       "usable header numbers beside an rslora config");
     }
+    {   // per-module patterns beside usable header numbers: the shape decides before the values do.
+        for (const char* cfg_json : {R"({"r":4,"lora_alpha":8,"alpha_pattern":{"q_proj":"16"}})",
+                                      R"({"r":4,"lora_alpha":8,"rank_pattern":{"k_proj":"2"}})"}) {
+            const std::string tok = std::string(cfg_json).find("alpha_pattern") != std::string::npos
+                                        ? "alpha_pattern"
+                                        : "rank_pattern";
+            const fs::path d = fresh_dir();
+            const fs::path f = d / "a.safetensors";
+            write_raw(f, minimal_st("{\"rank\":\"8\",\"alpha\":\"16\"}"), err);
+            std::ofstream(d / "adapter_config.json") << cfg_json;
+            std::vector<uint8_t> buf;
+            std::map<std::string, li::Entry> entries;
+            uint64_t db = 0;
+            basalt::core::Json md;
+            check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err),
+                  "the pattern file parses");
+            int64_t r = 0;
+            double a = 0;
+            expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, tok,
+                          std::string("a config setting ") + tok);
+        }
+    }
+    {   // empty pattern dicts state nothing per-module: the config's numbers stand.
+        const fs::path d = fresh_dir();
+        const fs::path f = d / "a.safetensors";
+        write_raw(f, minimal_st(nullptr), err);
+        std::ofstream(d / "adapter_config.json") << R"({"r":4,"lora_alpha":8,"alpha_pattern":{},"rank_pattern":{}})";
+        std::vector<uint8_t> buf;
+        std::map<std::string, li::Entry> entries;
+        uint64_t db = 0;
+        basalt::core::Json md;
+        check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err),
+              "the empty-pattern file parses");
+        int64_t r = 0;
+        double a = 0;
+        check(li::resolve_rank_alpha(f.string(), md, r, a, err) && r == 4 && a == 8,
+              "empty patterns leave the config's numbers usable (4/8)");
+    }
+    {   // the config path exists but cannot be opened as a file: its shape is unknowable, so refuse instead of
+        // treating it as absent - even beside header numbers that would otherwise resolve.
+        const fs::path d = fresh_dir();
+        const fs::path f = d / "a.safetensors";
+        write_raw(f, minimal_st("{\"rank\":\"8\",\"alpha\":\"16\"}"), err);
+        fs::create_directory(d / "adapter_config.json");   // a directory where the config belongs: exists, unopenable
+        std::vector<uint8_t> buf;
+        std::map<std::string, li::Entry> entries;
+        uint64_t db = 0;
+        basalt::core::Json md;
+        check(li::read_file(f.string(), buf, err) && li::parse_safetensors(buf, entries, db, md, err),
+              "the usable-numbers file parses");
+        int64_t r = 0;
+        double a = 0;
+        expect_refuse(!li::resolve_rank_alpha(f.string(), md, r, a, err), err, "cannot open",
+                      "an unreadable config beside usable header numbers");
+    }
 
-    // ---- key naming and pairing. collect_pairs only reads names, so the entries are hand-built around one dummy.
-    const std::map<std::string, li::Entry> one_entry = {{"t", li::Entry{}}};
+    // ---- key naming and pairing. collect_pairs reads names only; each case hands it exactly the keys under test.
     auto refuses_key = [&](const std::string& key, int64_t n_layers, const std::string& needle, const std::string& what) {
         std::map<std::string, li::LoraPair> pairs;
-        std::map<std::string, li::Entry> entries = one_entry;
+        std::map<std::string, li::Entry> entries;
         entries[key] = li::Entry{};
         std::string e2;
         expect_refuse(!li::collect_pairs(entries, n_layers, pairs, e2), e2, needle, what);
@@ -260,33 +324,44 @@ int main() {
 
     {   // B without its A, and A without its B.
         std::map<std::string, li::LoraPair> pairs;
-        std::map<std::string, li::Entry> entries = one_entry;
+        std::map<std::string, li::Entry> entries;
         entries["model.layers.0.self_attn.q_proj.lora_B.weight"] = li::Entry{};
         std::string e2;
         expect_refuse(!li::collect_pairs(entries, 48, pairs, e2), e2, "lora_B but no lora_A", "a lone lora_B");
 
         pairs.clear();
-        entries = one_entry;
+        entries = {};
         entries["model.layers.0.self_attn.q_proj.lora_A.weight"] = li::Entry{};
         expect_refuse(!li::collect_pairs(entries, 48, pairs, e2), e2, "lora_A but no lora_B", "a lone lora_A");
     }
     {   // the same tensor written in both naming forms at once: two A's cannot map to one canonical name.
         std::map<std::string, li::LoraPair> pairs;
-        std::map<std::string, li::Entry> entries = one_entry;
+        std::map<std::string, li::Entry> entries;
         entries["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"] = li::Entry{};
         entries["model.layers.0.self_attn.q_proj.lora_A"] = li::Entry{};
         std::string e2;
         expect_refuse(!li::collect_pairs(entries, 48, pairs, e2), e2, "two lora_A tensors map to the same",
                       "a wrapped and a bare A for one module");
     }
-    {   // nothing mappable in the file at all.
+    {   // tensors that are not adapters at all: refused by name, never skipped.
         std::map<std::string, li::LoraPair> pairs;
-        std::map<std::string, li::Entry> entries = one_entry;
+        std::map<std::string, li::Entry> entries;
         entries["model.layers.0.self_attn.q_proj.weight"] = li::Entry{};   // a base tensor, not an adapter's
         entries["short"] = li::Entry{};
         std::string e2;
-        expect_refuse(!li::collect_pairs(entries, 48, pairs, e2), e2, "holds no mappable LoRA tensors",
-                      "a file with no A/B tensors");
+        expect_refuse(!li::collect_pairs(entries, 48, pairs, e2), e2, "is not a lora_A/lora_B tensor",
+                      "a file holding a base weight instead of A/B tensors");
+    }
+    {   // a real pair beside pieces v1 cannot merge: the file refuses whole rather than starting merged in part.
+        std::map<std::string, li::LoraPair> pairs;
+        std::map<std::string, li::Entry> entries;
+        entries["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"] = li::Entry{};
+        entries["base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight"] = li::Entry{};
+        const std::string junk = "model.layers.2.mlp.shared_expert.gate_proj.modules_to_save.default.weight";
+        entries[junk] = li::Entry{};   // sorted after the wrapped pair, so the merge cannot pass it by
+        std::string e2;
+        expect_refuse(!li::collect_pairs(entries, 48, pairs, e2), e2, junk,
+                      "a valid pair beside a modules_to_save copy");
     }
 
     // ---- one pair's tensors against the projection they would merge into.
@@ -347,6 +422,21 @@ int main() {
         }
     }
 
+    // ---- non-finite weights are refused before anything lands, as the converter refuses them.
+    {
+        const float finite[4] = {1.5f, -2.0f, 0.0f, 3.5f};
+        std::string e2;
+        check(li::finite_ok("blk.0.attn_q.weight", finite, 4, e2), "an all-finite matrix passes");
+
+        const float with_nan[3] = {1.0f, std::numeric_limits<float>::quiet_NaN(), 2.0f};
+        expect_refuse(!li::finite_ok("blk.0.attn_q.weight", with_nan, 3, e2), e2, "non-finite weight at index 1",
+                      "a NaN in the decoded matrix");
+
+        const float with_inf[2] = {1.0f, std::numeric_limits<float>::infinity()};
+        expect_refuse(!li::finite_ok("blk.5.attn_qkv.weight", with_inf, 2, e2), e2, "non-finite weight at index 1",
+                      "an Inf in the decoded matrix");
+    }
+
     // ---- the stored order against the model's geometry.
     {
         const li::ModuleRule* qkv = nullptr;
@@ -393,6 +483,50 @@ int main() {
         check(bare == "encoder.layer.0.x", "the prefix comes off even where no A/B follows");
     }
 
+    // ---- the file is validated before the model loads: these refusals arrive with no card in the loop.
+    {
+        expect_refuse(!li::validate_adapter_file((dir / "never_written.safetensors").string(), 48, err), err,
+                      "cannot open", "a wrong path refuses before any loading starts");
+
+        const fs::path d1 = fresh_dir();   // a base weight instead of adapters
+        check(fx::write_safetensors((d1 / "a.safetensors").string(),
+                                    {{"model.layers.0.self_attn.q_proj.weight", "BF16", {2}, {0, 0, 0, 0}}},
+                                    "{\"rank\":\"8\",\"alpha\":\"16\"}", err),
+              "the base-weight file writes");
+        expect_refuse(!li::validate_adapter_file((d1 / "a.safetensors").string(), 48, err), err,
+                      "is not a lora_A/lora_B tensor", "a non-adapter file refuses before loading");
+
+        const fs::path d2 = fresh_dir();   // wrong dtype on real-looking keys
+        check(fx::write_safetensors((d2 / "a.safetensors").string(),
+                                    {{"model.layers.0.self_attn.q_proj.lora_A.weight", "F32", {4, 16}, {}},
+                                     {"model.layers.0.self_attn.q_proj.lora_B.weight", "F32", {8, 4}, {}}},
+                                    "{\"rank\":\"8\",\"alpha\":\"16\"}", err),
+              "the F32 file writes");
+        expect_refuse(!li::validate_adapter_file((d2 / "a.safetensors").string(), 48, err), err, "v1 merges BF16 only",
+                      "an F32 adapter refuses before loading");
+
+        const fs::path d3 = fresh_dir();   // rslora config beside otherwise-valid numbers
+        check(fx::write_safetensors((d3 / "a.safetensors").string(),
+                                    {{"model.layers.0.self_attn.q_proj.lora_A.weight", "BF16", {4, 16},
+                                      {0, 0, 0, 0, 0, 0, 0, 0}},
+                                     {"model.layers.0.self_attn.q_proj.lora_B.weight", "BF16", {8, 4}, {}}},
+                                    "{\"rank\":\"8\",\"alpha\":\"16\"}", err),
+              "the rslora-mode file writes");
+        std::ofstream(d3 / "adapter_config.json") << R"({"r":4,"lora_alpha":8,"use_rslora":true})";
+        expect_refuse(!li::validate_adapter_file((d3 / "a.safetensors").string(), 48, err), err, "rslora",
+                      "an rslora adapter refuses before loading");
+
+        const fs::path d4 = fresh_dir();   // and a clean file passes the eager validation outright.
+        std::vector<uint8_t> a_bytes(2 * 4 * 16, 0), b_bytes(2 * 8 * 4, 0);
+        check(fx::write_safetensors((d4 / "a.safetensors").string(),
+                                    {{"model.layers.0.self_attn.q_proj.lora_A.weight", "BF16", {4, 16}, a_bytes},
+                                     {"model.layers.0.self_attn.q_proj.lora_B.weight", "BF16", {8, 4}, b_bytes}},
+                                    "{\"rank\":\"8\",\"alpha\":\"16\"}", err),
+              "the clean file writes");
+        check(li::validate_adapter_file((d4 / "a.safetensors").string(), 48, err),
+              "a clean adapter validates before loading");
+    }
+
     // ---- metadata that outlives its parser. 400 files, each with its own rank and
     // alpha; every parse keeps only what it copied out, the heap is churned between them, then the FILES ARE DELETED -
     // whatever still reads correctly came out of parsing alone.
@@ -417,8 +551,10 @@ int main() {
                 all_ok = false;
                 break;
             }
-            int64_t r = 0, a = 0;   // read now AND after the files are gone: both must hold
-            if (!li::meta_number(&md, "rank", r) || !li::meta_number(&md, "alpha", a) || r != rank_i || a != alpha_i) {
+            int64_t r = 0;   // read now AND after the files are gone: both must hold
+            double a = 0;
+            if (!li::meta_number(&md, "rank", r) || !li::meta_positive(&md, "alpha", a) || r != rank_i ||
+                a != alpha_i) {
                 all_ok = false;
                 break;
             }
@@ -430,8 +566,9 @@ int main() {
         std::filesystem::remove_all(d);   // the files are gone: nothing may lean on them now
         bool owned = true;
         for (size_t i = 0; i < collected.size(); ++i) {
-            int64_t r = 0, a = 0;
-            if (!li::meta_number(&collected[i], "rank", r) || !li::meta_number(&collected[i], "alpha", a) ||
+            int64_t r = 0;
+            double a = 0;
+            if (!li::meta_number(&collected[i], "rank", r) || !li::meta_positive(&collected[i], "alpha", a) ||
                 r != (int64_t) i + 1 || a != 2 * ((int64_t) i + 1)) {
                 owned = false;
                 break;
