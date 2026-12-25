@@ -753,6 +753,7 @@ long long Runtime::trim_ram() {
     if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
         basalt::log::info("basalt serve", "trim: freed %zu MiB of checkpoint blocks kept for reuse", pooled >> 20);
     basalt::platform::release_free_heap();
+    basalt::platform::trim_working_set();
     const uint64_t after = basalt::platform::available_memory();
     return ((long long) after - (long long) before) / (1ll << 20);
 }

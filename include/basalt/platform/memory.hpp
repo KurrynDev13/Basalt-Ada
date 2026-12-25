@@ -564,6 +564,8 @@ void free_reclaimable(void* p, size_t bytes) noexcept;
 
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
+/// Trims the process working set on Windows (no-op elsewhere); called on explicit memory trim only.
+void trim_working_set();
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then
 /// reads again; see reclaim_due for when it gives back again.
 /// Windows keeps a view's pages in the process once read and does not count them as available, where Linux counts
