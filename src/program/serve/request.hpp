@@ -223,6 +223,9 @@ protected:
     virtual void prompt_parts_begin() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
+    /// The slot's LPTune edit marker, and a replay of the edit at a position; both false/empty off LPTune.
+    virtual bool lptune_marker() const { return false; }
+    virtual basalt::model::Result replay_lptune_at(int64_t) { return {}; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     /// The spacing of the checkpoints inside a long prompt part (ModelSession::prompt_checkpoint_rows); 0: none.
