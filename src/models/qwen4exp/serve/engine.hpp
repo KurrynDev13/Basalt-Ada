@@ -329,6 +329,21 @@ private:
     std::vector<int32_t> ahead_res_;   // rank_ahead: the residency once the copies in flight have landed
     std::vector<XSwap> xq{};
     int xq_stage{};
+    // Rounds over free slots (one card, the RAM copy page-locked): a few slots have no owner, an incoming expert goes into one
+    // while its victim is copied out, still in use, and the victim's slot is free after that window.  A round then takes one
+    // window instead of three.  A free slot is one no expert of host_res has: nothing else is kept, so whatever takes or gives
+    // back slots between rounds (prompts, the elastic KV, pictures) needs to know nothing of it.
+    int xq_free_want_ = 0;                             // the free slots to keep; 0: rounds as before
+    cudaStream_t xq_out_stream_ = nullptr;             // the victims' copies, beside the incoming ones on adapt_stream
+    cudaEvent_t xq_out_ev_ = nullptr;
+    std::vector<int8_t> xq_slot_pool_;                 // slot -> its pool (layers of one expert size)
+    std::vector<int32_t> xq_pool_quota_;               // pool -> the free slots to keep in it
+    std::vector<std::vector<int32_t>> xq_free_;        // pool -> its free slots now (free_slots)
+    std::chrono::steady_clock::time_point xq_round_at_{};
+    int xq_pool(int64_t layer) const { return xq_across ? 0 : (int) xq_pool_of[(size_t) layer]; }
+    void free_rounds_init();
+    bool free_slots();
+    size_t round_cap() const;
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
     std::atomic<uint64_t> adapt_in_bytes{}, adapt_out_bytes{}, adapt_worker_ns{};

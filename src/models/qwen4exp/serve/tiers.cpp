@@ -218,15 +218,18 @@ void Engine::rank_ahead() {
     ahead_ready_ = false;
     if (!batch_adapt || xq_stage == 1 || (ba_win + 1) % o.adapt_every != 0) return;
     SwapRankInput input = rank_input();
-    if (xq_stage == 2) {   // the copies in flight land before that round (batch.cpp): it reads the table with them in
+    if (xq_stage >= 2) {   // the copies in flight land before that round (batch.cpp): it reads the table with them in
         ahead_res_ = host_res;
-        for (const XSwap& x : xq) ahead_res_[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+        for (const XSwap& x : xq) {
+            if (xq_stage == 3) ahead_res_[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
+            ahead_res_[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+        }
         input.res = ahead_res_;
     }
     const size_t base = (size_t) o.adapt_swaps;
     ahead_across_ = xq_across;
     ahead_base_ = base;
-    ahead_cap_ = xq_saturated ? base * (size_t) kSatBoost : base;
+    ahead_cap_ = round_cap();
     ahead_satn_ = base * (size_t) kSatRatio;
     ahead_in_.take(input);
     ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
@@ -414,15 +417,92 @@ void Engine::record_adapt_stage_bank(int bank) {
                                           adapt_stream, "adaptive bank record");
 }
 
+// The most swaps a round ranks.
+size_t Engine::round_cap() const {
+    const size_t base = (size_t) o.adapt_swaps;
+    return xq_free_want_ > 0 ? std::max<size_t>(base, (size_t) xq_free_want_) : xq_saturated ? base * (size_t) kSatBoost : base;
+}
+
+// Whether rounds run over free slots, and how many slots of each pool they keep free.
+void Engine::free_rounds_init() {
+    xq_free_want_ = 0;
+    const int want = (int) basalt::core::exp_flag("swap_free", 3 * o.adapt_swaps);   // --exp swap_free=0: rounds of three windows
+    const int pools = xq_across ? 1 : xq_pools;
+    if (want <= 0 || pools < 1 || pools > 127 || multi_gpu || peer.valid() || !xpeers.empty() || !stages.empty() || srcp != &src ||
+        !src.complement_ready() || !src.complement_pinned() || xcache.slots() < 32 * want)
+        return;
+    xq_slot_pool_.assign((size_t) xcache.full_slots(), -1);
+    std::vector<int64_t> held((size_t) pools, 0);
+    for (size_t i = 0; i < host_res.size(); ++i)
+        if (host_res[i] >= 0) {
+            const int p = xq_pool((int64_t) i / g.n_expert);
+            xq_slot_pool_[(size_t) host_res[i]] = (int8_t) p;
+            ++held[(size_t) p];
+        }
+    if (cudaStreamCreateWithFlags(&xq_out_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&xq_out_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    int64_t all = 0;
+    for (const int64_t h : held) all += h;
+    if (all <= 0) return;
+    xq_pool_quota_.assign((size_t) pools, 0);
+    for (size_t p = 0; p < held.size(); ++p) xq_pool_quota_[p] = held[p] > 0 ? (int32_t) std::max<int64_t>(1, (held[p] * want + all / 2) / all) : 0;
+    xq_free_want_ = want;
+    basalt::log::info("basalt serve", "adaptive tier: rounds of one window over %d free slots", want);
+}
+
+// Finds the free slots, and takes more from the least used experts that have a RAM copy where a pool is short of them (the
+// table only: their bytes stay in RAM).  False when this round cannot run over them: a prompt read holds a part of the cache.
+bool Engine::free_slots() {
+    if (xq_free_want_ <= 0) return false;
+    for (const PfPart& p : pf_parts)
+        if (p.lent_chunk > 0 || !p.lent.empty()) return false;
+    const int64_t slots = std::min<int64_t>(xcache.slots(), (int64_t) xq_slot_pool_.size());
+    std::vector<uint8_t> taken((size_t) slots, 0);
+    for (const int32_t s : host_res)
+        if (s >= 0 && s < slots) taken[(size_t) s] = 1;
+    for (const auto& e : loan_return_.state.entries)   // slots a prompt gave back whose experts are still on their way
+        if (e.second >= 0 && e.second < slots) taken[(size_t) e.second] = 1;
+    xq_free_.resize(xq_pool_quota_.size());
+    for (auto& f : xq_free_) f.clear();
+    for (int64_t s = slots; s-- > 0;)
+        if (!taken[(size_t) s] && xq_slot_pool_[(size_t) s] >= 0) xq_free_[(size_t) xq_slot_pool_[(size_t) s]].push_back((int32_t) s);
+    bool more = false;
+    for (size_t p = 0; p < xq_free_.size(); ++p) more |= (int64_t) xq_free_[p].size() < xq_pool_quota_[p];
+    if (!more) return true;
+    const auto& reserved = loan_return_.state.protected_experts;
+    std::vector<std::vector<std::pair<float, int32_t>>> cold(xq_free_.size());
+    for (int32_t i = 0; i < (int32_t) host_res.size(); ++i) {
+        const int64_t l = i / g.n_expert;
+        const size_t p = (size_t) xq_pool(l);
+        if (host_res[(size_t) i] < 0 || (int64_t) xq_free_[p].size() >= xq_pool_quota_[p] || (!reserved.empty() && reserved[(size_t) i]) ||
+            !src.has_resident(l, i % g.n_expert)) continue;
+        cold[p].emplace_back(drive.d.usage[(size_t) i], i);
+    }
+    for (size_t p = 0; p < cold.size(); ++p) {
+        const size_t n = std::min(cold[p].size(), (size_t) std::max<int64_t>(0, xq_pool_quota_[p] - (int64_t) xq_free_[p].size()));
+        std::partial_sort(cold[p].begin(), cold[p].begin() + (ptrdiff_t) n, cold[p].end());
+        for (size_t k = 0; k < n; ++k) {
+            int32_t& home = host_res[(size_t) cold[p][k].second];
+            xq_free_[p].push_back(home);
+            home = basalt::core::kNotResident;
+        }
+    }
+    return true;
+}
+
 bool Engine::xq_round(bool defer_copies) {
     xq_settle();
+    const bool over_free = defer_copies && free_slots();
     struct EvictCopy { uint8_t* dst; const void* src; size_t bytes; int64_t layer; int32_t slot; size_t xq_idx; bool pinned; };
     std::vector<EvictCopy> evicts;
     bool any_evict_pageable = false;
     const bool timing = basalt::core::diagnostics().decode_timing;
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
     const size_t base = (size_t) o.adapt_swaps;
-    const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
+    const size_t cap = round_cap();
     const size_t saturation = base * (size_t) kSatRatio;
     const SwapRankInput input = rank_input();
     if (ahead_ready_ && ahead_across_ == xq_across && ahead_base_ == base && ahead_cap_ == cap &&
@@ -438,6 +518,15 @@ bool Engine::xq_round(bool defer_copies) {
     xq.clear();
     size_t n_noplace = 0, n_novictim = 0, n_nomargin = 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    // over free slots a round has one window: no more than the link moves in one like the last
+    size_t room = std::numeric_limits<size_t>::max();
+    if (over_free) {
+        const auto now = Clock::now();
+        const double ms = std::clamp(std::chrono::duration<double, std::milli>(now - xq_round_at_).count(), 6.0, 25.0);
+        xq_round_at_ = now;
+        const double gbps = main_link_gbps > 0 ? main_link_gbps : 12.0;
+        room = std::max<size_t>(base, (size_t) (0.8 * ms * 1e6 * gbps / (double) std::max<uint64_t>(1, lay.max_blob)));
+    }
     if (peer_excl) {
         xq_taken_.assign(host_res.size(), 0);
         for (const Swap& s : swaps) xq_taken_[(size_t) s.lout * g.n_expert + s.out] = 1;
@@ -467,6 +556,8 @@ bool Engine::xq_round(bool defer_copies) {
             const uint64_t cap = (slot + 1 < xcache.full_slots() ? soff[slot + 1] : (uint64_t) xcache.full_bytes()) - soff[slot];
             if (lay.blob_size(s.layer, s.in) > cap) return true;
         }
+        std::vector<int32_t>* const free = over_free ? &xq_free_[(size_t) xq_pool(s.layer)] : nullptr;
+        if (free != nullptr && (free->empty() || xq.size() >= room)) return true;   // a later round
         const bool xchg = src.complement_ready() && (p2p || src.has_resident(s.layer, s.in)) &&
                           !src.has_resident(s.lout, s.out);
         uint64_t off = 0;
@@ -493,6 +584,11 @@ bool Engine::xq_round(bool defer_copies) {
         if (p2p) peer.hold(s.layer, s.in);
         xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
                       peer.valid() && peer.has(s.layer, s.in), p2p});
+        if (free != nullptr) {
+            xq.back().from = slot;
+            xq.back().slot = free->back();
+            free->pop_back();
+        }
         return true;
     };
     auto rollback_xq = [&]() {
@@ -539,7 +635,42 @@ bool Engine::xq_round(bool defer_copies) {
                                          "%lld skipped (no eligible victim), %lld rejected (victim margin)",
                           (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
                           (long long) n_nomargin);
-    if (!xq.empty()) {
+    if (over_free) {
+        if (!xq.empty()) {
+            xq_evict_ok.assign(xq.size(), 1);
+            xq_copy_ok.assign(xq.size(), 1);
+            ver.set_post_launch([this, evicts = std::move(evicts), timing] {
+                const basalt::core::OnDevice on(0);
+                const auto& lay = basalt::kernels::cpu::expert_layout();
+                uint64_t out = 0, in = 0;
+                for (const EvictCopy& ev : evicts) {
+                    if (cudaMemcpyAsync(ev.dst, ev.src, ev.bytes, cudaMemcpyDeviceToHost, xq_out_stream_) == cudaSuccess) { out += ev.bytes; continue; }
+                    xq_evict_ok[ev.xq_idx] = 0;
+                    basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s", (int) ev.layer, (int) ev.slot,
+                                      cudaGetErrorString(cudaGetLastError()));
+                }
+                (void) cudaEventRecord(xq_out_ev_, xq_out_stream_);
+                (void) cudaStreamQuery(xq_out_stream_);
+                for (size_t i = 0; i < xq.size(); ++i) {
+                    const XSwap& x = xq[i];
+                    const uint8_t* b = srcp->blob(x.layer, x.in);
+                    const size_t bytes = (size_t) lay.blob_size(x.layer, x.in);
+                    if (b != nullptr && cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes, cudaMemcpyHostToDevice, adapt_stream) == cudaSuccess) { in += bytes; continue; }
+                    xq_copy_ok[i] = 0;
+                    basalt::log::warn("basalt serve", "adaptive refill failed (layer %d, slot %d): %s", (int) x.layer, (int) x.slot,
+                                      cudaGetErrorString(cudaGetLastError()));
+                }
+                if (cudaStreamWaitEvent(adapt_stream, xq_out_ev_, 0) != cudaSuccess) (void) cudaStreamSynchronize(xq_out_stream_);
+                if (timing) {
+                    adapt_out_bytes.fetch_add(out, std::memory_order_relaxed);
+                    adapt_in_bytes.fetch_add(in, std::memory_order_relaxed);
+                }
+                check_fence(cudaEventRecord(adapt_ev, adapt_stream), adapt_stream, "adaptive round record");
+                (void) cudaStreamQuery(adapt_stream);
+            });
+            xq_stage = 3;
+        }
+    } else if (!xq.empty()) {
         xq_evict_ok.assign(xq.size(), 1);
         const auto path = swap_path(defer_copies, !any_evict_pageable, [this] { return ensure_adapt_stage(); });
         if (evicts.empty()) {
@@ -631,6 +762,26 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
     ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait && !xq_word_failed;
     if (!nowait) check_fence(cudaEventSynchronize(adapt_ev), adapt_stream, "adaptive advance");
+    if (xq_stage == 3) {   // over free slots: the victims are in RAM and the incoming experts in their slots, both switch now
+        for (size_t i = 0; i < xq.size(); ++i) {
+            XSwap& x = xq[i];
+            if (!x.accept_eviction(xq_evict_ok[i] != 0, src, peer)) continue;   // the victim stays, the slot stays free
+            host_res[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
+            if (!xq_copy_ok[i]) continue;                                       // two free slots
+            host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+            if (x.xchg) src.spare_release(x.layer, x.in);
+            srcp->release(x.layer, x.in);
+        }
+        xq.clear();
+        xq_evict_ok.clear();
+        xq_copy_ok.clear();
+        xq_stage = 0;
+        std::string perr;
+        if (!ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+        res_upload();
+        ver.dm_fence(adapt_stream);   // the next round writes the slots that are free now behind the table without them
+        return true;
+    }
     if (xq_stage == 1) {
         const bool timing = basalt::core::diagnostics().decode_timing;
         auto drop_round = [&]() {
@@ -894,7 +1045,8 @@ int Engine::init_tiers() {
         else basalt::log::info("basalt serve", "adaptive tier: the slots are shared by the layers of one expert size (%d sizes)", xq_pools);
     }
 
-    xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots
+    xq_stage = 0;   // 0 idle, 1 evictions copying to RAM, 2 incoming experts copying to their slots, 3 both, over free slots
+    free_rounds_init();
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap
     xq_swapped = 0;
     xq_noplace = 0;

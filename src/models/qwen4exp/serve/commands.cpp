@@ -195,6 +195,8 @@ Engine::~Engine() {
         release_adapt_stage();
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
+        if (xq_out_ev_ != nullptr) { cudaEventDestroy(xq_out_ev_); xq_out_ev_ = nullptr; }
+        if (xq_out_stream_ != nullptr) { cudaStreamDestroy(xq_out_stream_); xq_out_stream_ = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
     }

@@ -9,6 +9,7 @@ struct XSwap {
     uint64_t off;
     bool xchg, promo, p2p;
     bool landed = false;
+    int32_t from = -1;   // a round over free slots: the victim's slot, free once the round has landed (`slot` was free before it)
 
     // Before the refill the GPU still holds the victim. A cancelled swap owns only its spare and peer hold.
     void cancel(auto& src, auto& peer) const {

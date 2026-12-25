@@ -27,7 +27,7 @@ std::vector<uint8_t> profile_residency(int64_t n_expert, const std::vector<int32
     for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
     for (const auto& p : pending) resident[(size_t) p.first] = 1;
     if (xq_stage != 0) {
-        if (xq_stage == 1) {
+        if (xq_stage == 1 || xq_stage == 3) {
             for (const Swap& x : xq)
                 resident[(size_t) x.lout * (size_t) n_expert + (size_t) x.out] = 0;
         }

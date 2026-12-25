@@ -131,7 +131,7 @@ bool Engine::round_begin(int running, std::string& e) {
                 ba_swaps += (int64_t) xq.size();
                 ba_noplace += xq_noplace - np0;
                 ++ba_rounds;
-                if (ok && xq_stage == 1) spawn_copies();
+                if (ok && (xq_stage == 1 || xq_stage == 3)) spawn_copies();
                 acted = true;
                 if (ok && xq_stage == 1 && std::none_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.xchg; })) advance();
             }
