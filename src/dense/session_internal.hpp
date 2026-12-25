@@ -149,6 +149,7 @@ public:
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     int64_t disk_min_tokens() const override { return 4096; }
+    model::Result replay_lptune(int64_t pos) override;
 
 private:
     // Every card after the one that holds layer 0: its model, its session, and the device that session lives on.

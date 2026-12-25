@@ -238,6 +238,12 @@ bool Session::apply_lptune(int64_t pos, std::string& err) {
     return true;
 }
 
+model::Result Session::replay_lptune(int64_t pos) {
+    std::string err;
+    if (!apply_lptune(pos, err)) return {model::Status::Error, err};
+    return {};
+}
+
 bool Session::init(std::string& err) {
     if (m_.o.lptune_strength > 0.f) {
         constexpr size_t header = 288, payload = 48 * 48 * 128 * 129 * sizeof(float);

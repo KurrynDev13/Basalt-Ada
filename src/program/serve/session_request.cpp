@@ -8,7 +8,7 @@ namespace basalt::program::serve {
 void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
     // a new reply (no reply boundary) starts clean: the previous reply's LPTune edit does not carry over
-    if (req_reply <= 0) runtime_.bs[(size_t) rt_.active_slot()].lptune_edited = false;
+    if (req_reply <= 0 && !runtime_.bs.empty()) runtime_.bs[(size_t) rt_.active_slot()].lptune_edited = false;
     forced_ = 0;
     n_draft_ = 0;
     hybrid_drafts_ = false;
@@ -128,8 +128,9 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.tokens = window.data();
     d.n_tokens = T;
     d.pos = p;
-    d.first_continuation = !first_window && produced_n == 1 && (reply_drawn() == 0 || runtime_.bs[(size_t) rt_.active_slot()].lptune_edited) && ppl == nullptr;
-    if (d.first_continuation && runtime_.o.lptune) runtime_.bs[(size_t) rt_.active_slot()].lptune_edited = true;
+    d.first_continuation = !first_window && produced_n == 1 && reply_drawn() == 0 && ppl == nullptr;
+    if (d.first_continuation && runtime_.o.lptune && !runtime_.bs.empty())
+        runtime_.bs[(size_t) rt_.active_slot()].lptune_edited = true;
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
@@ -239,8 +240,15 @@ bool SessionRequest::release_room() {
 
 bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
     const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
-    if (!r.ok()) runtime_.err = r.message;
-    return r.ok();
+    if (!r.ok()) { runtime_.err = r.message; return false; }
+    // a same-reply continuation rebuilds from a clean checkpoint: replay the edit at the reply boundary before the
+    // reply's tokens are read again
+    if (req_reply > 0 && runtime_.o.lptune && !runtime_.bs.empty() &&
+        runtime_.bs[(size_t) rt_.active_slot()].lptune_edited) {
+        const basalt::model::Result rr = rt_.session().replay_lptune((int64_t) c.ids.size());
+        if (!rr.ok()) { runtime_.err = rr.message; return false; }
+    }
+    return true;
 }
 
 Flow SessionRequest::set_sampling() {

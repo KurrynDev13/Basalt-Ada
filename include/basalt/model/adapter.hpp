@@ -489,6 +489,9 @@ public:
     virtual Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions) { (void) shapes; (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
+    /// Replay the recurrent-state edit at `pos` while a same-reply continuation rebuilds its state, before the
+    /// reply's tokens are read again. True when the model has no edit or it applied.
+    virtual Result replay_lptune(int64_t pos) { (void) pos; return {}; }
     /// Conversations shorter than this are cheaper to read again than to keep on disk.
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
