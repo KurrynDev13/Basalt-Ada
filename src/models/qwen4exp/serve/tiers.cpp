@@ -432,11 +432,13 @@ void Engine::free_rounds_init() {
         !src.complement_ready() || !src.complement_pinned() || xcache.slots() < 32 * want)
         return;
     xq_slot_pool_.assign((size_t) xcache.full_slots(), -1);
+    xq_slot_backed_.assign((size_t) xcache.full_slots(), 1);
     std::vector<int64_t> held((size_t) pools, 0);
     for (size_t i = 0; i < host_res.size(); ++i)
         if (host_res[i] >= 0) {
             const int p = xq_pool((int64_t) i / g.n_expert);
             xq_slot_pool_[(size_t) host_res[i]] = (int8_t) p;
+            xq_slot_backed_[(size_t) host_res[i]] = src.has_resident((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
             ++held[(size_t) p];
         }
     if (cudaStreamCreateWithFlags(&xq_out_stream_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -769,7 +771,9 @@ bool Engine::xq_advance(bool wait, bool defer_copies) {
             host_res[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
             if (!xq_copy_ok[i]) continue;                                       // two free slots
             host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
-            if (x.xchg) src.spare_release(x.layer, x.in);
+            // the RAM place goes by the slot, not by the victim's: a slot a prompt may borrow keeps its expert's copy, any other
+            // gives it up. As many slots of each kind are taken before and after, so as many places are.
+            if (xq_slot_backed_[(size_t) x.slot] == 0) src.spare_release(x.layer, x.in);
             srcp->release(x.layer, x.in);
         }
         xq.clear();

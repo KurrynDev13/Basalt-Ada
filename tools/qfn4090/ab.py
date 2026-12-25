@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compare two Basalt-4090 builds on the same Flash-Next pack: speed, memory and answer quality.
 
-  python tools/qfn4090/ab.py speed   --root C:\\AI\\basalt-4090 --model PACK --out new.json [-r 3] [-- ENGINE FLAGS]
-  python tools/qfn4090/ab.py score   --root C:\\AI\\basalt-4090-old --model PACK --streams streams.json --out old [-- ENGINE FLAGS]
+  python tools/qfn4090/ab.py speed   --root . --model PACK --out new.json [-r 3] [-- ENGINE FLAGS]
+  python tools/qfn4090/ab.py score   --root OLD_TREE --model PACK --streams streams.json --out old [-- ENGINE FLAGS]
   python tools/qfn4090/ab.py compare old new                    KLD, top-1 agreement and loss, position by position
   python tools/qfn4090/ab.py table old.json new.json            the before/after speed table
 

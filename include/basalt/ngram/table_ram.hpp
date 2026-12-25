@@ -27,7 +27,7 @@ public:
         uint64_t limit = ~0ull;                   ///< the most bytes of the table to hold
         uint64_t keep_free = 0;                   ///< available RAM under which pieces are given back
         std::function<uint64_t()> available;      ///< the RAM a new piece can come from (a test's; the system's when empty)
-        std::function<bool()> busy;               ///< whether requested rows are being read: the filling waits for them
+        std::function<bool()> busy;               ///< whether requested rows are being read, or a prompt was just asked for: the filling waits
         int poll_ms = 100;                        ///< how often it looks
         int again_ms = 15000;                     ///< after giving pieces back it takes none for this long
     };

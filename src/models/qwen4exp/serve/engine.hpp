@@ -338,6 +338,8 @@ private:
     cudaEvent_t xq_out_ev_ = nullptr;
     std::vector<int8_t> xq_slot_pool_;                 // slot -> its pool (layers of one expert size)
     std::vector<int32_t> xq_pool_quota_;               // pool -> the free slots to keep in it
+    // slot -> whether its expert keeps its copy in RAM: the slots a prompt's buffers may borrow, whose experts come back from there
+    std::vector<uint8_t> xq_slot_backed_;
     std::vector<std::vector<int32_t>> xq_free_;        // pool -> its free slots now (free_slots)
     std::chrono::steady_clock::time_point xq_round_at_{};
     int xq_pool(int64_t layer) const { return xq_across ? 0 : (int) xq_pool_of[(size_t) layer]; }
