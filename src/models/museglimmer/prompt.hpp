@@ -103,6 +103,12 @@ private:
     void* mxh_ = nullptr;                                       // and those rows as the down product's MXFP8 input
     int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
     int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
+    // a card without FP4 tensor cores (prompt_i8.hpp): a matrix's int8 rows and their scales, a product's int8 input, the SwiGLU's
+    // two BF16 halves and its int8 rows
+    int8_t* w8_ = nullptr;
+    float* ws_ = nullptr;
+    void *x8_ = nullptr, *h8_ = nullptr;
+    uint16_t *g16_ = nullptr, *u16_ = nullptr;
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;

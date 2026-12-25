@@ -9,7 +9,9 @@
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/museglimmer/prompt_i8.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -27,6 +29,7 @@ namespace wg = basalt::kernels::wgemm;
 namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
 namespace mx = basalt::prefill::mxfp8;
+namespace i8 = basalt::prefill::i8;
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
 struct PromptPath::Carve {
@@ -57,6 +60,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     qg_ = c.take<float>(C * (2 * qd + 2 * kd));
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
+    w8_ = nullptr, ws_ = nullptr, x8_ = h8_ = nullptr, g16_ = u16_ = nullptr;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
@@ -68,6 +72,12 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
         q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
         ids_ = c.take<int32_t>((g.hierarchical ? 2 : 1) * C + 1), bounds_ = c.take<int32_t>(2);
+    } else if (!has_stq && prompt_i8()) {
+        w8_ = c.take<int8_t>(std::max(std::max(F, 2 * qd + 2 * kd) * E, E * std::max(F, qd)));
+        ws_ = c.take<float>(std::max({F, E, 2 * qd + 2 * kd}));
+        x8_ = c.take<uint8_t>(i8::plane_bytes((int64_t) C, (int64_t) std::max(E, qd)));
+        h8_ = c.take<uint8_t>(i8::plane_bytes((int64_t) C, (int64_t) F));
+        g16_ = c.take<uint16_t>(C * F), u16_ = c.take<uint16_t>(C * F);
     } else {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
@@ -271,6 +281,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
         if (g.native) bk::rms_norm_rows(x_, m.layer(l).attn_norm, tmp_, rows, E, g.rms_eps, st);
+        else if (w8_) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
@@ -325,6 +336,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 throw std::runtime_error("museglimmer prompt: failed to interleave attention rows");
         }
     };
+    // y [rows][ld] = the int8 rows `act` of w.K values times w, FP32 or BF16
+    const auto w8a8 = [&](const Mat& w, const void* act, void* y, int64_t ld, i8::Epilogue epi) {
+        planes_to_i8(w.w, w.scale, w.rows, w.K, w8_, ws_, st);
+        const i8::Segment s{w8_, w.rows, y, ld, ws_};
+        i8::gemm_segmented(&s, 1, w.K, act, rows, epi, st);
+    };
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
@@ -344,6 +361,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::Product p = one(w.qgkv, mxa_);
             p.dst = qg_, p.ld_dst = QG;
             mx::run(p, st);
+        } else if (w8_) {
+            i8::quantize(tmp_, i8::In::F32, rows, E, E, x8_, st);
+            w8a8(w.qgkv, x8_, qg_, QG, i8::Epilogue::Store);
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
@@ -355,7 +375,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
+        if (a.kv_type != KvType::F16 && !m.cut().split()) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
@@ -372,6 +392,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::run(p, st);
         } else if (g.native) {
             mul(w.o, att_, tmp_, E);
+        } else if (w8_) {
+            i8::quantize(att_, i8::In::F32, rows, qd, qd, x8_, st);
+            w8a8(w.o, x8_, tmp_, E, i8::Epilogue::Store);
         } else if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);
         } else {
@@ -395,6 +418,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::Product dn = one(w.down, mxh_);
             dn.dst = mlp_, dn.ld_dst = E;
             mx::run(dn, st);
+        } else if (w8_) {
+            stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
+            i8::quantize(tmp_, i8::In::F32, rows, E, E, x8_, st);
+            w8a8(w.gate, x8_, g16_, F, i8::Epilogue::StoreBF16);
+            w8a8(w.up, x8_, u16_, F, i8::Epilogue::StoreBF16);
+            swiglu_i8(g16_, u16_, h8_, rows, F, st);
+            w8a8(w.down, h8_, mlp_, E, i8::Epilogue::Store);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);
@@ -407,7 +437,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
+        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || w8_ != nullptr || m.layer(l + 1).stq_qgkv.blob != nullptr);
         if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
         if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);

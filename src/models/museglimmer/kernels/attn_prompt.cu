@@ -566,7 +566,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
 template <int KF, int kKeys, int kStages>
 bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaStream_t st) {
     const int64_t cells = std::min<int64_t>(a.kv.cap, a.pos0 + rows);
-    if (cells <= 0) return false;
+    if (rows < 128 || a.pos0 + rows < 4096) return false;   // a short chunk, or a short cache, converts its tiles inline
     const int n_kv = a.sh.n_kv;
     const size_t half_bytes = (size_t) cells * n_kv * HD * sizeof(__half);
     // Reuse caller-budgeted projection output planes, both dead during attention on this stream.
@@ -614,10 +614,14 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
     }
 #else   // below sm_90: the same key tiles, loaded by the whole block
-    if (p.kv_type == KvType::F16) launch_ada<F16, 48>(a, rows, G, st);
-    else if (p.kv_type == KvType::I8) launch_ada<I8, 32>(a, rows, G, st);
-    else if (p.kv_type == KvType::N4) launch_ada<N4, 32>(a, rows, G, st);
-    else launch_ada<F8, 48>(a, rows, G, st);
+    // the tiles stream in (launch_ada_stream); block by block where a quantized cache has no room to be written out
+    const auto run = [&](auto kf, auto keys) {
+        if (!launch_ada_stream<kf()>(a, rows, G, p.stage_k, p.stage_v, p.stage_bytes, st)) launch_ada<kf(), keys()>(a, rows, G, st);
+    };
+    if (p.kv_type == KvType::F16) run(std::integral_constant<int, F16>{}, std::integral_constant<int, 48>{});
+    else if (p.kv_type == KvType::I8) run(std::integral_constant<int, I8>{}, std::integral_constant<int, 32>{});
+    else if (p.kv_type == KvType::N4) run(std::integral_constant<int, N4>{}, std::integral_constant<int, 32>{});
+    else run(std::integral_constant<int, F8>{}, std::integral_constant<int, 48>{});
 #endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
