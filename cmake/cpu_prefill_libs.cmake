@@ -284,7 +284,7 @@ target_include_directories(prefill_f16 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(prefill_f16 PUBLIC ${_gpu_runtime_target})
 if(BUILD_TESTING)
   add_executable(f16_gemm_test tests/cuda/f16_gemm_test.cu)
-  target_link_libraries(f16_gemm_test PRIVATE prefill_f16 ${_gpu_blas_target} ${_gpu_runtime_target})
+  target_link_libraries(f16_gemm_test PRIVATE prefill_f16 cublas_library ${_gpu_runtime_target})
   basalt_gpu_test(NAME f16_gemm_test COMMAND f16_gemm_test)
   set_tests_properties(f16_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
