@@ -118,8 +118,11 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    // a same-reply continuation re-applies the edit at the reply boundary, once the prompt rows up to it are read
-    int64_t lptune_at = req_reply > 0 && req_reply < n && runtime_.o.lptune && lptune_marker() ? req_reply : -1;
+    // a same-reply continuation re-applies the edit at the reply boundary, once the prompt rows up to it are read;
+    // only when the read starts at or before the boundary, so a resume past it never replays at a passed position
+    int64_t lptune_at = req_reply > 0 && req_reply < n && req_reply >= resume && runtime_.o.lptune && lptune_marker()
+                            ? req_reply : -1;
+    lptune_stop_at = lptune_at;
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     if (lptune_at >= 0) stops.push_back(lptune_at);
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
@@ -143,6 +146,7 @@ Flow Request::read_prompt() {
             const basalt::model::Result rr = replay_lptune_at(lptune_at);
             if (!rr.ok()) { runtime_.err = rr.message; return Flow::error; }
             lptune_at = -1;
+            lptune_stop_at = -1;
         }
         if (time_media && flow == Flow::proceed && at > begin) {
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
