@@ -615,13 +615,13 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     }
 #else   // below sm_90: the same key tiles, loaded by the whole block
     // the tiles stream in (launch_ada_stream); block by block where a quantized cache has no room to be written out
-    const auto run = [&](auto kf, auto keys) {
-        if (!launch_ada_stream<kf()>(a, rows, G, p.stage_k, p.stage_v, p.stage_bytes, st)) launch_ada<kf(), keys()>(a, rows, G, st);
+    const auto run = [&](auto kf) {   // (tiles of 32 keys in both: the same bits either way)
+        if (!launch_ada_stream<kf()>(a, rows, G, p.stage_k, p.stage_v, p.stage_bytes, st)) launch_ada<kf(), kAdaKeys>(a, rows, G, st);
     };
-    if (p.kv_type == KvType::F16) run(std::integral_constant<int, F16>{}, std::integral_constant<int, 48>{});
-    else if (p.kv_type == KvType::I8) run(std::integral_constant<int, I8>{}, std::integral_constant<int, 32>{});
-    else if (p.kv_type == KvType::N4) run(std::integral_constant<int, N4>{}, std::integral_constant<int, 32>{});
-    else run(std::integral_constant<int, F8>{}, std::integral_constant<int, 48>{});
+    if (p.kv_type == KvType::F16) run(std::integral_constant<int, F16>{});
+    else if (p.kv_type == KvType::I8) run(std::integral_constant<int, I8>{});
+    else if (p.kv_type == KvType::N4) run(std::integral_constant<int, N4>{});
+    else run(std::integral_constant<int, F8>{});
 #endif
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
