@@ -347,8 +347,10 @@ private:
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
     int tail_from() const;
+    int read_from(int n) const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
-    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, bool& windows, std::string& err);
+    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int from, int64_t pos0, bool& windows,
+                      std::string& err);
     bool prompt_end(std::string& err);
     void window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq = false);
     void glu(Work& w, float* h, int64_t n);

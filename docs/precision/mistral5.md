@@ -86,6 +86,20 @@ scales) is the format the model was trained in.
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
 
+## Short reads
+
+A read of 321 to 512 rows runs in decode windows when experts are off the card, not as a chunk
+([Prompt and decode](../models/mistral5.md#prompt-and-decode)). The suite scores through windows and does not see how a
+prompt was read, so this was scored directly: the first 325 to 505 tokens of 191 of its conversations read as the prompt
+into an empty cache, the 96 assistant rows after them scored (18,336 rows, `--spec 0`), on an `sm_89` card with 8 GB and
+`--prompt-tight-staging`, without which so small a card reads them in windows anyway:
+
+| | chunk | windows | paired difference (95%) |
+|---|---:|---:|---|
+| Mean KLD | 0.00892 | 0.00659 | −0.0023 (−0.0026 to −0.0020) |
+| Top-1 agreement | 96.50 % | 96.95 % | +0.44 points (+0.22 to +0.65) |
+| PPL ratio | 1.0087 | 1.0045 | ×0.9958 (0.9947 to 0.9970) |
+
 ## Tight staging
 
 With `--prompt-tight-staging` (off by default), a card without room for the prompt path's expert staging keeps a long prompt
