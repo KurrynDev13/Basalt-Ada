@@ -533,6 +533,9 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel
 }
 #endif  // !DM_REC_NO_CLUSTERS
 
+#if DM_REC_NO_CLUSTERS
+#include "gdn_split_sm89.cuh"
+#else
 template<int MAXT, int NJ>
 __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
@@ -544,6 +547,7 @@ __global__ void __launch_bounds__(S) rec_tree32_split_kernel(const DecRecArgs a,
     auto& sm = *reinterpret_cast<RecSmem<NJ, 32, true>*>(dyn_smem);
     rec_block<32, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
+#endif
 
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
 __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,
@@ -1002,7 +1006,11 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 
 template<int NJ>
 static void launch_tree32_split(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
+#if DM_REC_NO_CLUSTERS
+    constexpr size_t smem = sizeof(RecSplitSm89Smem<NJ, 32>);
+#else
     constexpr size_t smem = sizeof(RecSmem<NJ, 32, true>);
+#endif
     static thread_local int previous = -1;   // the opt-in is per device and kernel
     int dev;
     check_gdn(cudaGetDevice(&dev), "dec_gdn_rec_split");
