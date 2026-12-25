@@ -86,6 +86,23 @@ scales) is the format the model was trained in.
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
 
+## Expert profile
+
+`--expert-profile data/profiles/mistral5-72x512.prof` (**changes output**, off by default) starts with the experts on the card
+that 28 held-out prompts used most, instead of the file's own order. The weights are the same, but the card and the CPU round an
+expert's products differently, so another placement gives other output. The whole suite on an 8 GB RTX 4070 laptop, paired with
+two runs without the profile:
+
+| | with the profile | without | without, second run |
+|---|---:|---:|---:|
+| Mean KLD | 0.005907 ± 0.000158 | 0.005868 ± 0.000156 | 0.005860 ± 0.000155 |
+| KLD increase with it, paired | | +0.000039 ± 0.000018 | +0.000047 ± 0.000017 |
+| Top-1 agreement | 97.316 ± 0.062 % | 97.328 ± 0.060 % | 97.325% |
+| PPL ratio | 1.005204 ± 0.000201 | 1.005204 | 1.005164 |
+
+The two runs without it differ by 0.000008 ± 0.000019. The first reply after a start is faster with it; later replies showed no
+clear difference.
+
 ## Tight staging
 
 With `--prompt-tight-staging` (off by default), a card without room for the prompt path's expert staging keeps a long prompt

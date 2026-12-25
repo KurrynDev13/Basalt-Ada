@@ -191,7 +191,7 @@ peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 the DeltaProduct heads and half the sparse attention's query heads on each (the KV and indexer rows whole on both), half the
 MLP and shared-expert rows, the latent up-projection by its inner dimension, and the output head in 128-row stripes. The
 draft head is split the same way, its spare context rows on the second card. Each routed expert lives whole on one card or
-the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
+the other (the hot ones when `--expert-profile` ranks them, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
 no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
