@@ -446,7 +446,48 @@ void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, v
 
 void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed); }
 
+#if BASALT_CUDA_CC < 90
+namespace {
+// An NVFP4 call on sm_89 (window_gemm_sm89.cuh): its 128-row lines, its chunks of K and the runs they are cut into.
+struct AdaPlan {
+    int nm = 1, lines = 0, nchunks = 0, runs = 1;
+    explicit AdaPlan(const Call& c) : nm(c.epi == Epilogue::SwiGLU ? 2 : 1), nchunks((int) (c.K / 256)) {
+        for (int i = 0; i < (nm == 2 ? 1 : c.n); ++i) lines += (int) (c.m[i].rows / 128);
+        runs = detail::ada_runs((int64_t) lines * nchunks, nm, sm_count());
+    }
+    std::size_t partial_floats() const { return detail::ada_partial_floats(runs, nm); }
+    std::size_t tickets() const { return (std::size_t) runs * 2; }
+};
+
+void ada_gemm(const Call& c, const void* act, int T, const Workspace& ws, cudaStream_t st) {
+    const AdaPlan p(c);
+    if (p.partial_floats() > ws.partial_floats || p.tickets() > ws.tickets_n) refuse("workspace too small", c);
+    const Kernel& k = detail::nvfp4_ada(p.nm == 2, p.runs >= sm_count(), T);
+    resident(k);   // its smem allowance
+    Args a{};
+    for (int i = 0; i < c.n; ++i) {
+        const Matrix& m = c.m[i];
+        a.w[i] = m.w, a.sp[i] = m.scales ? m.scales : m.w + m.rows * (c.K / 2);
+        a.rows[i] = m.rows, a.scale[i] = m.scale, a.y[i] = m.y, a.y16[i] = m.y16, a.ld_y[i] = m.ld_y;
+        a.tile0[i + 1] = p.nm == 2 ? p.lines : a.tile0[i] + (int) (m.rows / 128);
+    }
+    if (p.nm == 2) a.tile0[1] = 0;
+    a.n = p.nm == 2 ? 1 : c.n, a.K = c.K, a.T = T, a.tiles = p.lines, a.nchunks = p.nchunks, a.epi = (int) c.epi;
+    a.act = (const uint16_t*) act, a.act_out = (uint16_t*) c.act_out, a.partial = ws.partial, a.tickets = ws.tickets;
+    launch_pdl(k.fn, dim3((unsigned) (p.runs * (128 / k.rs))), dim3((unsigned) k.threads), (size_t) k.smem, st, a);
+    check("window gemm");
+}
+}  // namespace
+#endif
+
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
+#if BASALT_CUDA_CC < 90
+    if (c.fmt == Format::Nvfp4) {
+        const AdaPlan p(c);
+        partial_floats = p.partial_floats(), tickets = p.tickets();
+        return;
+    }
+#endif
     const Plan p = plan_for(c);
     partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c) : 0;
     tickets = p.ks > 1 ? (size_t) p.tiles : 0;
@@ -455,14 +496,23 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
     const int groups = (T + kRows - 1) / kRows;
-    if (groups > 1 && c.fmt == Format::F8) {   // FP8 slices K inside a block: its row groups run as calls of their own
-        for (int r0 = 0; r0 < T; r0 += kRows) {
+#if BASALT_CUDA_CC < 90
+    const bool ada = c.fmt == Format::Nvfp4;
+    const int part = ada ? detail::kAdaMaxT : kRows;
+#else
+    constexpr bool ada = false;
+    constexpr int part = kRows;
+#endif
+    // FP8 slices K inside a block, and sm_89's NVFP4 kernels take 32 rows: their row groups run as calls of their own
+    if (T > part && (c.fmt == Format::F8 || ada)) {
+        for (int r0 = 0; r0 < T; r0 += part) {
             Call g = c;
             for (int i = 0; i < c.n; ++i) {
                 if (g.m[i].y) g.m[i].y += (int64_t) r0 * c.m[i].ld_y;
                 if (g.m[i].y16) g.m[i].y16 += (int64_t) r0 * c.m[i].ld_y;
             }
-            gemm(g, static_cast<const uint16_t*>(act) + (int64_t) r0 * c.K, std::min(kRows, T - r0), ws, stream);
+            if (g.act_out) g.act_out = static_cast<uint16_t*>(c.act_out) + (int64_t) r0 * c.m[0].rows;
+            gemm(g, static_cast<const uint16_t*>(act) + (int64_t) r0 * c.K, std::min(part, T - r0), ws, stream);
         }
         return;
     }
@@ -476,6 +526,9 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         if (c.fmt == Format::Nvfp4 && c.m[i].rows % 128 != 0) refuse("NVFP4 rows not a multiple of 128", c);
         if (c.m[i].row_scales && c.fmt != Format::F8) refuse("a scale per row on a matrix other than F8", c);
     }
+#if BASALT_CUDA_CC < 90
+    if (ada) return ada_gemm(c, act, T, ws, (cudaStream_t) stream);
+#endif
     const int64_t pr = part_rows(c);
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);

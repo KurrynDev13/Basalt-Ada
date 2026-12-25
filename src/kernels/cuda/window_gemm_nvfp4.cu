@@ -19,16 +19,15 @@ const Kernel& nvfp4_swiglu() {
     return k;
 }
 
+#if BASALT_CUDA_CC >= 90
 // Each warp loads activations for two row tiles and uses the same weight fragments across up to
 // 32 columns. Wider windows use two warps per row tile. Each sum keeps its original K order.
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
-// below sm_90 there are no tensor copies: the same blocks load weights with plain loads
-constexpr bool kTM = BASALT_CUDA_CC >= 90;
 const Kernel& nvfp4_wide(int nt) {
-    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, kTM>(),
-                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, kTM>(),
-                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, kTM>(),
-                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, kTM>();
+    static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
+                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
+                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, true>(),
+                        k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
@@ -36,17 +35,29 @@ const Kernel& nvfp4_wide(int nt) {
 // keeps eight warps working on the 128-row line. The other paired widths use two pairs per warp.
 // Short windows through 8 columns split the line across two 64-row blocks.
 const Kernel& nvfp4_swiglu_wide(int nt) {
-    if constexpr (!kTM) {   // without tensor copies there are no paired warps, and a 128-row block's exchange does not fit an SM's 99 KiB
-        static const Kernel a1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W>(), a2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W>(),
-                            a4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2>(), a8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2>();
-        return nt > 4 ? a8 : nt > 2 ? a4 : nt > 1 ? a2 : a1;
-    }
     constexpr int pair_tiles = 4, pair_stages = 2;
-    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, kTM>(),
-                        k2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1, kTM>(),
-                        k4 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, 2, 1, kTM>(),
-                        k8 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, pair_tiles, 2, kTM>();
+    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
+                        k2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1, true>(),
+                        k4 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, 2, 1, true>(),
+                        k8 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, pair_tiles, 2, true>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
+#else
+template <int RS, int NM, int NT, int CS> Kernel ada_kernel() {
+    using C = AdaCfg<RS, NM, NT, CS>;
+    Kernel k;
+    k.fn = wgemm_ada_kernel<RS, NM, NT, CS>;
+    k.threads = C::kThreads, k.smem = C::kSmem, k.rs = RS, k.ch = C::CH, k.nm = NM;
+    return k;
+}
+const Kernel& nvfp4_ada(bool pair, bool wide, int T) {
+    static const Kernel p1 = ada_kernel<64, 2, 1, 1>(), p2 = ada_kernel<64, 2, 2, 1>(), p4 = ada_kernel<64, 2, 4, 1>();
+    static const Kernel s1 = ada_kernel<64, 1, 1, 1>(), s2 = ada_kernel<64, 1, 2, 1>(), s4 = ada_kernel<64, 1, 2, 2>(), w4 = ada_kernel<128, 1, 4, 1>();
+    if (pair) return T > 16 ? p4 : T > 8 ? p2 : p1;
+    return T > 16 ? (wide ? w4 : s4) : T > 8 ? s2 : s1;
+}
+const Kernel& nvfp4_wide(int) { return nvfp4(); }           // (sm_89's calls take nvfp4_ada)
+const Kernel& nvfp4_swiglu_wide(int) { return nvfp4_swiglu(); }
+#endif
 
 }  // namespace basalt::kernels::wgemm::detail
