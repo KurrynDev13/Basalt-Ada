@@ -62,6 +62,11 @@ void check(const std::vector<float>& state, const std::vector<float>& weights, f
                 }
             }
     for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(out[i]) || !std::isfinite(ref[i])) {
+            std::printf("lptune: non-finite value at %zu\n", i);
+            ++fails;
+            return;
+        }
         const double e = std::fabs(out[i] - ref[i]);
         worst = std::max(worst, e);
         const double den = std::fabs(ref[i]) > 1e-6 ? std::fabs(ref[i]) : 1e-6;

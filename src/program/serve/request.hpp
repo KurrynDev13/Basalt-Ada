@@ -174,6 +174,8 @@ protected:
     bool stride_checkpoint(int64_t to) const { return std::binary_search(stride_at.begin(), stride_at.end(), to); }
     int64_t at{};
     int64_t fold_p0{};
+    /// The reply-boundary stop a pending LPTune replay waits for; the read shortcuts must not skip past it.
+    int64_t lptune_stop_at{-1};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
     /// or -1 (read here)
     int64_t defer_read{-1};
