@@ -97,11 +97,10 @@ two runs without the profile:
 |---|---:|---:|---:|
 | Mean KLD | 0.005907 ± 0.000158 | 0.005868 ± 0.000156 | 0.005860 ± 0.000155 |
 | KLD increase with it, paired | | +0.000039 ± 0.000018 | +0.000047 ± 0.000017 |
-| Top-1 agreement | 97.316 ± 0.062 % | 97.328 ± 0.060 % | 97.325% |
-| PPL ratio | 1.005204 ± 0.000201 | 1.005204 | 1.005164 |
+| Top-1 agreement | 97.316 ± 0.062 % | 97.328 ± 0.060 % | 97.325 ± 0.061 % |
+| PPL ratio | 1.005204 ± 0.000201 | 1.005204 ± 0.000193 | 1.005164 ± 0.000188 |
 
-The two runs without it differ by 0.000008 ± 0.000019. The first reply after a start is faster with it; later replies showed no
-clear difference.
+The two runs without it differ by 0.000008 ± 0.000019.
 
 ## Tight staging
 
