@@ -26,7 +26,8 @@ __device__ __forceinline__ void host_wait(Ready&& ready, unsigned long long* wor
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
         if (t0 == 0) t0 = now;
         const unsigned long long waited = now - t0;
-        if (waited >= kWaitPollNs && wait_give_up(word, waited, kHostWaitNs, wait_abort_code_of(kWaitHostAnswer, kind, 0u, 0u))) return;
+        // the bound needs the abort word to record what it gave up on; without one the wait stays as old as it was
+        if (word != nullptr && waited >= kWaitPollNs && wait_give_up(word, waited, kHostWaitNs, wait_abort_code_of(kWaitHostAnswer, kind, 0u, 0u))) return;
     }
 }
 
