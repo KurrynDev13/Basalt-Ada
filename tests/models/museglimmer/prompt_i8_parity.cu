@@ -162,6 +162,58 @@ void weights_and_product(int64_t rows, int64_t K, int T, std::mt19937& g) {
     check(e8.rms < e4.rms, "the int8 product is no further from the exact one than the NVFP4 product", rows, K);
 }
 
+// The product over a whole matrix of the model's shape, at rows spread over it (the last one with them), against double and against
+// the NVFP4 product it stands in for: the largest absolute error, and the largest relative one where the reference is at least a
+// tenth of its rms (near zero a relative error says nothing).
+void whole_matrix(int64_t rows, int64_t K, int T, std::mt19937& g) {
+    const std::vector<uint8_t> w = random_planes(rows, K, g);
+    const float ts = 0.0123f;
+    Dev<uint8_t> dw(w);
+    Dev<float> dts(std::vector<float>{ts}), scales((size_t) rows);
+    Dev<int8_t> codes((size_t) (rows * K));
+    mg::planes_to_i8(dw.p, dts.p, rows, K, codes.p, scales.p, nullptr);
+    std::normal_distribution<float> n;
+    std::vector<float> x((size_t) (T * K));
+    for (float& v : x) v = n(g);
+    Dev<float> dx(x), y8((size_t) (T * rows)), y4((size_t) (T * rows)), gs((size_t) T);
+    Dev<uint8_t> act(i8::plane_bytes(T, K)), a4(fp4d::act_bytes(T, K));
+    i8::quantize(dx.p, i8::In::F32, T, K, K, act.p, nullptr);
+    const i8::Segment s{codes.p, rows, y8.p, rows, scales.p};
+    i8::gemm_segmented(&s, 1, K, act.p, T, i8::Epilogue::Store, nullptr);
+    fp4d::quantize(dx.p, T, K, K, a4.p, gs.p, nullptr);
+    fp4d::product(dw.p, dts.p, rows, K, a4.p, gs.p, T, y4.p, rows, false, nullptr);
+    const std::vector<float> h8 = y8.host(), h4 = y4.host();
+    std::vector<double> ref, v((size_t) K);
+    std::vector<float> s8, s4;
+    for (int64_t i = 0, r = 0; r < rows; r = ++i * 61 < rows - 1 ? i * 61 : r < rows - 1 ? rows - 1 : rows) {
+        for (int64_t k = 0; k < K; ++k) {
+            const uint8_t b = w[(size_t) (r * K / 2 + k / 2)];
+            v[(size_t) k] = e2m1((k & 1) ? b >> 4 : b & 15) * ue4m3(w[pl::scale_offset(rows, K) + pl::scale_index(r, k / 16, K)]);
+        }
+        for (int t = 0; t < T; ++t) {
+            double d = 0;
+            for (int64_t k = 0; k < K; ++k) d += v[(size_t) k] * x[(size_t) (t * K + k)];
+            ref.push_back(d * ts), s8.push_back(h8[(size_t) (t * rows + r)]), s4.push_back(h4[(size_t) (t * rows + r)]);
+        }
+    }
+    const auto maxima = [](const std::vector<float>& a, const auto& b, const char* what) {
+        double q = 0, abs = 0, rel = 0;
+        for (const auto e : b) q += (double) e * e;
+        const double floor = 0.1 * std::sqrt(q / (double) b.size());
+        for (size_t i = 0; i < b.size(); ++i) {
+            const double d = std::fabs((double) a[i] - b[i]);
+            abs = std::max(abs, d);
+            if (std::fabs((double) b[i]) >= floor) rel = std::max(rel, d / std::fabs((double) b[i]));
+        }
+        std::printf("    %-28s max abs %.3e, max rel %.3e\n", what, abs, rel);
+    };
+    const Err e8 = error(s8, ref), e4 = error(s4, ref);
+    std::printf("%-14s %6lld x %5lld  %zu values: int8 rms %.2e, NVFP4 rms %.2e of the exact product's\n", "whole matrix", (long long) rows,
+                (long long) K, ref.size(), e8.rms, e4.rms);
+    maxima(s8, ref, "int8 against double"), maxima(s4, ref, "NVFP4 against double"), maxima(s8, s4, "int8 against NVFP4");
+    check(e8.rms < e4.rms, "the int8 product over a whole matrix is no further from the exact one", rows, K);
+}
+
 // The bits of a chunk wide enough for the product's other tile, against narrower chunks of the same tokens.
 void widths(int64_t rows, int64_t K, int T, std::mt19937& g) {
     Dev<uint8_t> w(random_planes(rows, K, g));
@@ -266,6 +318,9 @@ int main(int argc, char** argv) {
     weights_and_product(128, 256, 40, g);
     weights_and_product(256, 6656, 70, g);
     weights_and_product(256, 19968, 70, g);
+    whole_matrix(8704, 6656, 40, g);
+    whole_matrix(19968, 6656, 40, g);
+    whole_matrix(6656, 19968, 40, g);
     widths(8704, 6656, 2048, g);
     widths(6656, 19968, 2048, g);
     gated(5, 256, g), gated(64, 19968, g);
