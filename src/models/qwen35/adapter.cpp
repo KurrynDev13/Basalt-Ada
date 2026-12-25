@@ -88,6 +88,7 @@ public:
             o.conversation_cache_mib = 0;
             o.conversation_cache_disk_mib = 0;
             o.conversation_cache_dir.clear();
+            if (o.lptune_strength > 0) o.lossy.push_back({"--lptune", "the learned edit changes the recurrent state the response continues from"});
             if (moe_) return 2;
             if (o.lptune_file.empty()) {
                 o.lptune_file = (std::filesystem::u8path(o.model).parent_path() / "lptune.safetensors").string();
