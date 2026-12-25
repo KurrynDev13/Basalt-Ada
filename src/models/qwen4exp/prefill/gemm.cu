@@ -556,7 +556,8 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
         return;
     }
-    if (type == CUDA_R_16F && beta == 0.0f && f16_wide(X, W, T, N, K)) {
+    if (type == CUDA_R_16F && beta == 0.0f && f16_wide(X, W, T, N, K) &&
+        (reinterpret_cast<uintptr_t>(Y) & 7u) == 0 && ldy % 2 == 0) {   // the FP32 wide path stores float2: 8-byte destinations, even stride
         f16::gemm(X, W, Y, f16::Out::FP32, T, N, K, ldy, stream_);
         return;
     }
@@ -834,7 +835,8 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
     for (int64_t r0 = 0; r0 < N; r0 += rows) {
         const int64_t n = std::min<int64_t>(rows, N - r0);
         basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-        if (f16_wide(X, scratch_, T, n, K)) {   // the BF16 rows leave the product itself, all tokens in one launch
+        if (f16_wide(X, scratch_, T, n, K) &&
+            (reinterpret_cast<uintptr_t>(Y + r0) & 3u) == 0 && ldy % 2 == 0) {   // the BF16 rows leave the product itself, all tokens in one launch; its packed stores need 4-byte destinations at an even stride
             f16::gemm(X, scratch_, Y + r0, f16::Out::BF16, T, n, K, ldy, stream_);
             continue;
         }
