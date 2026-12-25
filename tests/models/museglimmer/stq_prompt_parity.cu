@@ -210,13 +210,13 @@ void test_row_and_chunk_invariance(const mg::StqPromptScratch& sc, cudaStream_t 
 }
 
 void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPromptMode mode, const char* tag,
-                     double tol) {
+                     double tol, int up_n = 48) {
     mg::stq_set_prompt_mode(mode);
     // Use F > kStripRows (4608 = 2048 + 2048 + 512) so multi-strip + partial tail strip are both exercised!
     constexpr int E = 512, F = 4608, kFull = 300;
     HostStqMat mgate, mup, mdown;
     mgate.fill_random(F, E, 48, 8001);
-    mup.fill_random(F, E, 48, 8002);
+    mup.fill_random(F, E, up_n, 8002);   // another rate than gate's: the two run as two products
     mdown.fill_random(E, F, 40, 8003);
     mgate.upload();
     mup.upload();
@@ -238,10 +238,11 @@ void test_prompt_mlp(const mg::StqPromptScratch& sc, cudaStream_t st, mg::StqPro
 
     // CPU f64 reference on first 2 rows.
     const int tid48 = cpu::kStqPairTypeBase + (48 - 24) / 2;
+    const int tid_up = cpu::kStqPairTypeBase + (up_n - 24) / 2;
     const int tid40 = cpu::kStqPairTypeBase + (40 - 24) / 2;
     std::vector<float> g_ref(2 * F), u_ref(2 * F), h_ref(2 * F), y_ref(2 * E);
     cpu::stq_dense_ref_f64(tid48, mgate.trellis.data(), mgate.suh.data(), mgate.svh.data(), E, F, x.data(), E, 2, g_ref.data(), F);
-    cpu::stq_dense_ref_f64(tid48, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, x.data(), E, 2, u_ref.data(), F);
+    cpu::stq_dense_ref_f64(tid_up, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, x.data(), E, 2, u_ref.data(), F);
     for (size_t i = 0; i < h_ref.size(); ++i) h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
     cpu::stq_dense_ref_f64(tid40, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(), F, 2, y_ref.data(), E);
     const double rel = agg_rel_err(y_full.data(), y_ref.data(), y_ref.size());
@@ -361,10 +362,13 @@ int main(int argc, char** argv) {
 
     int cc_major = 0;
     need_cuda(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc major");
+    if (cc_major < 12) check(mg::stq_prompt_mode() == mg::StqPromptMode::Fp16Block, "default prompt mode below sm_120 is Fp16Block");
     test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
     test_all_rates(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
+    test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16Block, "fp16-block", 2e-3);
+    test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16Block, "fp16-block, up n=56", 2e-3, 56);
     if (cc_major >= 12) {
         test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
         test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);

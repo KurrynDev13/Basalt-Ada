@@ -88,6 +88,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
   accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
+  Below `sm_120`, which lacks that instruction, they run on FP16 activations with FP16 sums per 128 inputs.
 
 ## Memory
 

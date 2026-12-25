@@ -107,6 +107,10 @@ unchanged:
   batch and window widths (`T = 1..64`), CUDA graph capture/replay, `--spec 16` verification, and `--gpu-mode split`.
 - **Prompt (`M = 1..kChunk`):** attention and MLP projections default to block-scaled MXFP8 (`mxf8f6f4`, FP32
   accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts).
+  Below `sm_120`, which lacks that instruction, they run on FP16 activations with FP16 sums per 128
+  inputs: mean KLD 0.0327 against 0.0325 with FP32 sums on an `sm_86` card, paired difference +0.0001 (95% -0.0004 to
+  +0.0007; the 3.50 bpw pack, `--kv int8`, 800 rows of 100 conversations whose whole context was read as a prompt). The
+  table below is of the `sm_120` path.
 
 Measured over the full [quality suite v2](quality-suite.md) (`417` conversations, `322,164` assistant rows, same BF16
 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main),
