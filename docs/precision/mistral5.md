@@ -90,16 +90,19 @@ card in the same way as the main card's.
 
 Without `--gpu-mode tensor`, a read of 321 to 512 rows runs in decode windows when experts are off the card, not as a chunk
 ([Prompt and decode](../models/mistral5.md#prompt-and-decode)); while the prompt path is still open from a read before it, the
-limit stays 320 rows. The suite scores through windows and does not see how a
-prompt was read, so this was scored directly: the first 325 to 505 tokens of 191 of its conversations read as the prompt
-into an empty cache, the 96 assistant rows after them scored (18,336 rows, `--spec 0`), on an `sm_89` card with 8 GB and
-`--prompt-tight-staging`, without which so small a card reads them in windows anyway:
+limit stays 320 rows. Both ways were scored paired on an `sm_89` card with 8 GB, `--spec 0` and `--prompt-tight-staging`,
+without which so small a card reads them in windows anyway. On the 20 of the [suite](quality-suite.md)'s 417 conversations
+whose first turn has 321 to 512 tokens, the only ones it touches there (31,825 assistant rows, ± one bootstrap error):
 
-| | chunk | windows | paired difference (95%) |
-|---|---:|---:|---|
-| Mean KLD | 0.00892 | 0.00659 | −0.0023 (−0.0026 to −0.0020) |
-| Top-1 agreement | 96.50 % | 96.95 % | +0.44 points (+0.22 to +0.65) |
-| PPL ratio | 1.0087 | 1.0045 | ×0.9958 (0.9947 to 0.9970) |
+| | chunk | windows | paired difference |
+|---|---:|---:|---:|
+| Mean KLD | 0.00454 ± 0.00039 | 0.00408 ± 0.00041 | −0.00046 ± 0.00013 |
+| Top-1 agreement | 97.94 ± 0.21 % | 98.04 ± 0.16 % | +0.10 ± 0.08 points |
+| PPL ratio | 1.0042 ± 0.0004 | 1.0037 ± 0.0003 | |
+
+The rows right after the read show it most. With the first 325 to 505 tokens of 191 conversations read as the prompt and only the
+96 assistant rows after them scored (18,336 rows), mean KLD is 0.00659 in windows against 0.00892 as a chunk, top-1 agreement
+96.95 against 96.50 %.
 
 ## Tight staging
 
