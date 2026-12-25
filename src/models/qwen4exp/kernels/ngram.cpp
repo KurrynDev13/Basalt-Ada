@@ -778,7 +778,8 @@ void PleTable::hold_in_ram(uint64_t limit, uint64_t others) {
     basalt::ngram::TableRam::Options o;
     o.limit = limit;
     // the reserve is the engine's line (its RAM guard stops requests there): the table is long gone by then
-    o.keep_free = std::max<uint64_t>(basalt::platform::ram_reserve() + (2ull << 30), 4ull << 30) + others;
+    // and other programs keep a tenth of the machine's RAM to start in
+    o.keep_free = std::max<uint64_t>({basalt::platform::ram_reserve() + (2ull << 30), 4ull << 30, basalt::platform::total_physical_memory() / 10}) + others;
     std::string err;
     if (!impl_->reader.hold_in_ram(o, err)) basalt::log::warn("basalt", "%s", err.c_str());
 }

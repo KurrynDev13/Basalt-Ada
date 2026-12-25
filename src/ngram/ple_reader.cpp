@@ -43,6 +43,8 @@ constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 constexpr size_t SAVE_ROWS = 8192;         // new rows the row file takes at once,
 constexpr int SAVE_SECONDS = 20;           // and how long fewer of them wait
+constexpr size_t PROMPT_ROWS = 1024;        // rows in one request that make it a prompt's (64 tokens),
+constexpr double PROMPT_QUIET_US = 1.5e6;  // and how long after one the table's part in RAM does not grow
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
 
 /// Eight-way LRU. Each set keeps the most recent tag first. Slots never move.
@@ -248,6 +250,7 @@ struct PleReader::Impl {
 
     TableRam ram;                         // the part of the table in free RAM (`hold_in_ram`)
     std::atomic<bool> reading{false};     // requested pages are queued or in flight: the filling of `ram` waits
+    std::atomic<double> prompt_us{-1e18};   // when a prompt's rows were last asked for (PROMPT_ROWS in one request)
 
     // The row file (`set_row_file`): its thread, the only one that touches it, loads it into the cache and then appends the
     // rows read since, which wait in `fresh_*`.
@@ -693,7 +696,8 @@ bool PleReader::hold_in_ram(const TableRam::Options& opt, std::string& err) {
     Impl& m = *impl_;
     if (m.ram_mode || !m.worker.joinable()) return true;
     TableRam::Options o = opt;
-    o.busy = [&m] { return m.reading.load(std::memory_order_relaxed); };
+    // a prompt's rows come first, and so does the rest of its reading: the filling's page faults hold up the driver's own calls
+    o.busy = [&m] { return m.reading.load(std::memory_order_relaxed) || now_us() - m.prompt_us.load(std::memory_order_relaxed) < PROMPT_QUIET_US; };
     return m.ram.start(m.path, m.table_offset, m.n_rows * (uint64_t) m.row_bytes, o, err);
 }
 
@@ -816,6 +820,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     // the rows of the table's part in RAM first, outside the lock; `left` are the others
     const uint32_t rb = m.row_bytes;
     SmallPod<uint32_t, 256> left;
+    if (n >= PROMPT_ROWS) m.prompt_us.store(now_us(), std::memory_order_relaxed);
     const bool some = m.ram.held() > 0;
     if (some) {
         constexpr size_t AHEAD = 24;      // rows between a prefetch and its copy
