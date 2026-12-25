@@ -198,7 +198,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 
 ## Drafting
 
-Unless `relaxed-drafting`, `route-tail-skip` or `route-prior` is on, output is exactly plain decoding's.
+Unless `relaxed-drafting`, `route-tail-skip`, `route-prior` or `lptune` is on, output is exactly plain decoding's.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |

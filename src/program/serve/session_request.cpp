@@ -241,13 +241,6 @@ bool SessionRequest::release_room() {
 bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
     const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
     if (!r.ok()) { runtime_.err = r.message; return false; }
-    // a same-reply continuation rebuilds from a clean checkpoint: replay the edit at the reply boundary before the
-    // reply's tokens are read again
-    if (req_reply > 0 && runtime_.o.lptune && !runtime_.bs.empty() &&
-        runtime_.bs[(size_t) rt_.active_slot()].lptune_edited) {
-        const basalt::model::Result rr = rt_.session().replay_lptune((int64_t) c.ids.size());
-        if (!rr.ok()) { runtime_.err = rr.message; return false; }
-    }
     return true;
 }
 

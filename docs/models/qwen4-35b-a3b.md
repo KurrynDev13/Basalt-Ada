@@ -147,8 +147,8 @@ bin/basalt serve PACK --lptune --lptune-file lptune.safetensors --lptune-strengt
 - `--lptune-file FILE` sets the adapter path; without it the engine looks for `lptune.safetensors` beside the pack.
 - `--lptune-strength F` sets the edit strength, default 1; 0 bypasses the edit.
 
-Constraints: serve mode, one GPU, batch forced to 1, conversation caches off, only prefill
-checkpoints reused. The adapter is [LPTune-Qwen4-35b-Efficient](https://huggingface.co/latentport/LPTune-Qwen4-35b-Efficient)
+Constraints: serve mode, one GPU, batch 1 (an explicit larger `--max-running` is refused at start),
+conversation caches off, only prefill checkpoints reused. The adapter is [LPTune-Qwen4-35b-Efficient](https://huggingface.co/latentport/LPTune-Qwen4-35b-Efficient)
 from [LatentPort/latentport](https://github.com/LatentPort/latentport) (Apache-2.0), trained for
 this model's geometry (40 layers, 30 GDN, 16/32 heads, state 128, 256 experts); any other
 `qwen4exp` shape is refused at start.
