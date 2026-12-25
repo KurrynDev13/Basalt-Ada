@@ -526,8 +526,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += 2 * k.dflash2_book;
     }
     // the LPTune adapter the start uploads once (load_lptune), counted so the cache sizing sees it
-    if (o.lptune && o.lptune_strength > 0.f)
+    if (o.lptune && o.lptune_strength > 0.f) {
+        if (g.n_layers != 40 || g.n_embd != 2048 || g.qsa_interval != 4 || g.ssm_v_heads != 32 || g.ssm_k_heads != 16 ||
+            g.ssm_state_size != 128 || g.n_expert != 256 || g.n_gdn_layers() != 30 || n_cards != 1 || peer || split) {
+            p.reason = "LPTune requires Qwen4-35B-A3B on a single GPU";
+            return;
+        }
         c.weights += core::cuda_malloc_bytes((uint64_t) 30 * 32 * 128 * (128 + 1) * sizeof(float));
+    }
     c.workspace += core::cuda_malloc_bytes((uint64_t) n_vocab * 4);   // the logits
     // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor
     const core::ModelGeometry* draft_ptr = k.has_mtp ? &k.draft : nullptr;
