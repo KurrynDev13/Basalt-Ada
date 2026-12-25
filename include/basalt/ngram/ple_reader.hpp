@@ -17,6 +17,7 @@
 // Each set evicts its least recently used row. Capacity rounds down to a multiple of eight. Zero disables it.
 #pragma once
 
+#include "basalt/ngram/table_ram.hpp"
 #include "basalt/platform/direct_file.hpp"
 
 #include <cstdint>
@@ -31,6 +32,7 @@ inline constexpr uint32_t PAGE = 4096;
 struct ReaderStats {
     uint64_t requests = 0;        ///< rows asked for
     uint64_t cache_hits = 0;      ///< rows served from the row cache
+    uint64_t ram_rows = 0;        ///< rows served from the part of the table in RAM (`hold_in_ram`)
     uint64_t dedup_rows = 0;      ///< rows that shared a page already being read in the same ticket
     uint64_t reads = 0;           ///< SSD read requests issued
     uint64_t bytes = 0;           ///< bytes read from the SSD
@@ -69,6 +71,11 @@ public:
     /// loaded into the cache on a thread of their own, and those read from now on are appended to it (row_file.hpp). False when
     /// the file cannot be used: the reader works on without it.
     bool set_row_file(const std::string& path, std::string& err);
+    /// Holds as much of the table in free RAM as there is room for (table_ram.hpp); rows it has never reach the SSD (call after
+    /// `open`; direct mode only). False when it cannot start: every row comes from the SSD then.
+    bool hold_in_ram(const TableRam::Options& opt, std::string& err);
+    /// Bytes of the table in memory now.
+    uint64_t held_in_ram() const;
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;

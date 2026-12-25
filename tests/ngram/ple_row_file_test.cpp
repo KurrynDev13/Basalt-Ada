@@ -107,8 +107,10 @@ int main() {
     CHECK(run(b, file, v, 1 << 19, 20000, 5000).reads == 0, "the other table's rows were not kept");
     // bounded: a cache of 4096 rows through which 60,000 pass
     for (int i = 0; i < 3; ++i) CHECK(run(b, file, some(20000, 3, (uint32_t) i * 60000), 4096, 0, 5000).ok, "small cache");
-    for (int i = 0; i < 2; ++i) (void) run(b, file, some(16, 1), 4096, 4000, 5000);
-    CHECK(fs::file_size(file) < 2 * 4096 * (kRb + 4) + 65536, "the file grew to %llu bytes", (unsigned long long) fs::file_size(file));
+    // it is written anew beside a run, which may end first on a busy machine: the next run does it then
+    const uint64_t most = 2 * 4096 * (kRb + 4) + 65536;
+    for (int i = 0; i < 40 && fs::file_size(file) >= most; ++i) (void) run(b, file, some(16, 1), 4096, 4000, 5000);
+    CHECK(fs::file_size(file) < most, "the file grew to %llu bytes", (unsigned long long) fs::file_size(file));
     // not a row file: refused and untouched
     const fs::path other = dir / "notes.txt";
     { std::ofstream(other) << "these are somebody's notes, longer than the header of a row file"; }

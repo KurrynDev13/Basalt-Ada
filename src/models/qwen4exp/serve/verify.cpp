@@ -394,6 +394,7 @@ int Engine::capture_windows() {
                           "%.2f GiB kept)", (double) sweep.released_bytes / 1073741824.0,
                           (unsigned long long) sweep.released_regions, (double) sweep.kept_bytes / 1073741824.0);
     }
+    ple_table.hold_in_ram(o.ple_table_ram < 0 ? ~0ull : (uint64_t) o.ple_table_ram << 20);
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
     std::printf("INFO %s\n", basalt::program::spill_words(tier_spill).c_str());   // experts only the file holds
     basalt::core::LoadProgress::complete();   // the weights bar ends before the engine says ready

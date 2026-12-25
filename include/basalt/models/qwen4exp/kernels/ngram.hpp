@@ -230,6 +230,9 @@ public:
 
     /// Starts the SSD keep-alive window again from now (see PleReader::rearm_keepalive).
     void rearm_keepalive();
+    /// Direct mode: holds up to `limit` bytes of the table in the machine's free RAM (PleReader::hold_in_ram), from now on:
+    /// called once the engine's own memory is taken.
+    void hold_in_ram(uint64_t limit);
 
     /// Maps the ORIGINAL second GGUF shard read-only.  The tensor's data does NOT start at file offset 0:
     /// the manifest's `shard2_tensor.offset` is relative to the GGUF's DATA SECTION, and the header before it

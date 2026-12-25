@@ -58,6 +58,9 @@ ple-io.doc = {type = "`direct`, `ram`", default = "`direct`", text = "Qwen4-35B-
 ple-row-cache.flag = {value = "N", type = "i64", default = 4194304, models = ["qwen4exp"]}
 ple-row-cache.help = "bounded cache of fetched rows, 90 B each (default {default}; 0 = off)"
 ple-row-cache.doc = {type = "rows", default = "4194304 (`0` = off)", text = "Qwen4-35B-A3B and Flash-Next. Bounded cache of fetched n-gram rows, 90 bytes each, which takes its memory as it fills."}
+ple-table-ram.flag = {value = "MIB", type = "i64", default = -1, models = ["qwen4exp"]}
+ple-table-ram.help = "with --ple-io direct: hold up to MIB of the n-gram table in free RAM (default -1:\nas much as there is room for; 0 = none). It is given back when other programs\nneed the RAM"
+ple-table-ram.doc = {type = "MiB", default = "-1 (as much as there is room for)", text = "Qwen4-35B-A3B and Flash-Next, with `ple-io` `direct`. While serving, the RAM no program uses holds a part of the n-gram table (26.8 GiB on Flash-Next), so that share of a new prompt's rows needs no SSD read. It is read in the background, leaves the RAM reserve and 2 GiB (at least 4 GiB) free, and is given back as soon as other programs need it. `0`: none."}
 ple-row-file.flag = {value = "PATH", type = "string", models = ["qwen4exp"], by_hand = true}
 ple-row-file.help = "keep the fetched rows in this file across restarts (default off)"
 ple-row-file.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B and Flash-Next. Keeps the fetched n-gram rows in this file across restarts, at most one and a half times `ple-row-cache`. A prompt read for the first time then finds its common rows without the SSD. The file tells which word pairs and triples were read: whoever can read it can test for one."}

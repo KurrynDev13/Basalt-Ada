@@ -9,6 +9,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -771,6 +772,16 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 void PleTable::rearm_keepalive() { impl_->reader.rearm_keepalive(); }
+
+void PleTable::hold_in_ram(uint64_t limit) {
+    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open() || limit == 0) return;
+    basalt::ngram::TableRam::Options o;
+    o.limit = limit;
+    // the reserve is the engine's line (its RAM guard stops requests there): the table is long gone by then
+    o.keep_free = std::max<uint64_t>(basalt::platform::ram_reserve() + (2ull << 30), 4ull << 30);
+    std::string err;
+    if (!impl_->reader.hold_in_ram(o, err)) basalt::log::warn("basalt", "%s", err.c_str());
+}
 
 std::string PleTable::io_report() const {
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};

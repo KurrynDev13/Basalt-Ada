@@ -363,6 +363,16 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, rt_.src.resident_backed_top() -
                                                                          (rt_.xcache.full_slots() - rt_.xcache.slots())));
     }
+    // A read alone keeps to the slots with a RAM copy too while they hold a chunk of kBackedChunkFloor: a wider one costs
+    // less a token on the card, but every chunk then reads the other lent slots' experts from the SSD (90,000 tokens in
+    // chunks of 24,576: 12.2 s; of 15,104: 10.5 s).
+    if (!beside_ && rt_.o.prefill_auto_fit && rt_.stages.empty() && rt_.src.complement_ready() && !rt_.pf_parts.empty() &&
+        rt_.pf_parts[0].first >= 0) {
+        constexpr int64_t kBackedChunkFloor = 8192;
+        const int64_t backed = rt_.src.resident_backed_top() - (rt_.xcache.full_slots() - rt_.xcache.slots());
+        const auto fits = [&](int64_t t) { return rt_.part_slots(rt_.pf_parts[0], t) <= backed; };
+        if (cap > kBackedChunkFloor && fits(kBackedChunkFloor)) cap = std::min(cap, engine_local::biggest_chunk(cap, fits));
+    }
     if (loan_lim != std::numeric_limits<int64_t>::max() && !rt_.pf_parts.empty() && rt_.pf_parts[0].first >= 0) {
         // the loan must hold a chunk worth sharing the card: one under the floor streams a chunk's experts again for
         // fewer tokens than the slots' windows cost, so the part reads alone then, in the full ring, and they wait

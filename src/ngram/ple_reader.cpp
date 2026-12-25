@@ -246,6 +246,8 @@ struct PleReader::Impl {
     std::vector<platform::ReadRequest> batch_reqs;
     std::vector<size_t> batch_idx;
 
+    TableRam ram;                         // the part of the table in free RAM (`hold_in_ram`)
+
     // The row file (`set_row_file`): its thread, the only one that touches it, loads it into the cache and then appends the
     // rows read since, which wait in `fresh_*`.
     RowFile saved;
@@ -685,6 +687,14 @@ bool PleReader::set_row_file(const std::string& path, std::string& err) {
     return true;
 }
 
+bool PleReader::hold_in_ram(const TableRam::Options& opt, std::string& err) {
+    Impl& m = *impl_;
+    if (m.ram_mode || !m.worker.joinable()) return true;
+    return m.ram.start(m.path, m.table_offset, m.n_rows * (uint64_t) m.row_bytes, opt, err);
+}
+
+uint64_t PleReader::held_in_ram() const { return impl_->ram.held(); }
+
 bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err, uint32_t row_bytes) {
     close();
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
@@ -702,6 +712,7 @@ bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err,
 
 void PleReader::close() {
     Impl& m = *impl_;
+    m.ram.stop();
     if (m.worker.joinable()) {
         {
             std::lock_guard<std::mutex> lk(m.mu);
@@ -798,14 +809,29 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         uint8_t* dst;
     };
     SmallPod<Miss, 256> miss;
+    // the rows of the table's part in RAM first, outside the lock; `left` are the others
+    const uint32_t rb = m.row_bytes;
+    SmallPod<uint32_t, 256> left;
+    const bool some = m.ram.held() > 0;
+    if (some) {
+        constexpr size_t AHEAD = 24;      // rows between a prefetch and its copy
+        for (size_t i = 0; i < n; ++i) {
+            if (i + AHEAD < n) m.ram.prefetch((uint64_t) rows[i + AHEAD] * rb);
+            if (rows[i] >= m.n_rows || !m.ram.read((uint64_t) rows[i] * rb, rb, out_raw + i * rb)) left.push_back((uint32_t) i);
+        }
+    }
+    const size_t n_left = some ? left.size() : n;
+    if (n_left > 0) m.ram.in_use();
     std::unique_lock<std::mutex> lk(m.mu);
+    m.stats.ram_rows += n - n_left;
+    m.stats.requests += n - n_left;
     const uint32_t id = m.next_ticket++;
     if (m.next_ticket == 0) m.next_ticket = 1;
     const double now = now_us();
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
-    const uint32_t rb = m.row_bytes;
-    for (size_t i = 0; i < n; ++i) {
+    for (size_t k = 0; k < n_left; ++k) {
+        const size_t i = some ? left[k] : k;
         uint8_t* dst = out_raw + i * rb;
         ++m.stats.requests;
         if (rows[i] >= m.n_rows) {

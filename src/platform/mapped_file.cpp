@@ -48,14 +48,21 @@ std::optional<MappedFile> MappedFile::open_ro(const std::string& path, std::stri
         CloseHandle(h);
         return fail("cannot map");
     }
-    uint8_t* raw = (uint8_t*) MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    uint64_t from = 0, span = fsize;
+    if (opt.range_only) {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        from = opt.offset / si.dwAllocationGranularity * si.dwAllocationGranularity;
+        span = opt.offset + len - from;
+    }
+    uint8_t* raw = (uint8_t*) MapViewOfFile(mapping, FILE_MAP_READ, (DWORD) (from >> 32), (DWORD) from, (SIZE_T) (opt.range_only ? span : 0));
     CloseHandle(mapping);
     CloseHandle(h);
     if (raw == nullptr) return fail("cannot map");
     MappedFile m;
     m.region_ = raw;
-    m.region_bytes_ = fsize;
-    m.data_ = raw + opt.offset;
+    m.region_bytes_ = span;
+    m.data_ = raw + (opt.offset - from);
     m.size_ = len;
     m.file_size_ = fsize;
     return m;

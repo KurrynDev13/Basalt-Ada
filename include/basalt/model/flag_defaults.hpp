@@ -7,6 +7,7 @@
 namespace basalt::model::flag_default {
 inline constexpr const char* ple_io = "direct";
 inline constexpr int64_t ple_row_cache = 4194304;
+inline constexpr int64_t ple_table_ram = -1;
 inline constexpr int ple_inflight = 256;
 inline constexpr double ple_delay_us = 0.0;
 inline constexpr int64_t kv_resident = 0;
