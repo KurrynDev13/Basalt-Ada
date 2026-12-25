@@ -110,6 +110,29 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
 quantized) and a tree window's kept path.
 
+### Interleaved FFN streaming
+
+When the mapped spill is bigger than one FFN, the mapped set is not a lexicographic prefix of layer matrices (which cuts
+a layer's FFN in half) but the whole FFN (`ffn_gate`, `ffn_up`, `ffn_down`) of M layers spread over the layers: the first
+streamed layer is at least layer 8, the DFlash tap layers {1, 13, 25, 37, 49} are never streamed, and the streamed layers
+stay at least 4 apart. One contiguous staging buffer of one whole FFN is paid out of the start's `need` before the
+placement, so the planner maps one more whole FFN to pay for it and the KV pool's budget is untouched. In a decode window
+the copy of the first streamed FFN is launched at the entry of the layers (layer 0) and the next one right after the
+previous streamed layer's `down` product, each on a copy stream with two events (`copy_done`, `compute_done`); the
+compute stream waits for the copy only at the consumer, right before the streamed layer's gate/up, so the copy runs behind
+the resident layers in between. The layer reads the staged bytes through stack copies of `Mat` (the layer's weights are
+never mutated). The leftover cache caches a layer's whole FFN or none of it, and the vision workspace follows the same
+whole-FFN rule, so a cached or resident FFN is never left split. The prompt path reads a streamed FFN straight from its
+mapped pointer: the prefill is compute-bound and only the decode path streams. A window with a streamed FFN runs direct
+(no CUDA graph): a captured graph replay serializes the copy with the compute, so the streamed shapes take the direct
+path and every other shape keeps its captured graph unchanged.
+
+The policy fires only when the spill past the embedding is bigger than the staging buffer, the projections rather than
+the vision workspace are what grew it, and the streamed layers can be spread at least 4 apart; otherwise the placement
+stays lexicographic and nothing is paid. The `FFN stream` and `FFN stream stage` engine lines report M, the streamed
+layers, the staging bytes and the mapped total. `--resident-budget-gib` sets the mapped weight budget; a larger context,
+vision or drafting can increase the spill.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
