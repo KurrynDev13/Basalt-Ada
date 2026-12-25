@@ -38,7 +38,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     // chunk's rows, states and caches go as they would one chunk after the other
     const int R = prompt_->chunk_rows();
     // (a window-sized tail uses the window kernels; after slices, any rest that a read leaves to them)
-    const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), prompt_->sliced() ? chunk_from() : kRows);
+    const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), prompt_->sliced() ? tail_from() : kRows);
     rows = std::min(rows, S * R);
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
@@ -125,11 +125,17 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// The rows from which a read runs as a chunk rather than windows: with experts off the card a chunk first copies them in,
+// which pays only for a longer read. The tensor pair keeps the limit of a last piece.
 int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
+    constexpr int kCopiedFrom = 512;
+    return m_.experts_off() && !m_.tp2() ? kCopiedFrom : tail_from();
+}
+
+// The same for the last piece of a longer read: it joins a pass that copies the experts anyway.
+int Session::tail_from() const {
+    constexpr int kTailFrom = 320;
+    return m_.experts_off() ? kTailFrom : 2 * kRows;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
@@ -170,7 +176,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     bool windows = false;
     // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
     const int last = r.n_tokens % PromptPath::kMaxChunk;
-    prompt_->ride(r.n_tokens > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0);
+    prompt_->ride(r.n_tokens > last && last > tail_from() && last <= PromptPath::kTailRides ? last : 0);
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
@@ -179,7 +185,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int left = r.n_tokens - t0;
         // Keep a short final read on the same window kernels as a single-chunk pass.
         const int tail = left % PromptPath::kMaxChunk;
-        const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
+        const int bulk = left > tail && tail <= tail_from() ? left - tail : left;
         // the short last piece rides in the last pass, so it is not spread as a chunk of its own
         const int rem = bulk % PromptPath::kMaxChunk;
         const int ride = bulk > rem && rem > 0 && rem <= prompt_->tail_ride() ? rem : 0;
