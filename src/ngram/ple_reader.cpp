@@ -247,6 +247,7 @@ struct PleReader::Impl {
     std::vector<size_t> batch_idx;
 
     TableRam ram;                         // the part of the table in free RAM (`hold_in_ram`)
+    std::atomic<bool> reading{false};     // requested pages are queued or in flight: the filling of `ram` waits
 
     // The row file (`set_row_file`): its thread, the only one that touches it, loads it into the cache and then appends the
     // rows read since, which wait in `fresh_*`.
@@ -541,6 +542,7 @@ struct PleReader::Impl {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             // Idle: wait for work. While rows are being asked for, the wait ends in time for a keep-alive read.
+            if (queue.empty() && !busy()) reading.store(false, std::memory_order_relaxed);
             while (!(stop || !queue.empty() || busy())) {
                 const double now = now_us();
                 const double due = keepalive_due(now);
@@ -690,7 +692,9 @@ bool PleReader::set_row_file(const std::string& path, std::string& err) {
 bool PleReader::hold_in_ram(const TableRam::Options& opt, std::string& err) {
     Impl& m = *impl_;
     if (m.ram_mode || !m.worker.joinable()) return true;
-    return m.ram.start(m.path, m.table_offset, m.n_rows * (uint64_t) m.row_bytes, opt, err);
+    TableRam::Options o = opt;
+    o.busy = [&m] { return m.reading.load(std::memory_order_relaxed); };
+    return m.ram.start(m.path, m.table_offset, m.n_rows * (uint64_t) m.row_bytes, o, err);
 }
 
 uint64_t PleReader::held_in_ram() const { return impl_->ram.held(); }
@@ -821,7 +825,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         }
     }
     const size_t n_left = some ? left.size() : n;
-    if (n_left > 0) m.ram.in_use();
     std::unique_lock<std::mutex> lk(m.mu);
     m.stats.ram_rows += n - n_left;
     m.stats.requests += n - n_left;
@@ -924,6 +927,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             }
         }
         const bool any = !failed && n_batch > 0;
+        if (any) m.reading.store(true, std::memory_order_relaxed);
         if (failed) m.signal_done();
         lk.unlock();
         if (any) {

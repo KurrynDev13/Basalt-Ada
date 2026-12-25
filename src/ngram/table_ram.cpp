@@ -18,10 +18,9 @@ namespace basalt::ngram {
 
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr uint64_t STEP = 4ull << 20;       // read and touched at a time: what a request for rows waits behind at most
+constexpr uint64_t STEP = 2ull << 20;       // read and touched at a time: what a request for rows waits behind at most
 constexpr uint64_t PAGE_BYTES = 4096;
-constexpr int GIVE_WAY_MS = 20;             // rows were asked for this recently: one step, then a pause
-constexpr int PAUSE_MS = 40;
+constexpr int WRITING_MS = 100, WRITING_PAUSE_MS = 20;   // rows were asked for this recently (a reply is being written): a pause after each step
 int64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count(); }
 }  // namespace
 
@@ -34,7 +33,6 @@ struct TableRam::Impl {
     std::mutex mu;
     std::condition_variable cv;
     bool stop = false;                      // under `mu`
-    std::atomic<int64_t> asked_ms{0};
     int64_t again_at = 0;
     bool told = false;
 
@@ -96,8 +94,6 @@ void TableRam::prefetch(uint64_t at) const {
     if (const uint8_t* p = pieces_[s].data.load(std::memory_order_relaxed)) platform::prefetch(p + at % PIECE);
 }
 
-void TableRam::in_use() { impl_->asked_ms.store(now_ms(), std::memory_order_relaxed); }
-
 void TableRam::drop(uint64_t s) {
     Piece& p = pieces_[s];
     if ((p.state.fetch_and(~READY, std::memory_order_acq_rel) & READY) != 0) held_.fetch_sub(PIECE, std::memory_order_relaxed);
@@ -117,12 +113,19 @@ bool TableRam::fill(uint64_t s) {
     if (!m.views[s]) return false;
     const uint8_t* d = m.views[s]->data();
     unsigned sum = 0;
+    int64_t asked = -WRITING_MS;            // when rows were last being read
     for (uint64_t at = 0; at < mo.bytes; at += STEP) {
         const uint64_t n = std::min(STEP, mo.bytes - at);
+        while (m.opt.busy && m.opt.busy()) {
+            asked = now_ms();
+            if (!m.nap(1)) {
+                m.views[s].reset();
+                return false;
+            }
+        }
         platform::advise_willneed(d + at, n);
         for (uint64_t b = 0; b < n; b += PAGE_BYTES) sum += *(const volatile uint8_t*) (d + at + b);
-        const bool busy = now_ms() - m.asked_ms.load(std::memory_order_relaxed) < GIVE_WAY_MS;
-        if (!m.nap(busy ? PAUSE_MS : 0) || m.available() < m.opt.keep_free) {
+        if (!m.nap(now_ms() - asked < WRITING_MS ? WRITING_PAUSE_MS : 0) || m.available() < m.opt.keep_free) {
             m.views[s].reset();
             return false;
         }

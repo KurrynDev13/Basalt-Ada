@@ -27,6 +27,7 @@ public:
         uint64_t limit = ~0ull;                   ///< the most bytes of the table to hold
         uint64_t keep_free = 0;                   ///< available RAM under which pieces are given back
         std::function<uint64_t()> available;      ///< the RAM a new piece can come from (a test's; the system's when empty)
+        std::function<bool()> busy;               ///< whether requested rows are being read: the filling waits for them
         int poll_ms = 100;                        ///< how often it looks
         int again_ms = 15000;                     ///< after giving pieces back it takes none for this long
     };
@@ -49,8 +50,6 @@ public:
     }
     /// Starts the cache line of `at` on its way to the CPU, when it is in memory.
     void prefetch(uint64_t at) const;
-    /// Rows are being asked for: the filling gives way for a moment.
-    void in_use();
     /// Bytes of the table in memory now.
     uint64_t held() const { return held_.load(std::memory_order_relaxed); }
 
