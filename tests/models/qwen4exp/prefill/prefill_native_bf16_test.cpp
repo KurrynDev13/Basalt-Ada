@@ -79,7 +79,7 @@ int main() {
     run(0, T, N, N + 4, 0, 0, 5);
     run(3, 1, N, N, 0, 0, 1);
     run(3, 5, N, N, 1, 0, 2);
-    // sm_89's cuBLASLt product takes a buffer on 16 bytes only, as the engine's is
+    // the cuBLASLt product takes a buffer on 16 bytes only, as the engine's is
     run(3, 5, N, N, 0, BASALT_CUDA_CC < 90 ? 4 : 1, 5);
     run(0, T, N - 1, N + 1, 0, 0, 4);
     check(cudaFree(dx));

@@ -226,7 +226,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
                 hash = (hash ^ word) * 1099511628211ULL;
             }
         }
-#if BASALT_CUDA_CC >= 90   // recorded on newer cards; the exact sums above cover sm_89
+#if BASALT_CUDA_CC >= 90   // the other kernels round differently; the exact sums above cover them
         std::snprintf(what, sizeof what, "%s [%d x %d]: frozen single-column output", tn, n_out, n_in);
         check(hash == frozen, what);
 #else
@@ -537,7 +537,7 @@ void mmq_case(int rows, int cols, int T, bool bench) {
     // fp32 accumulation once per 128-value K step of the GEMM: cols / 128 roundings of at most 2^-24 of the running sum
     double tol = (cols / 128 + 1) * std::ldexp(1.0, -23);
 #if BASALT_CUDA_CC < 90
-    tol = 1e-4;   // sm_89's E4M3 tensor cores drop low bits of every sum (4.9e-5 seen)
+    tol = 1e-4;   // the FP8 tensor cores drop low bits of every sum there
 #endif
     std::snprintf(what, sizeof what, "mmq MXFP8 [%d x %d] x %d rows vs exact sums over its planes (worst %.2e, bound %.1e)",
                   rows, cols, T, worst, tol);

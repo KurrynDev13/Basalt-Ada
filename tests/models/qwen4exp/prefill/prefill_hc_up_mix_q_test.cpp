@@ -196,7 +196,7 @@ void check_case(bool f8, int64_t T, bool bench) {
                 max_abs, max_rel, ref_max);
     double tol = 1e-4;
 #if BASALT_CUDA_CC < 90
-    if (f8) tol = 2e-3;   // sm_89's E4M3 tensor cores drop low bits of every sum (max abs 4.0e-3 at |ref| 3.5)
+    if (f8) tol = 2e-3;   // the FP8 tensor cores drop low bits of every sum there
 #endif
     expect(max_abs < tol * std::max(1.0, ref_max), std::string(name) + ": mix within " + std::to_string(tol) + " of the double reference");
     // chunk width and place do not change a token's bits: rows [T/3, T/3 + 77) run as a chunk of their own

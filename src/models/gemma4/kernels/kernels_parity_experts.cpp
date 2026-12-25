@@ -258,7 +258,7 @@ void experts_mxfp8_checks(std::mt19937& rng) {
         }
         expect(eh < 2e-3, "mxfp8 experts, prompt gate/up GELU vs double on its E4M3 rows (fp16 H)", eh);
 #if BASALT_CUDA_CC < 90
-        const double down_tol = 1e-3;   // sm_89's E4M3 tensor cores drop low bits of every sum (3.4e-4 seen)
+        const double down_tol = 1e-3;   // the FP8 tensor cores drop low bits of every sum there
 #else
         const double down_tol = 2e-5;
 #endif
