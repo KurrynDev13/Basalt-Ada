@@ -207,6 +207,7 @@ std::optional<int> finish_flags(Options& o) {
         o.conversation_cache_mib = 0;
         o.conversation_cache_disk_mib = 0;
         o.conversation_cache_dir.clear();
+        if (o.lptune_strength > 0) o.lossy.push_back({"--lptune", "the learned edit changes the recurrent state the response continues from"});
     }
     if (!o.ablate_file.empty()) {
         uint64_t bytes = 0;

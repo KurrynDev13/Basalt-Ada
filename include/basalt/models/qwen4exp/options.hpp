@@ -8,10 +8,6 @@
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
-    bool lptune = false;
-    std::string lptune_file;
-    float lptune_strength = 1.0f;
-    bool lptune_strength_given = false;
     /// The forms the pack's weights are in, from its sections and its tensors' types (engine_run): the prompt path's
     /// readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)

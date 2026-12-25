@@ -300,7 +300,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             }
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-        cp_commit();   // the Ada TM path stages with cp.async as the other paths do
+        cp_commit();   // every issue_next call commits one group, even one that issues no copies, so the drain waits stay correct
 #else
         if constexpr (!TM) cp_commit();
 #endif

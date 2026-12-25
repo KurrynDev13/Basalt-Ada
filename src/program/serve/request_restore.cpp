@@ -229,7 +229,9 @@ Flow Request::restore() {
     slot_tokens = from.tokens;
     slot_ck = from.at;
     slot_chain = from.chain;
-    parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+    // under prefill-only caching a parked slot image may carry an edited live tail: never reuse it as a new prompt's state
+    parked = runtime_.o.prefill_only_cache ? basalt::core::ConversationCache::Match{}
+                                           : runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
