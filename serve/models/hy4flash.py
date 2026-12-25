@@ -21,12 +21,10 @@ MARK0 = 0xF2100                         # the marks of the dialect's own tokens 
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
 
-def suffix_of(source: str) -> str:
-    """The token suffix a template names (its HYTK variable)."""
-    m = SUFFIX.search(source)
-    if m is None:
-        raise ValueError("this chat template has no HYTK token suffix: not a Hy4-flash template")
-    return m.group(2)
+def suffix_of(source: str | None) -> str:
+    """The token suffix a template names (its HYTK variable); the official one when it names none."""
+    m = SUFFIX.search(source) if source else None
+    return m.group(2) if m else OFFICIAL_SUFFIX
 
 
 class Tags:
@@ -338,8 +336,12 @@ class Hy4Flash(Dialect):
         return out
 
     def template(self, source):
-        self.tags = Tags(suffix_of(source))
-        self._tokens()
+        # a template that names HYTK says which tokens the model writes; one that writes them as literals keeps the
+        # suffix the pack's template named
+        found = SUFFIX.search(source)
+        if found is not None:
+            self.tags = Tags(found.group(2))
+            self._tokens()
         return frontend.ChatTemplate(source)
 
     def parser(self, thinking, tools, stream_tools=True):

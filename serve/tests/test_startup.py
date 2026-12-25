@@ -267,6 +267,21 @@ class BackgroundChecks(unittest.TestCase):
             with self.assertRaisesRegex(server.ModelError, r"gone\.jinja"):
                 server.build_model(a, cfg, None, False, set())
 
+    def test_a_chat_template_file_without_the_pack_markers_stays_with_the_pack(self):
+        # a Hy4-flash pack names the tokens its model writes in its template; a file that writes them as literals
+        # renders with them and the reply is still read with the pack's own
+        pack = '{%- set HYTK = ":pack" -%}{{ messages | length }}'
+        cfg = {"tokenizer": {"chat_template.jinja": pack.encode()}, "arch": "hy4flash", "model_name": "My model"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()):
+            path = Path(d) / "custom.jinja"
+            path.write_text("{% for m in messages %}<|x|>{{ m.content }}{% endfor %}", encoding="utf-8")
+            a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
+                       gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0,
+                       chat_template_file=str(path))
+            svc = server.build_model(a, cfg, None, False, set())
+            self.assertEqual(svc.template.source, "{% for m in messages %}<|x|>{{ m.content }}{% endfor %}")
+            self.assertEqual(svc.dialect.tags.suffix, ":pack")
+
     def a(self, **kw):
         base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
                     config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False,
