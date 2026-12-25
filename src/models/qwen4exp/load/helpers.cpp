@@ -104,6 +104,15 @@ int adapt_swaps_for_gbps(double gbps, int base, int floor) {
     return std::max(floor, (int) std::lround((double) base * gbps / 50.0));
 }
 
+// The CPU's share of a prompt's streamed experts, for a pool of `workers` and a link measured at `gbps`: the pool and the link
+// finish together.  Fifteen AVX-512 workers (a 16-core Ryzen 9 7950X, DDR5) read them best at 0.65 beside a PCIe 4.0 x16 card, seven at
+// 0.5 and five at 0.45; an AVX2 worker does about 0.6 of one's work.  The link counts by its class and the share goes in steps of
+// 0.05, so a machine's prompts are read the same way in every run.
+double prefill_cpu_share_for(int workers, bool avx512, double gbps) {
+    const double pool = std::max(workers, 1) * (avx512 ? 1.0 : 0.6), link = gbps <= 0.0 || gbps >= 18.0 ? 6.5 : gbps >= 9.0 ? 3.25 : 1.6;
+    return std::clamp(std::round(pool / (pool + link) * 20.0) / 20.0, 0.2, 0.65);
+}
+
 // The chunk size from which one card streams every expert, for a link measured at `gbps`.  Streaming them all costs
 // one pass of the non-resident experts over the link and leaves the CPU pool idle; a routed chunk moves only the
 // share the pool does not take, and the pool's time grows with the chunk.  The crossover therefore moves up as the

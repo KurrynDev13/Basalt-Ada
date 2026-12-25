@@ -190,7 +190,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prefill` | entry or engine | `auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens | `auto` | Flash-Next only. Prompt chunk size. |
-| `prefill-cpu-share` | entry or engine | 0 to 1 | 0.65 | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
+| `prefill-cpu-share` | entry or engine | 0 to 1 | from the CPU's cores and the PCIe link, at most 0.65 | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. The same in every run on a machine, so its output is too. |
 | `short-read` | entry or engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
 | `no-prompt-skip` | entry or engine | switch | off | DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |
 

@@ -117,8 +117,8 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         basalt::log::error("basalt generate", "invalid sampling or resource parameter");
         return 2;
     }
-    if (!(o.prefill_cpu_share >= 0.0 && o.prefill_cpu_share <= 1.0)) {
-        basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1");
+    if (!(o.prefill_cpu_share >= 0.0 && o.prefill_cpu_share <= 1.0) && o.prefill_cpu_share != -1.0) {
+        basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1 (-1: from the CPU's cores)");
         return 2;
     }
     if (o.peer_exclusive && (o.peer_device < 1 || !o.resident_cpu_experts || !o.serve)) {

@@ -565,6 +565,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
     }
+    if (o.prefill_cpu_share < 0.0) {
+        const int workers = basalt::kernels::cpu::start_pool_workers(o.pool_workers, o.pool_affinity_given, o.pool_affinity).workers;
+        o.prefill_cpu_share = prefill_cpu_share_for(workers, basalt::kernels::cpu::cpu_avx512_ok(), main_link_gbps);
+        basalt::log::info("basalt generate", "the CPU computes %.2f of a prompt's streamed experts (%d workers)", o.prefill_cpu_share, workers);
+    }
     // a server on one card: the adaptive round's swaps follow the probed link (their copies share it with the windows)
     if (o.serve && !o.adapt_swaps_given && !(o.peer_device >= 1 || split_mode || tensor_mode) && main_link_gbps > 0.0) {
         const int swaps = adapt_swaps_for_gbps(main_link_gbps, o.adapt_swaps, 8);

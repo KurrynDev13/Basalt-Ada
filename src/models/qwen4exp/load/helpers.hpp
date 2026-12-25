@@ -46,6 +46,7 @@ bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json
 int argmax(const std::vector<float>& v);
 double pcie_frac_for_gbps(double gbps, double base);
 int adapt_swaps_for_gbps(double gbps, int base, int floor);
+double prefill_cpu_share_for(int workers, bool avx512, double gbps);
 int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap);
 double link_gbps(bool reproducible, std::string* how = nullptr);
 

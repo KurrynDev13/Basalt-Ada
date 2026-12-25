@@ -410,9 +410,9 @@ adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode 
 adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp"]}
 adapt-decay.help = "factor the routing counts are multiplied by after each round (default\n0.85 on a server with or without the peer tier, 0.7 with the layers\nsplit over GPUs and outside --serve); lower forgets sooner"
 adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
-prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.65, models = ["qwen4exp"]}
-prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.65; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
-prefill-cpu-share.doc = {type = "0 to 1", default = "0.65", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
+prefill-cpu-share.flag = {value = "F", type = "f64", default = -1.0, models = ["qwen4exp"]}
+prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default:\nfrom the CPU's cores and the PCIe link, 0.65 at most; 0 = the GPU streams\nthem all).  The same in every run on a machine, so its output is too"
+prefill-cpu-share.doc = {type = "0 to 1", default = "from the CPU's cores and the PCIe link, at most 0.65", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. The same in every run on a machine, so its output is too."}
 adapt-swaps.flag = {value = "N", type = "int", default = 96, models = ["qwen4exp"]}
 adapt-swaps.help = "most experts a round swaps into the main GPU (default {default}; 0 = off). On a\nserver without a layer split, a round after one that found twice as many\nmisses swaps four times as many, and the RAM copy keeps 4 N free places"
 adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}
