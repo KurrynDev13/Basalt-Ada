@@ -437,6 +437,41 @@ int main() {
                       "an Inf in the decoded matrix");
     }
 
+    // ---- an adapter that overflows float32 is refused instead of requantized into garbage: a scale outside the
+    // float range, and rows whose accumulated values exceed it.
+    {
+        std::string e2;
+        float s = 0;
+        check(li::merge_scale_ok(4, 8.0, s, e2) && s == 2.0f, "a normal scale passes");
+        expect_refuse(!li::merge_scale_ok(1, 1e39, s, e2), e2, "does not fit in float32",
+                      "an alpha whose ratio overflows the float cast");
+        check(li::merge_scale_ok(1, 3.0e38, s, e2) && std::isfinite(s), "a huge but representable scale passes");
+
+        // merge_rows marks overflowed rows instead of writing garbage codes: NaN scales leave those rows untouched.
+        const int64_t in = 4, out = 2, rank = 1;
+        std::vector<uint8_t> base_codes;
+        std::vector<float> base_scales;
+        fx::synth_projection(in, out, 4242, base_codes, base_scales);
+        const std::vector<float> a((size_t) rank * (size_t) in, 1.0f);   // fully allocated: every column reads all of A
+        std::vector<float> b((size_t) out * (size_t) rank, 0.5f);
+        b[(size_t) 0] = 3.0e38f;   // row 0 overflows against any scale >= ~1; row 1 stays finite
+
+        std::vector<uint8_t> merged_codes(base_codes);
+        std::vector<float> merged_scales = base_scales;
+        li::merge_rows(in, out, rank, 2.0f, a.data(), b.data(), li::Perm::None, 0, 0, 0, 0, nullptr,
+                       merged_codes.data(), merged_scales.data());
+
+        check(std::isnan(merged_scales[(size_t) 0]), "an overflowed row is marked with a NaN scale");
+        bool row0_untouched = true;
+        for (int64_t c = 0; c < in; ++c)
+            if (merged_codes[(size_t) c] != base_codes[(size_t) c]) row0_untouched = false;
+        check(row0_untouched, "the marked row's codes stay exactly as they were");
+        check(std::isfinite(merged_scales[(size_t) 1]), "a finite row merges normally alongside it");
+
+        expect_refuse(!li::rows_finite_ok("blk.1.attn_q.weight", merged_scales, e2), e2, "overflows float32",
+                      "the pre-copy-back scan refuses a marked merge by tensor name");
+    }
+
     // ---- the stored order against the model's geometry.
     {
         const li::ModuleRule* qkv = nullptr;

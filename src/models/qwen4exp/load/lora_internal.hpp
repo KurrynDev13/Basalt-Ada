@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -474,6 +475,33 @@ inline bool finite_ok(const std::string& canon, const float* v, size_t n, std::s
     return true;
 }
 
+// The delta accumulates in float32, so the scale itself must fit: alpha/rank outside the float range casts to Inf and
+// every nonzero product becomes garbage even though each input was valid on its own (a huge lora_alpha; BF16 values
+// reach ~3.4e38 and overflow against anything large). Refused before merging, not requantized silently.
+inline bool merge_scale_ok(int64_t rank, double alpha, float& scale_out, std::string& err) {
+    const float s = (float)(alpha / (double) rank);
+    if (!std::isfinite(s)) {
+        err = "the scale alpha/rank (" + num_to_words(alpha) + " / " + std::to_string(rank) +
+              ") does not fit in float32";
+        return false;
+    }
+    scale_out = s;
+    return true;
+}
+
+// Every merged row's scale must be finite before anything goes back to the device: merge_rows marks a row whose
+// accumulated values overflowed with a NaN scale (a per-element check, because Inf columns cancelling can leave amax
+// finite), so one non-finite scale means the adapter overflows float32 somewhere.
+inline bool rows_finite_ok(const std::string& canon, const std::vector<float>& scales, std::string& err) {
+    for (size_t j = 0; j < scales.size(); ++j) {
+        if (!std::isfinite(scales[j])) {
+            err = canon + ": its merged rows are not finite; the adapter overflows float32";
+            return false;
+        }
+    }
+    return true;
+}
+
 // Validate the adapter file without a device, before the model loads: read it, parse its header, resolve rank/alpha,
 // collect the pairs and check their dtype, so a wrong path, an unsupported mode or pattern, a non-adapter tensor or
 // a wrong dtype is refused while aborting is still cheap. The deferred merge repeats every check on the bytes it
@@ -591,6 +619,14 @@ inline void merge_rows(int64_t in, int64_t out, int64_t rank, float lora_scale, 
                     for (int64_t c = 0; c < in; ++c) w[c] += scaled * arow[(*col_src)[c]];
                 }
             }
+            // A delta can overflow even though both inputs were finite (BF16 reaches ~3.4e38): mark such a row and
+            // leave its codes alone. The check is per element because Inf columns cancelling out can leave amax finite.
+            bool row_overflows = false;
+            for (int64_t c = 0; c < in; ++c) {
+                if (!std::isfinite(w[c])) { row_overflows = true; break; }
+            }
+            if (row_overflows) { scales[j] = std::numeric_limits<float>::quiet_NaN(); continue; }
+
             // i8_quantize's row rule: amax / 127 stored as float32, codes against that stored scale to nearest with
             // ties to even, clamped to +/-127; a zero scale's codes are zero.
             float amax = 0.0f;

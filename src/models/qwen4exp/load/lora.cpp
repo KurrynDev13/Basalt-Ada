@@ -65,7 +65,11 @@ bool apply_lora(const std::string& path, basalt::core::WeightTable& wt, const ba
     int64_t rank = 0;
     double alpha = 0;   // as written: fractional lora_alpha scales the delta exactly
     if (!resolve_rank_alpha(path, metadata, rank, alpha, err)) return false;
-    const float lora_scale = (float)((double) alpha / (double) rank);
+    float lora_scale = 0;   // everything downstream accumulates in float32: the ratio must fit it
+    if (!merge_scale_ok(rank, alpha, lora_scale, err)) {
+        err = path + ": " + err;
+        return false;
+    }
 
     std::map<std::string, LoraPair> pairs;
     if (!collect_pairs(entries, g.n_layers, pairs, err)) {
@@ -139,6 +143,9 @@ bool apply_lora(const std::string& path, basalt::core::WeightTable& wt, const ba
         merge_rows(in, out, rank, lora_scale, a_f32.data(), b_f32.data(), pr.rule->perm, first, g.ssm_k_heads,
                    g.ssm_v_heads, g.ssm_state_size, pr.rule->perm == Perm::Cols ? &col_src : nullptr, codes.data(),
                    scales.data());
+
+        // A marked row carries a NaN scale: refuse before anything goes back to the device.
+        if (!rows_finite_ok(pr.canonical, scales, err)) return false;
 
         for (size_t i = 0; i < codes.size(); ++i)
             if (codes[i] != orig_codes[i]) ++codes_changed;
