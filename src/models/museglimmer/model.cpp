@@ -610,7 +610,7 @@ bool is_ffn_matrix(const std::string& name) {
 // pool's budget is untouched. `vision_extra` is the card the vision workspace takes: it is already in `need`, so the
 // spill measured here grows with it and the gate takes it back out before enabling the policy.
 NativePlacement place_native(const Pack& pack, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights,
-                             std::set<std::string>* mapped, uint64_t vision_extra = 0) {
+                             std::set<std::string>* mapped, uint64_t vision_extra = 0, bool staging = true) {
     NativePlacement out;
     if (!pack.geo.native || free <= need) return out;
     // WDDM and CUDA allocations can reduce free memory between planning and loading.
@@ -628,8 +628,10 @@ NativePlacement place_native(const Pack& pack, uint64_t free, uint64_t need, uin
     if (short_of()) {
         // The spill past the embedding. Only a spill bigger than the staging buffer is a real one: a smaller one the
         // leftover cache (attach) absorbs whole. The policy fires only when the spill is a real one AND the projections,
-        // not the vision workspace, are what cause it.
-        const uint64_t stage = ffn_stream_enabled() ? ffn_staging_bytes(pack) : 0;
+        // not the vision workspace, are what cause it. `staging` is the eligibility attach() sets up the staging buffer
+        // under (exact_slot: one session, no drafter, one card): without it the reservation would pay for a buffer that is
+        // never allocated and the streamed FFNs would read mapped RAM.
+        const uint64_t stage = staging && ffn_stream_enabled() ? ffn_staging_bytes(pack) : 0;
         const uint64_t spill = weights - (free - need);
         if (ffn_stream_worth(spill, stage, vision_extra)) {
             // The shortfall the streamed FFNs must cover is the spill PLUS the staging buffer (the card gives the staging
@@ -682,11 +684,44 @@ uint64_t slot_room(const Geometry& g, int sessions, KvType kv, bool draft) {
     return (uint64_t) std::max(0, sessions - 1) * conv_bytes(g, 256, kv, draft, kRows);
 }
 
+// The three figures a native start hands place_native: the room the start needs besides its weights (the shared scratch,
+// the reserve, the image encoder's workspace, one conversation's budget and the extra slots' room), the card's weight
+// bytes and the vision workspace's share, which is already in `need`. plan() and the placement test hook read them from
+// here, so the hook cannot budget a start the engine would plan differently.
+struct PlaceFit {
+    uint64_t need = 0, weights = 0, vision_extra = 0;
+};
+PlaceFit native_fit(const Pack& pack, int64_t want, KvType kv, int sessions, bool draft, bool vision, uint64_t reserve_bytes,
+                    uint64_t gran) {
+    const Geometry& g = pack.geo;
+    PlaceFit f;
+    f.vision_extra = vision_room(pack, vision, draft);
+    f.need = shared_bytes(g, want, kv, sessions, draft, pack.has_stq, pack.mx8, kRows) + reserve_bytes + f.vision_extra +
+             conversation_budget(pack, want, kv, sessions, draft, gran) + slot_room(g, sessions, kv, draft);
+    f.weights = card_weights(pack, want, draft);
+    return f;
+}
+
 uint64_t mapped_budget(uint64_t available, uint64_t limit) {
     const uint64_t room = available > 4 * kGiB ? available - 4 * kGiB : 0;
     return std::min(room, limit ? limit : 4 * kGiB);
 }
 }  // namespace
+
+// Test hook: plan()'s placement arithmetic for `req` on a card with `free` bytes free and `host_available` bytes of RAM,
+// with no side effects, so a test can check whether the fixture it is about to start reaches a qualifying spill.
+NativePlacement place_native_for_test(const Pack& pack, const model::LoadRequest& req, uint64_t free, uint64_t host_available) {
+    const Geometry& g = pack.geo;
+    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    const bool draft = req.draft && g.draft.layers > 0;
+    const int slots = std::max(req.sessions, 1);
+    const program::VramReserve reserve =
+        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    PlaceFit f = native_fit(pack, want, kv_type_of(req.kv), slots, draft, req.vision, (uint64_t) reserve.mib * kMiB, gran);
+    return place_native(pack, free, f.need, mapped_budget(host_available, req.resident_budget), f.weights, nullptr,
+                        f.vision_extra, exact_slot(g, slots, draft));
+}
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
@@ -747,17 +782,16 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                                                            models::kMuseglimmerReserve.mib, 0);
         const int slots = std::max(req.sessions, 1);
         const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-        const uint64_t need = shared_bytes(g, want, kv_, slots, draft, pack_.has_stq, pack_.mx8, kRows) +
-                              (uint64_t) reserve.mib * kMiB + vision_room(pack_, req.vision, draft) +
-                              conversation_budget(pack_, want, kv_, slots, draft, gran) +
-                              slot_room(g, req.sessions, kv_, draft);
-        uint64_t weights = card_weights(pack_, want, draft);
+        // The same figures the dry run (plan_memory) and the placement test hook budget from.
+        PlaceFit fit = native_fit(pack_, want, kv_, slots, draft, req.vision, (uint64_t) reserve.mib * kMiB, gran);
+        const uint64_t need = fit.need;
+        uint64_t weights = fit.weights;
         // The staging buffer is paid out of `need` before place_native: the planner then moves one more whole FFN to
         // mapped RAM to pay for it and the KV pool's budget is untouched. place_native adds it itself, only when a
         // projection spill is big enough to stream, so a start with no spill plans exactly as before.
-        const uint64_t vision_extra = vision_room(pack_, req.vision, draft);
+        const uint64_t vision_extra = fit.vision_extra;
         const NativePlacement placed = place_native(pack_, free, need, mapped_budget(platform::available_memory(), req.resident_budget),
-                                                    weights, &mapped_, vision_extra);
+                                                    weights, &mapped_, vision_extra, exact_slot(g, slots, draft));
         ffn_stage_total_ = placed.staging;   // `need` paid this
         ffn_stream_layers_ = placed.streamed_layers;
         if (weights > free || need > free - weights)
@@ -983,7 +1017,8 @@ uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, u
             add += copy.bytes;
             placed.push_back(copy);
         }
-        if (!fits) continue;   // the whole FFN does not fit: all three stay mapped (and over PCIe as one FFN)
+        if (!fits) continue;   // the whole FFN does not fit: all three stay mapped (and over PCIe as one FFN); a later,
+                               // smaller matrix may still fit the room that is left
         end = try_end;
         used += add;
         for (const VisionCopy& c2 : placed) out.push_back(c2);
@@ -1063,6 +1098,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             const void* host;
             void* dst;
             uint64_t bytes;
+            int ffn;   ///< the whole-FFN layer it is one matrix of, -1 for a single matrix
         };
         std::vector<ExtraCached> extra_cached;
         // When the interleaved FFN policy is on, a streamed FFN is a whole-FFN unit: the leftover cache must not take
@@ -1084,13 +1120,18 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             }
         }
         std::set<size_t> done;   // already handled (cached whole or skipped whole)
-        std::set<int> cached_ffn;   // layers whose whole FFN the leftover cache made resident
+        std::set<int> cached_ffn;   // layers whose whole FFN is resident (leftover cache or vision workspace)
+        std::map<int, int> shared_ffn;   // how many of a layer's three FFN matrices the vision workspace holds
         auto shared = vision_copies_.begin();   // place_vision_copies preserves the load order
         for (size_t i = 0; i < mapped_copies_.size(); ++i) {
             const VisionCopy& c = mapped_copies_[i];
             if (shared_region_ && shared != vision_copies_.end() && shared->mat == c.mat) {
                 ++shared;
                 cached += c.bytes;
+                // The vision workspace makes a matrix resident too: a whole FFN it holds is not read over PCIe, so the
+                // streamed list must not keep that layer (all three or none: place_vision_copies places a whole FFN).
+                if (ffn_of[i] >= 0 && ffn_at[ffn_of[i]].size() == 3 && ++shared_ffn[ffn_of[i]] == 3)
+                    cached_ffn.insert(ffn_of[i]);
                 continue;
             }
             if (done.count(i)) continue;
@@ -1120,7 +1161,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                                 return {model::Status::Error, "museglimmer: cannot cache a mapped weight"};
                             v.mat->w = dsts[n];
                             cached += v.bytes;
-                            extra_cached.push_back({v.mat, v.host, dsts[n], v.bytes});
+                            extra_cached.push_back({v.mat, v.host, dsts[n], v.bytes, ffn_layer});
                         }
                         for (const size_t k : at) done.insert(k);
                         cached_ffn.insert(ffn_layer);
@@ -1149,7 +1190,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                             return {model::Status::Error, "museglimmer: cannot cache a mapped weight"};
                         c.mat->w = dst;
                         cached += c.bytes;
-                        extra_cached.push_back({c.mat, c.host, dst, c.bytes});
+                        extra_cached.push_back({c.mat, c.host, dst, c.bytes, -1});
                         room = pool_room();
                         continue;
                     }
@@ -1164,11 +1205,11 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             ++count;
         }
         // Roll back optional cached matrices if allocator rounding or driver allocation drift
-        // left pool_room() below what one full-context conversation needs.
+        // left pool_room() below what one full-context conversation needs. A whole FFN is one unit here too: the rollback
+        // evicts its three matrices together (all or none back to mapped RAM) and updates cached_ffn with them, so the
+        // streamed list below still has every layer whose FFN is really mapped and the next decode copies it to staging.
         size_t evicted = 0;
-        while (!extra_cached.empty() && pool_room(0) < keep && !dev_.empty() && dev_.back().second == extra_cached.back().dst) {
-            const ExtraCached back = extra_cached.back();
-            extra_cached.pop_back();
+        const auto evict = [&](const ExtraCached& back) {
             back.mat->w = static_cast<uint8_t*>(const_cast<void*>(back.host));
             cudaFree(back.dst);
             dev_.pop_back();
@@ -1176,6 +1217,22 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             remaining += back.bytes;
             ++count;
             ++evicted;
+        };
+        while (!extra_cached.empty() && pool_room(0) < keep && !dev_.empty() && dev_.back().second == extra_cached.back().dst) {
+            if (extra_cached.back().ffn < 0) {
+                evict(extra_cached.back());
+                extra_cached.pop_back();
+                continue;
+            }
+            const int ffn_layer = extra_cached.back().ffn;
+            size_t n = 0;   // that FFN's cached matrices, newest first (the three are device allocations too)
+            for (auto it = extra_cached.rbegin(); it != extra_cached.rend() && it->ffn == ffn_layer; ++it) ++n;
+            if (n != 3) break;   // a partial FFN cannot be given back only in part
+            for (size_t k = 0; k < n; ++k) {
+                evict(extra_cached.back());
+                extra_cached.pop_back();
+            }
+            cached_ffn.erase(ffn_layer);
         }
         if (evicted)
             basalt::log::info("basalt museglimmer", "GGUF: released %zu cached %s back to mapped RAM to preserve KV room",
@@ -1183,8 +1240,8 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         basalt::log::info("basalt museglimmer", "GGUF text: %.2f GiB on device including %llu MiB cached, %llu MiB (%zu %s) over PCIe",
                           (double) (weight_bytes_ + cached) / (double) kGiB, (unsigned long long) (cached >> 20),
                           (unsigned long long) (remaining >> 20), count, count == 1 ? "matrix" : "matrices");
-        // A streamed layer whose whole FFN the leftover cache took is resident now: drop it from the streamed list, so the
-        // staging copy is only for the layers that really stay over PCIe.
+        // A streamed layer whose whole FFN is resident now (left by the leftover cache, or held by the vision workspace) is
+        // dropped from the streamed list, so the staging copy is only for the layers that really stay over PCIe.
         if (!cached_ffn.empty())
             ffn_stream_layers_.erase(std::remove_if(ffn_stream_layers_.begin(), ffn_stream_layers_.end(),
                                                     [&](int l) { return cached_ffn.count(l) != 0; }),
@@ -1364,14 +1421,18 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                               ? conversation_budget(shape_pack, want, kv, (int) n_sess, drafter, gran)
                               : kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
     uint64_t need = shared + c.reserve + conv;
+    uint64_t staging = 0;   // the FFN staging buffer the placement reserved; attach allocates it out of the workspace
     if (g.native) {
         const NativePlacement placed = place_native(pack, c.free, need + slot_room(g, req.sessions, kv, drafter),
                                                     mapped_budget(ask.host_available, req.resident_budget), c.weights, nullptr,
-                                                    vision_room(pack, req.vision, drafter));
+                                                    vision_room(pack, req.vision, drafter),
+                                                    exact_slot(g, (int) n_sess, drafter));
         p.host.pinned = placed.pinned;
+        need += placed.staging;   // the placement pays the staging buffer out of `need`
+        staging = placed.staging;
     }
     if (g.hierarchical) p.host.pinned += 2ull * want * std::count(g.swa.begin(), g.swa.end(), false) * zha::row_bytes(false, g.n_kv);
-    c.workspace = shared;
+    c.workspace = shared + staging;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
@@ -1393,7 +1454,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.kv_full = std::max(c.kv_full, c.kv);
     }
     if (p.why.empty()) {
-        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess, drafter, rows) + c.reserve;
+        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess, drafter, rows) + c.reserve + staging;
         const uint64_t budget = free_b > placed ? free_b - placed : 0;
         const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
         p.why = core::kv_pool_context_refusal("", one, budget);

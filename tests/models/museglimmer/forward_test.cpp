@@ -12,6 +12,8 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/kv_floor.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -95,10 +97,12 @@ int main(int argc, char** argv) {
     }
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the frozen tokens' NVFP4
+    mg::Pack stream_pack;        // the pack's geometry and tensor table, for the stream fixture's dry run
+    bool have_pack = false;
     {
-        mg::Pack pk;
         std::string perr;
-        if (mg::open_pack(pack, pk, perr)) own_rounding = pk.has_stq || pk.mx8;
+        have_pack = mg::open_pack(pack, stream_pack, perr);
+        if (have_pack) own_rounding = stream_pack.has_stq || stream_pack.mx8;
     }
     model::LoadRequest req;
     req.paths = {pack};
@@ -265,12 +269,17 @@ int main(int argc, char** argv) {
     // What the policy decides is asserted, not assumed: the min-gap gate (kMinStreamGap in plan_ffn_stream) only streams
     // when the streamed layers can be spread at least 4 layers apart. The 256K start here (fp16 KV, the default, no --kv)
     // needs a spread the gate refuses, so its plan is EMPTY and the placement stays the lexicographic one: still identical
-    // bits, no streamed layer. A second start with --kv nvfp4 (the spill the server sees at 262144) DOES stream, so
-    // identity with the stream active is covered too.
+    // bits, no streamed layer. A second start with --kv nvfp4 (the spill the server sees at 262144) DOES stream on a card
+    // where it spills, so identity with the stream active is covered there. Both starts are compared on every supported
+    // pack, but the stream-specific assertions run only when the same flags plan a spill on this card (run_greedy asks the
+    // placement before the start, so a non-native pack or a card with room to spare does not fail the test).
     {
-        // the first model (1024 ctx) is not needed any more: free its VRAM for the 256K identities
+        // the first model (1024 ctx) is not needed any more: free its VRAM for the 256K identities. The sessions go first:
+        // a session's prompt path holds a pointer to the model and its destructor reads it (prompt.cpp), so resetting the
+        // model before the sessions would dangle.
         cudaDeviceSynchronize();
-        started = model::Started{};
+        started.sessions.clear();
+        started.model.reset();
         // The policy's answer at a start: the streamed layers must be a gap-10 spread avoiding the tap layers, or nothing
         // at all because the min-gap gate refused the spill.
         const auto policy_check = [&](const char* label, const mg::MuseGlimmerModel& m2, const std::vector<int>& sel) {
@@ -309,6 +318,19 @@ int main(int argc, char** argv) {
             r2.vram_reserve_given = true;
             r2.vram_reserve_mib = 128;
             model::Started st2;
+            // Establish whether this fixture is a qualifying spill before anything is allocated, from the same figures
+            // plan() reads: the card's free memory and the host RAM available. Once the start has placed its weights the
+            // card is full, so a measurement taken after it says nothing about the fixture. A non-native pack or a card
+            // with room to spare plans no spill, and then the start must stream nothing; a qualifying spill must really
+            // stream, so a placement that bypassed the policy fails here.
+            mg::NativePlacement plan;
+            bool planned = false;
+            if (stream) {
+                size_t free = 0, total = 0;
+                if (have_pack && core::gpu_mem_info(&free, &total) == cudaSuccess)
+                    plan = mg::place_native_for_test(stream_pack, r2, free, platform::available_memory());
+                planned = have_pack && stream_pack.geo.native && plan.staging != 0 && !plan.streamed_layers.empty();
+            }
             if (const model::Result e = a->start(r2, st2); !e.ok()) {
                 mg::ffn_stream_off_for_test(false);
                 std::fprintf(stderr, "start (kv=%s stream=%d): %s\n", kv ? kv : "default", (int) stream,
@@ -317,7 +339,22 @@ int main(int argc, char** argv) {
             }
             const auto& m2 = static_cast<const mg::MuseGlimmerModel&>(*st2.model);
             layers = m2.ffn_stream_layers();
-            if (stream) policy_check(kv ? kv : "default KV", m2, layers);
+            if (stream) {
+                const std::string label = std::string(kv ? kv : "default KV") +
+                                          (planned ? "" : " (not a qualifying spill on this card)");
+                std::printf("note %s: native %d, one FFN %llu MiB, the flags plan %zu streamed layers with %llu MiB of "
+                            "staging, the start streamed %zu\n",
+                            kv ? kv : "default KV", have_pack ? (int) stream_pack.geo.native : 0,
+                            (unsigned long long) (have_pack ? mg::ffn_staging_bytes(stream_pack) >> 20 : 0),
+                            plan.streamed_layers.size(), (unsigned long long) (plan.staging >> 20), layers.size());
+                if (planned) {
+                    check(!layers.empty(), label + ": the flags plan a spill, so the start really streams whole FFNs");
+                    policy_check(label.c_str(), m2, layers);
+                } else {
+                    check(layers.empty() && !m2.has_ffn_stream(),
+                          label + ": no qualifying spill, so nothing is streamed and the active-stream assertions are skipped");
+                }
+            }
             model::ModelSession& s2 = *st2.sessions.front();
             if (const model::Result e = s2.prepare(); !e.ok()) {
                 std::fprintf(stderr, "session (stream=%d): %s\n", (int) stream, e.message.c_str());
@@ -366,15 +403,15 @@ int main(int argc, char** argv) {
                               std::memcmp(log_on.data(), log_off.data(), log_on.size() * sizeof(float)) == 0;
             check(same, "greedy identity over a 4K prompt at 256K: the same logits bits with and without the FFN stream");
         }
-        // (b) the same start with --kv nvfp4 (what the server runs at 262144): M = 5 at gap 10, the stream IS active and
-        // the bits must not move with it on either.
+        // (b) the same start with --kv nvfp4 (what the server runs at 262144): on a card where that spills the stream IS
+        // active. The active-stream assertions run only when the flags plan a spill on this card (see run_greedy); the
+        // greedy identity over the 4K prompt is checked for every supported pack.
         {
             std::vector<int32_t> tok_on, tok_off;
             std::vector<float> log_on, log_off;
             std::vector<int> layers_on, layers_off;
             run_greedy("nvfp4", true, tok_on, log_on, layers_on);
             run_greedy("nvfp4", false, tok_off, log_off, layers_off);
-            check(!layers_on.empty(), "the 256K start with --kv nvfp4 really streams whole FFNs (the stream is active)");
             check(layers_off.empty(), "the stream hook off plans without streamed layers at nvfp4 too");
             check(tok_on == tok_off, "greedy identity over a 4K prompt at 256K nvfp4: the same tokens with and without the stream");
             const bool same = log_on.size() == log_off.size() &&
