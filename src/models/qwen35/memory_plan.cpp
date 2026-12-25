@@ -82,7 +82,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     o.kv_pool = o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
     // the same geometry and card checks the loader makes, so a plan that says fits really starts
-    const uint64_t lptune_bytes = req.lptune_strength > 0.f ? (uint64_t) 48 * 48 * 128 * 129 * sizeof(float) : 0;
+    const uint64_t lptune_bytes = ask.o->lptune && req.lptune_strength > 0.f
+                                      ? (uint64_t) 48 * 48 * 128 * 129 * sizeof(float) : 0;
     if (lptune_bytes && (moe || g.n_layers != 64 || g.n_embd != 5120 || g.gdn_v_heads != 48 ||
                          g.gdn_k_heads != 16 || g.gdn_state != 128 || g.gdn_layers() != 48 ||
                          ask.cards.size() != 1 || split)) {
