@@ -121,10 +121,11 @@ struct LayerWeights {
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
 
-/// Places the mapped projections in the vision workspace at `prompt` bytes in. A layer's whole FFN (gate, up, down) is one
-/// unit: all three are placed when all three fit in the room left, else all three stay mapped. Returns the bytes placed.
+/// Places the mapped projections in the vision workspace at `prompt` bytes in. With `whole_ffn` a layer's whole FFN
+/// (gate, up, down) is one unit: all three are placed when all three fit in the room left, else all three stay mapped.
+/// Returns the bytes placed.
 uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, uint64_t region,
-                             const std::vector<LayerWeights>& layers);
+                             const std::vector<LayerWeights>& layers, bool whole_ffn);
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);

@@ -928,12 +928,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 }
 
 uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, uint64_t region,
-                             const std::vector<LayerWeights>& layers) {
-    // A layer's whole FFN is one unit: the interleaved FFN streaming reads a whole FFN or nothing, so the workspace must
-    // not take ffn_gate alone and leave ffn_up/ffn_down mapped. The load order is preserved, so attach's leftover cache
-    // still walks vision_copies_ in the same order.
+                             const std::vector<LayerWeights>& layers, bool whole_ffn) {
+    // With the interleaved FFN stream planned, a layer's whole FFN is one unit: the decode path reads a whole FFN or
+    // nothing, so the workspace must not take ffn_gate alone and leave ffn_up/ffn_down mapped. The load order is
+    // preserved, so attach's leftover cache still walks vision_copies_ in the same order. Without a plan the workspace
+    // caches matrix by matrix, as before.
     const int n_lay = (int) layers.size();
     const auto layer_of = [&](const Mat* m) {
+        if (!whole_ffn) return -1;
         for (int l = 0; l < n_lay; ++l)
             if (m == &layers[(size_t) l].gate || m == &layers[(size_t) l].up || m == &layers[(size_t) l].down) return l;
         return -1;
@@ -1005,7 +1007,8 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t region = vis_.region_bytes();
         const int64_t stage_cells = kv_ != KvType::F16 ? ctx_ : 0;
         const uint64_t cached = place_vision_copies(
-            vision_copies_, PromptPath::bytes(geo(), false, pack_.has_stq, stage_cells, pack_.mx8), region, layers_);
+            vision_copies_, PromptPath::bytes(geo(), false, pack_.has_stq, stage_cells, pack_.mx8), region, layers_,
+            ffn_stage_total_ != 0);
         if (cached) {
             shared_region_ = static_cast<uint8_t*>(device_buf(region));
             if (shared_region_) {
@@ -1062,14 +1065,14 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
             uint64_t bytes;
         };
         std::vector<ExtraCached> extra_cached;
-        // A streamed FFN is a whole-FFN unit: the leftover cache must not take ffn_gate alone and leave ffn_up/ffn_down
-        // over PCIe (which would break the streamed block and make the layer read over the bus anyway). A layer's three
-        // FFN matrices are cached together or not at all. Attention matrices and the embedding keep the
-        // matrix-by-matrix rule.
+        // When the interleaved FFN policy is on, a streamed FFN is a whole-FFN unit: the leftover cache must not take
+        // ffn_gate alone and leave ffn_up/ffn_down over PCIe (which would break the streamed block and make the layer read
+        // over the bus anyway). A layer's three FFN matrices are cached together or not at all. Attention matrices and the
+        // embedding keep the matrix-by-matrix rule. With no plan the cache stays matrix by matrix, as before the policy.
         std::vector<int> ffn_of(mapped_copies_.size(), -1);   // a mapped FFN matrix's layer, -1 otherwise
         std::map<int, std::vector<size_t>> ffn_at;             // that layer's three indices in mapped_copies_
         const int n_lay = geo().n_layers;
-        for (size_t i = 0; i < mapped_copies_.size(); ++i) {
+        for (size_t i = 0; ffn_stage_total_ != 0 && i < mapped_copies_.size(); ++i) {
             for (int l = 0; l < n_lay; ++l) {
                 const LayerWeights& w = layers_[(size_t) l];
                 const Mat* m = mapped_copies_[i].mat;
