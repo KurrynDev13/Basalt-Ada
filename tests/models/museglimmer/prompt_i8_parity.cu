@@ -212,6 +212,7 @@ void whole_matrix(int64_t rows, int64_t K, int T, std::mt19937& g) {
                 (long long) K, ref.size(), e8.rms, e4.rms);
     maxima(s8, ref, "int8 against double"), maxima(s4, ref, "NVFP4 against double"), maxima(s8, s4, "int8 against NVFP4");
     check(e8.rms < e4.rms, "the int8 product over a whole matrix is no further from the exact one", rows, K);
+    check(e8.rms < 0.02, "the int8 product over a whole matrix within its rounding", rows, K);
 }
 
 // The bits of a chunk wide enough for the product's other tile, against narrower chunks of the same tokens.
