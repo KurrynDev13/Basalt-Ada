@@ -399,7 +399,6 @@ add_executable(dec_gdn_parity
 target_include_directories(dec_gdn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_gdn_parity COMMAND dec_gdn_parity)
-set_tests_properties(dec_gdn_parity PROPERTIES SKIP_RETURN_CODE 77)
 # a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
 # no model; --bench)
 add_executable(gdn_head_split_parity tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp)

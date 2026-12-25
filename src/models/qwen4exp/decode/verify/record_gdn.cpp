@@ -205,7 +205,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
-        if (gdnf_split) {   // the split kernel takes at most kSegMaxT rows
+        if (gdnf_split) {   // z forked beside the split kernel, up to kSegMaxT rows
             if (gdnf == 2) gdnf_z_side();
             ra.o = v_.y_;
             dec_gdn_rec_split(ra, n, cs);

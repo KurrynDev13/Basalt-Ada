@@ -346,6 +346,8 @@ inline double max_err(const float* a, const float* b, size_t n) {
 }
 
 bool parity_wide(cudaStream_t s, bool timing);
+/// dec_gdn_rec_split at every row count up to kRecBlockRows and every block width; needs no thread-block clusters.
+bool parity_split(cudaStream_t s, bool timing);
 void bench(cudaStream_t s);
 void bench_seg(cudaStream_t s);
 
