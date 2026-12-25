@@ -82,10 +82,17 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_buffers() {
         have = want;
         return true;
     };
-    if (m.cpu_s == nullptr && (cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking) != cudaSuccess ||
-                               cudaEventCreateWithFlags(&m.cpu_ev_x, cudaEventDisableTiming) != cudaSuccess)) {
-        err = "prefill: cannot create the CPU experts' stream or event";
-        return false;
+    if (m.cpu_s == nullptr) {
+        if (cudaStreamCreateWithFlags(&m.cpu_s, cudaStreamNonBlocking) != cudaSuccess) {
+            err = "prefill: cannot create the CPU experts' stream or event";
+            return false;
+        }
+        if (cudaEventCreateWithFlags(&m.cpu_ev_x, cudaEventDisableTiming) != cudaSuccess) {
+            cudaStreamDestroy(m.cpu_s);   // never a half-built pair: the retry below starts clean
+            m.cpu_s = nullptr;
+            err = "prefill: cannot create the CPU experts' stream or event";
+            return false;
+        }
     }
     const size_t in = std::min<size_t>((size_t) rows_cpu, (size_t) T);   // a token's row is fetched once
     if (!grow((void**) &m.cpu_ids, m.cpu_ids_b, (size_t) T * sizeof(int32_t)) ||
