@@ -104,7 +104,7 @@ constexpr int kWideDown = 1024;
 constexpr int kCompactSmMax = 64;
 #else
 template<int K> using NvNarrow = xt::Cfg<xt::kNvfp4, K, 8, 64, 3>;
-template<int K> using NvSmall = xt::Cfg<xt::kNvfp4, K, 8, 128, 3>;
+template<int K> using NvSmall = xt::Cfg<xt::kNvfp4, K, 8, 64, 3>;
 template<int K> using NvMid = xt::Cfg<xt::kNvfp4, K, 16, 128, 2>;
 template<int K> using NvWide = xt::Cfg<xt::kNvfp4, K, 32, 64, 2>;
 #endif

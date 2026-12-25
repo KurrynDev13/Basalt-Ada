@@ -17,15 +17,14 @@ __device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
         " cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(w));
 #else
-    static constexpr uint16_t kE2M1[16] = {
-        0x0000, 0x3800, 0x3c00, 0x3e00, 0x4000, 0x4200, 0x4400, 0x4600,
-        0x8000, 0xb800, 0xbc00, 0xbe00, 0xc000, 0xc200, 0xc400, 0xc600,
-    };
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t byte = (w >> (j * 8)) & 0xffu;
-        d[j] = (uint32_t) kE2M1[byte & 0xfu] | ((uint32_t) kE2M1[byte >> 4] << 16);
-    }
+    // E2M1 -> FP16 magnitudes have zero low bytes; high bytes are {00, 38, 3c, 3e, 40, 42, 44, 46}.
+    const uint32_t mag = w & 0x77777777u;
+    const uint32_t hi0 = __byte_perm(0x3e3c3800u, 0x46444240u, mag);
+    const uint32_t hi1 = __byte_perm(0x3e3c3800u, 0x46444240u, mag >> 16);
+    d[0] = __byte_perm(hi0, 0u, 0x1404u) | ((w & 0x00000008u) << 12) | ((w & 0x00000080u) << 24);
+    d[1] = __byte_perm(hi0, 0u, 0x3424u) | ((w & 0x00000800u) <<  4) | ((w & 0x00008000u) << 16);
+    d[2] = __byte_perm(hi1, 0u, 0x1404u) | ((w & 0x00080000u) >>  4) | ((w & 0x00800000u) <<  8);
+    d[3] = __byte_perm(hi1, 0u, 0x3424u) | ((w & 0x08000000u) >> 12) |  (w & 0x80000000u);
 #endif
 }
 // the two halves of a word as two f16 pairs of E4M3 codes, exactly (read in place)
