@@ -68,6 +68,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
     }
     for (int t = 1; t < W; ++t) parents[t] = (t - 1) / 2;
     CK(cudaMemcpy(tree_parent, parents.data(), parents.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaDeviceSynchronize());   // a small pageable copy can return before it lands
     rec(L.state, 0, W, h1, g1, b1, y1);
     CK(cudaStreamSynchronize(s));
     const auto tree_y = down(y1, (size_t) W * ZV);
@@ -504,8 +505,8 @@ void bench_seg(cudaStream_t s) {
 
 // The split recurrence at the three block widths: rows [0, T) of every window up to kRecBlockRows are the widest
 // window's, bitwise (the 16-row and the 32-row kernels meet at 16/17).  Its gates are gdn_ab_multi's, bitwise, and its
-// h and y match the CPU.  A window writes no row past T.  A tree window's rows hold the same way, and a chain-shaped tree
-// matches the CPU's sequence.
+// h and y match the CPU.  A window writes no row past T.  A tree window's rows hold the same way, and each
+// matches the CPU's run over that row's ancestors.
 bool parity_split(cudaStream_t s, bool timing) {
     constexpr int W = kRecBlockRows;
     std::mt19937 rng(137);
@@ -575,7 +576,7 @@ bool parity_split(cudaStream_t s, bool timing) {
         const auto h = down(wide.h, (size_t) W * C), y = down(wide.y, (size_t) W * ZV);
         const double eh = max_err(h.data(), c.h.data(), c.h.size()), ey = max_err(y.data(), c.y.data(), c.y.size());
         std::printf("split H=%d, %d rows against the CPU: h %.3g, y %.3g max relative error\n", width, W, eh, ey);
-        ok = ok && std::isfinite(eh) && std::isfinite(ey) && eh < 1e-3 && ey < 1e-3;
+        ok = ok && eh < 1e-3 && ey < 1e-3;
         std::vector<int32_t> parents(W);
         for (int k = 0; k < W; ++k) parents[k] = k - 1;
         int32_t* const d_tree = upload(parents);
@@ -584,15 +585,32 @@ bool parity_split(cudaStream_t s, bool timing) {
         CK(cudaStreamSynchronize(s));
         const auto chain = down(narrow.y, (size_t) W * ZV);
         const double ec = max_err(chain.data(), c.y.data(), c.y.size());
+        double eb = 0;
         for (int k = 1; k < W; ++k) parents[k] = (k - 1) / 2;
         CK(cudaMemcpy(d_tree, parents.data(), parents.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());   // a small pageable copy can return before it lands
         run(wide, W);
         CK(cudaStreamSynchronize(s));
         prefixes("tree");
+        const auto th = down(wide.h, (size_t) W * C), ty = down(wide.y, (size_t) W * ZV), tg = down(wide.g, (size_t) W * HV), tb = down(wide.b, (size_t) W * HV);
+        for (int k = 0; k < W; ++k) {
+            std::vector<int> path;
+            for (int u = k; u >= 0; u = parents[u]) path.insert(path.begin(), u);
+            std::vector<float> pq, pz, pg, pb;
+            for (const int u : path) {
+                pq.insert(pq.end(), qkv.begin() + (ptrdiff_t) u * C, qkv.begin() + (ptrdiff_t) (u + 1) * C);
+                pz.insert(pz.end(), z.begin() + (ptrdiff_t) u * ZV, z.begin() + (ptrdiff_t) (u + 1) * ZV);
+                pg.insert(pg.end(), tg.begin() + (ptrdiff_t) u * HV, tg.begin() + (ptrdiff_t) (u + 1) * HV);
+                pb.insert(pb.end(), tb.begin() + (ptrdiff_t) u * HV, tb.begin() + (ptrdiff_t) (u + 1) * HV);
+            }
+            const CpuSeg ref = cpu_seg(st0, pq, pz, cw, gam, pg, pb, (int) path.size());
+            eb = std::max({eb, max_err(th.data() + (size_t) k * C, ref.h.data() + (path.size() - 1) * C, C),
+                           max_err(ty.data() + (size_t) k * ZV, ref.y.data() + (path.size() - 1) * ZV, ZV)});
+        }
         tree = nullptr;
         CK(cudaFree(d_tree));
-        std::printf("split H=%d, a chain-shaped tree against the CPU: y %.3g max relative error\n", width, ec);
-        ok = ok && std::isfinite(ec) && ec < 1e-3;
+        std::printf("split H=%d, trees against the CPU: chain y %.3g, branching h and y %.3g max relative error\n", width, ec, eb);
+        ok = ok && ec < 1e-3 && eb < 1e-3;
         if (timing) {
             cudaEvent_t begin, end;
             CK(cudaEventCreate(&begin)); CK(cudaEventCreate(&end));
