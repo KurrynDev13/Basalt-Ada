@@ -88,12 +88,13 @@ void file_order(const TestFile& f) {
         items.push_back(it);
     };
     while (at + (18u << 20) < f.bytes.size()) {
-        const uint64_t len = items.size() == 3 ? (17u << 20) + 77 : 1 + rng() % (3u << 20);
+        const uint64_t len = 1 + rng() % (2u << 20);
         const int kind = (int) (rng() % 4);   // card, RAM, or a card's bytes mirrored in RAM
         put(len, card != nullptr && kind != 1);
         if (card != nullptr && kind == 2) put(len, false);
         at += len + (rng() % 3 ? 0 : rng() % (600u << 10));
     }
+    put((17u << 20) + 77, card != nullptr);   // longer than a read
     std::shuffle(items.begin(), items.end(), rng);
     for (const LoadItem& it : items) plan.add(it);
     LoadItem half;   // converted: read the ordinary way beside the others
@@ -112,7 +113,8 @@ void file_order(const TestFile& f) {
         if (w.card != nullptr) ok = ok && cudaMemcpy(back.data(), w.card, w.len, cudaMemcpyDeviceToHost) == cudaSuccess, got = back.data();
         ok = ok && std::memcmp(got, f.bytes.data() + w.off, w.len) == 0 && (w.host == nullptr || w.host[w.len] == 0xEE);
     }
-    check(ok && want.size() > 8, "file order bytes");
+    check(ok, "file order bytes");
+    check(want.size() > 12, "file order: enough ranges to share reads");
     bool conv = true;
     for (size_t i = 0; i < wide.size(); ++i) {
         uint16_t b;
