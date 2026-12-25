@@ -54,4 +54,26 @@ const Kernel& nvfp4_swiglu_wide(int nt) {
     }
 }
 
+#if BASALT_CUDA_CC < 90
+// No tensor copies here: each block reads an even run of a matrix's 128-row lines, a line shares its
+// scale bytes across its runs, and the runs of one line add their partials through the workspace in a
+// fixed ticket order, so a column's bits are the same at any T (window_gemm_sm89.cuh).
+namespace {
+template <int RS, int NM, int NT, int CS> Kernel ada_kernel() {
+    using C = AdaCfg<RS, NM, NT, CS>;
+    Kernel k;
+    k.fn = wgemm_ada_kernel<RS, NM, NT, CS>;
+    k.threads = C::kThreads, k.smem = C::kSmem, k.rs = RS, k.ch = C::CH, k.nm = NM;
+    return k;
+}
+}  // namespace
+
+const Kernel& nvfp4_ada(bool pair, bool wide, int T) {
+    static const Kernel p1 = ada_kernel<64, 2, 1, 1>(), p2 = ada_kernel<64, 2, 2, 1>(), p4 = ada_kernel<64, 2, 4, 1>();
+    static const Kernel s1 = ada_kernel<64, 1, 1, 1>(), s2 = ada_kernel<64, 1, 2, 1>(), s4 = ada_kernel<64, 1, 2, 2>(), w4 = ada_kernel<128, 1, 4, 1>();
+    if (pair) return T > 16 ? p4 : T > 8 ? p2 : p1;
+    return T > 16 ? (wide ? w4 : s4) : T > 8 ? s2 : s1;
+}
+#endif
+
 }  // namespace basalt::kernels::wgemm::detail
