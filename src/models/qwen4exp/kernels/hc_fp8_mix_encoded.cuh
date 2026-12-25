@@ -291,6 +291,88 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads,
         }
     }
 }
+constexpr int kDownFusedRowStride = 80;
+constexpr int kDownFusedWarpStageBytes = 8 * kDownFusedRowStride;
+constexpr int kDownFusedStageBytes = 16 * kDownFusedWarpStageBytes;
+constexpr int kDownFusedSmem = 2 * kDownFusedStageBytes;
+
+template <bool Inject>
+__global__ __launch_bounds__(512, 2) void down_fused_sm89(
+    const std::uint8_t* __restrict__ activation, const std::uint8_t* __restrict__ weight,
+    const Bf* __restrict__ down_scales, const float* __restrict__ controls,
+    float* __restrict__ values, float* __restrict__ inject_out, int columns) {
+    extern __shared__ __align__(128) unsigned char down_fused_storage[];
+    const int tid = threadIdx.x, part = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, q = lane & 3;
+    const int row0 = blockIdx.x * 8;
+    const std::uint8_t* wbase = weight + (std::size_t)(row0 + g) * G::kTotal + part * 512 + q * 16;
+    auto stage_w = [&](int stage, int step) {
+        cp_async<16, Cache::cg>(down_fused_storage + stage * kDownFusedStageBytes + part * kDownFusedWarpStageBytes +
+                                    g * kDownFusedRowStride + q * 16,
+                                wbase + step * 64);
+        cp_commit();
+    };
+    stage_w(0, 0);
+    float c[4]{};
+#pragma unroll
+    for (int step = 0; step < 8; ++step) {
+        if (step + 1 < 8) stage_w((step + 1) & 1, step + 1);
+        if (step + 1 < 8)
+            cp_wait<1>();
+        else
+            cp_wait<0>();
+        __syncwarp();
+        const std::uint8_t* ws =
+            down_fused_storage + (step & 1) * kDownFusedStageBytes + part * kDownFusedWarpStageBytes + g * kDownFusedRowStride;
+#pragma unroll
+        for (int h32 = 0; h32 < 2; ++h32) {
+            const int k_off = part * 512 + step * 64 + h32 * 32;
+            unsigned a0 = 0U, a1 = 0U, a2 = 0U, a3 = 0U;
+            if (g < columns) {
+                const std::uint8_t* xr = activation + (std::size_t) g * G::kTotal + k_off;
+                a0 = __ldg(reinterpret_cast<const unsigned*>(xr + 4 * q));
+                a2 = __ldg(reinterpret_cast<const unsigned*>(xr + 16 + 4 * q));
+            }
+            if (g + 8 < columns) {
+                const std::uint8_t* xr = activation + (std::size_t) (g + 8) * G::kTotal + k_off;
+                a1 = __ldg(reinterpret_cast<const unsigned*>(xr + 4 * q));
+                a3 = __ldg(reinterpret_cast<const unsigned*>(xr + 16 + 4 * q));
+            }
+            const unsigned b0 = *reinterpret_cast<const unsigned*>(ws + h32 * 32 + 4 * q);
+            const unsigned b1 = *reinterpret_cast<const unsigned*>(ws + h32 * 32 + 16 + 4 * q);
+            mma_fp8_e4m3(c[0], c[1], c[2], c[3], a0, a1, a2, a3, b0, b1);
+        }
+    }
+    __syncthreads();
+    float* partial = reinterpret_cast<float*>(down_fused_storage);
+    if (g < columns) {
+        partial[(part * columns + g) * 8 + 2 * q] = c[0];
+        partial[(part * columns + g) * 8 + 2 * q + 1] = c[1];
+    }
+    if (g + 8 < columns) {
+        partial[(part * columns + g + 8) * 8 + 2 * q] = c[2];
+        partial[(part * columns + g + 8) * 8 + 2 * q + 1] = c[3];
+    }
+    __syncthreads();
+    if (tid < columns * 8) {
+        const int t = tid >> 3, r = tid & 7;
+        float sum = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 16; ++p)
+            sum = fmaf(partial[(p * columns + t) * 8 + r], controls[t * 16 + p], sum);
+        values[t * G::kRank + row0 + r] = silu(sum * __bfloat162float(down_scales[row0 + r]) * .25F);
+    }
+    if constexpr (Inject) {
+        if (blockIdx.x == 0 && tid < columns * 4) {
+            const int t = tid >> 2, s = tid & 3;
+            float dot = 0.0f;
+#pragma unroll
+            for (int p = 0; p < 16; ++p)
+                dot += controls[columns * 16 + (t * 16 + p) * 4 + s];
+            inject_out[t * 4 + s] = dot;
+        }
+    }
+}
 #endif  // BASALT_CUDA_CC >= 90
 
 template <class Sg>

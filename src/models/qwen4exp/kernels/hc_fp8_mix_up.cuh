@@ -102,6 +102,26 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     stage_input(0, 0);
     cp_commit();
     if constexpr (Latent) {
+#if BASALT_CUDA_CC < 90
+        static_assert(Groups == 1 && 2 * Threads == Sg::kRank);
+        for (int t = warp; t < output.columns; t += 4) {
+            float v[8];
+            float mx = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                v[k] = latent[t * Sg::kRank + lane + k * 32];
+                mx = fmaxf(mx, fabsf(v[k]));
+            }
+            mx = warp_max(mx);
+            const float scale = mx > 0 ? mx / 448.F : 0.F;
+            const float inverse = scale > 0 ? 1.F / scale : 0.F;
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                x[t * Group + fp8_mma_shared_byte<S>(t, lane + k * 32)] =
+                    __nv_cvt_float_to_fp8(v[k] * inverse, __NV_SATFINITE, __NV_E4M3);
+            if (lane == 0) scales[t] = scale;
+        }
+#else
         static_assert(Groups == 1 && 2 * Threads == Sg::kRank);
         __shared__ float maxima[Threads / 32];
         for (int t = 0; t < output.columns; ++t) {
@@ -120,6 +140,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
             if (tid == 0) scales[t] = scale;
             __syncthreads();
         }
+#endif
         if (staged != nullptr && tid < 32 * output.columns) {
             const int t = tid / 32, stream = tid % 32 / 8, f = tid % 8;
             const std::int64_t at = std::int64_t(t) * Sg::kTotal + stream * Sg::kWidth + row_begin / Sg::kStreams + f;

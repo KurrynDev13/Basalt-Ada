@@ -216,6 +216,35 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
 void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bool dependent_down) {
     const int m = r.in.columns;
     const bool inject = r.inject != nullptr;
+#if BASALT_CUDA_CC < 90
+    if (m <= 16) {
+        using Sg = Segment<16, 16>;
+        using S = GroupedUpSchedule<Sg, 16>;
+        const UpOutput output{s.normalized, r.mixed, m};
+        with_mode(mode, [&]<Mode M>() {
+            const auto submit = [&]<bool Inject>() {
+                launch_pdl(combine_stream_encode<Sg, M, Inject>, dim3(m * G::kStreams), dim3(256), 0, stream, r.in,
+                           r.inject, s.codes, s.controls, s.normalized);
+                FP8_TMA_CUDA_CHECK(cudaGetLastError());
+                down_fused_sm89<Inject><<<dim3(G::kRank / 8), dim3(512), kDownFusedSmem, stream>>>(
+                    s.codes, r.down.codes, reinterpret_cast<const Bf*>(r.down.scales), s.controls, s.partials,
+                    r.inject_out, m);
+                FP8_TMA_CUDA_CHECK(cudaGetLastError());
+            };
+            if (inject)
+                submit.template operator()<true>();
+            else
+                submit.template operator()<false>();
+        });
+        constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
+        const int bytes = prepare_shared<S::kSharedBytes, kernel>();
+        kernel<<<dim3(G::kTotal / S::kBlockRows), S::kThreads, bytes, stream>>>(
+            (const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
+            reinterpret_cast<const Bf*>(r.up.scales), output, s.partials, (const float*) nullptr, (float*) nullptr);
+        FP8_TMA_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
     with_mode(mode, [&]<Mode M>() {
         const auto submit = [&]<bool Inject>() {
             with_segments(m, [&]<class Sg, int T, int Stages>() {
@@ -302,10 +331,14 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
+#if BASALT_CUDA_CC < 90
+    launch_encoded(r, mode, s, stream, true);
+#else
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
+#endif
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
