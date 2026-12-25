@@ -485,6 +485,11 @@ inline bool merge_scale_ok(int64_t rank, double alpha, float& scale_out, std::st
               ") does not fit in float32";
         return false;
     }
+    if (s == 0.0f) {   // a ratio below the smallest subnormal casts to zero and would silently discard every delta
+        err = "the scale alpha/rank (" + num_to_words(alpha) + " / " + std::to_string(rank) +
+              ") underflows to zero in float32; the delta would fall below quantization resolution";
+        return false;
+    }
     scale_out = s;
     return true;
 }

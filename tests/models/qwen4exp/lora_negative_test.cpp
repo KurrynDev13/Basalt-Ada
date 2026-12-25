@@ -446,6 +446,10 @@ int main() {
         expect_refuse(!li::merge_scale_ok(1, 1e39, s, e2), e2, "does not fit in float32",
                       "an alpha whose ratio overflows the float cast");
         check(li::merge_scale_ok(1, 3.0e38, s, e2) && std::isfinite(s), "a huge but representable scale passes");
+        expect_refuse(!li::merge_scale_ok(1, 1e-46, s, e2), e2, "underflows to zero",
+                      "an alpha whose ratio underflows the smallest subnormal is refused instead of merging nothing");
+        check(li::merge_scale_ok(1, 2e-45, s, e2) && s != 0.0f && std::isfinite(s),
+              "a representable denormal scale passes");
 
         // merge_rows marks overflowed rows instead of writing garbage codes: NaN scales leave those rows untouched.
         const int64_t in = 4, out = 2, rank = 1;
