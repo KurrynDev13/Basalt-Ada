@@ -651,8 +651,12 @@ bool Engine::xq_round(bool defer_copies) {
                     basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s", (int) ev.layer, (int) ev.slot,
                                       cudaGetErrorString(cudaGetLastError()));
                 }
-                (void) cudaEventRecord(xq_out_ev_, xq_out_stream_);
-                (void) cudaStreamQuery(xq_out_stream_);
+                if (cudaEventRecord(xq_out_ev_, xq_out_stream_) != cudaSuccess) {   // no event: drain the stream the slow way so its copies are accounted for
+                    basalt::log::warn("basalt serve", "the eviction stream's event could not be recorded: %s",
+                                      cudaGetErrorString(cudaGetLastError()));
+                    if (cudaStreamSynchronize(xq_out_stream_) != cudaSuccess)
+                        basalt::log::warn("basalt serve", "the eviction stream failed: %s", cudaGetErrorString(cudaGetLastError()));
+                } else (void) cudaStreamQuery(xq_out_stream_);
                 for (size_t i = 0; i < xq.size(); ++i) {
                     const XSwap& x = xq[i];
                     const uint8_t* b = srcp->blob(x.layer, x.in);
