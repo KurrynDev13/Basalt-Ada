@@ -562,7 +562,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                                    L.gu_type, L.up_type); \
                 std::exit(1); \
             } \
-            const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y); \
+            const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), gu2_group_rows(ggu.y)); \
             native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
             break; \
         }
