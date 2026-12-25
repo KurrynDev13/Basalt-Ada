@@ -464,10 +464,24 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     # the model's exported template, else the bundled one
     template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
         (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
+    # the dialect, which also reads the reply back, stays the pack's: its markers are the model's, whatever renders
+    # the conversation
     dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
     if cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
         print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
-    svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
+    given = None
+    if a.chat_template_file:
+        if not dialect.uses_template_source:
+            raise ModelError(f"--chat-template-file: {dialect.name} writes its chat with its own encoder, not with Jinja")
+        from jinja2 import TemplateError      # the template's own failures, named by the file that holds it
+        try:
+            template = Path(a.chat_template_file).read_text(encoding="utf-8")
+            # built here, so a template that cannot be read or compiled stops the start, not the first request
+            given = dialect.template(template)
+        except (OSError, ValueError, TemplateError) as e:
+            raise ModelError(f"--chat-template-file {a.chat_template_file}: {e}") from None
+        print(tagged("model", f"{cfg.get('model_name', 'basalt')}: chat template {a.chat_template_file}"), flush=True)
+    svc = Service(engine, tok, given if given is not None else Lazy(lambda: dialect.template(template)),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect,
