@@ -276,11 +276,12 @@ class TestLegacyPack(unittest.TestCase):
         self.assertIn("blk.0.attn_q.weight", meta["dflash2"]["tensors"])
 
     def test_every_index_row_lies_inside_its_section(self):
-        before = ModelFile(str(self.pack))
+        m = ModelFile(str(self.pack))
+        before = {sec: m.read(sec) for sec in ("dense.index", "mtp/dense.index")}
         self.adapt()
         m = ModelFile(str(self.pack))
-        for sec in ("dense.index", "mtp/dense.index"):
-            self.assertEqual(m.read(sec), before.read(sec), sec)
+        for sec, text in before.items():
+            self.assertEqual(m.read(sec), text, sec)
         for line in m.read("dense.index").decode().splitlines():
             if line and not line.startswith("#"):
                 f = line.split()
@@ -389,6 +390,19 @@ class TestLegacyPack(unittest.TestCase):
                 self.assertEqual(self.pack.read_bytes(), before, (sub, at))
             entry = next(e for e in range(HEADER.size, HEADER_BYTES, ENTRY.size) if good[e:e + 5] == b"meta\0")
             other = HEADER.size + (ENTRY.size if entry == HEADER.size else 0)
+            for at in (16, len(good) - 1):   # the file's bytes, the padding
+                f.write_bytes(good[:at] + bytes([good[at] ^ 1]) + good[at + 1:])
+                with self.assertRaises(SystemExit):
+                    self.roll_back()
+                self.assertEqual(self.pack.read_bytes(), before, (sub, at))
+            digest = self.undo / (sub + ".sha256")
+            hashes = digest.read_bytes()
+            f.write_bytes(good)
+            digest.write_bytes(hashes[:-1])
+            with self.assertRaises(SystemExit):
+                self.roll_back()
+            self.assertEqual(self.pack.read_bytes(), before, sub)
+            digest.write_bytes(hashes)
             f.write_bytes(good[:entry + 64] + good[other + 64:other + 72] + good[entry + 72:])   # meta over a section
             with self.assertRaises(SystemExit):
                 self.roll_back()
@@ -418,6 +432,19 @@ class TestLegacyPack(unittest.TestCase):
             self.roll_back()
         self.assertEqual(self.pack.read_bytes(), before)
 
+    def test_roll_back_leaves_a_later_meta_alone(self):
+        self.adapt()
+        data = self.dir / "data.bin"
+        data.write_bytes(ModelFile(str(self.pack)).read("dflash2/data"))
+        undo_append(str(self.pack), str(self.undo / "dflash2"))
+        meta = json.loads(ModelFile(str(self.pack)).read("meta"))
+        append_section(str(self.pack), "dflash2/data", str(data), json.dumps({**meta, "name": "other"}).encode(),
+                       str(self.dir / "u2"))
+        before = self.pack.read_bytes()
+        with self.assertRaises(SystemExit):
+            self.roll_back()
+        self.assertEqual(self.pack.read_bytes(), before)
+
     def test_roll_back_with_the_first_step_missing_changes_nothing(self):
         self.adapt()
         (self.undo / "hc8").rename(self.dir / "gone")
@@ -425,6 +452,27 @@ class TestLegacyPack(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.roll_back()
         self.assertEqual(self.pack.read_bytes(), before)
+
+    def test_roll_back_with_a_hash_file_missing_or_damaged_changes_nothing(self):
+        self.adapt()
+        before = self.pack.read_bytes()
+
+        def refused(what):
+            with self.assertRaises(SystemExit):
+                self.roll_back()
+            self.assertEqual(self.pack.read_bytes(), before, what)
+        for sub in ("hc8", "gguf_extra", "dflash2"):
+            f = self.undo / (sub + ".sha256")
+            good = f.read_bytes()
+            for at in (0, 32, 64):   # the section, the meta, the header
+                f.write_bytes(good[:at] + bytes([good[at] ^ 1]) + good[at + 1:])
+                refused((sub, at))
+            f.unlink()
+            refused((sub, "missing"))
+            f.write_bytes(good)
+        (self.undo / "hc8").rename(self.dir / "gone")
+        (self.undo / "hc8.sha256").write_bytes(b"")
+        refused("the first step and its hashes")
 
     def test_roll_back_after_an_earlier_version_stopped_at_an_index(self):
         before = self.pack.read_bytes()

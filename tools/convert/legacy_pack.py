@@ -39,7 +39,8 @@ import hc8 as H
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from model_file import ENTRY, HEADER, TENSOR_ALIGN, ModelFile, append_section, undo_append, undo_state  # noqa: E402
+from model_file import (  # noqa: E402
+    ENTRY, HEADER, HEADER_BYTES, TENSOR_ALIGN, ModelFile, append_section, undo_append, undo_state)
 
 TYPE_F32, TYPE_Q8_0, TYPE_BF16 = 0, 8, 30
 
@@ -126,11 +127,15 @@ def _digest_file(undo_dir: pathlib.Path, sub: str) -> pathlib.Path:
 
 
 def _append(pack: pathlib.Path, name: str, blob: bytes, meta: bytes, undo_dir: pathlib.Path) -> None:
-    """One step: its section's hash is kept first, so the undo knows the section from a later one of that name."""
+    """One step. The hashes of its section, the new meta and the header it replaces are kept first, so the undo knows the
+    section from a later one of that name and its own state from a damaged one."""
     sub = dict(STEPS)[name]
     undo_dir.mkdir(parents=True, exist_ok=True)
+    with open(pack, "rb") as f:
+        head = f.read(HEADER_BYTES)
     with open(_digest_file(undo_dir, sub), "wb") as f:
-        f.write(hashlib.sha256(blob).digest())
+        for part in (blob, meta, head):
+            f.write(hashlib.sha256(part).digest())
         f.flush()
         os.fsync(f.fileno())
     with _tempfile() as tmp:
@@ -141,22 +146,34 @@ def _append(pack: pathlib.Path, name: str, blob: bytes, meta: bytes, undo_dir: p
 def undo_legacy_pack(pack: str, undo_dir: str) -> None:
     """Restores the pack --legacy-pack changed, bit for bit: the indexes first, then the sections, last one first.
     Everything is compared before the first write, so another pack, one with a section added since, or a damaged undo
-    directory leaves it as it is. (Earlier versions kept no hash of a step's section: with their directories a later
-    section that took the name of the last one is taken for it, and a missing first step is not noticed.)"""
+    directory leaves it as it is. (Earlier versions kept no hashes. With their directories, or with every hash file gone,
+    a later section or meta in the place of the last step's is taken for it, and a missing first step or a small damage
+    to a saved header is not noticed.)"""
     d = pathlib.Path(undo_dir)
     m = ModelFile(pack, one_file=True)
     cur = m.sections
     if "meta" not in cur:
         raise ValueError(f"{pack}: has no meta section")
-    digest = {name: f.read_bytes() for name, sub in STEPS if (f := _digest_file(d, sub)).exists() and f.stat().st_size == 32}
+    digest = {}   # section: the hashes of it, of the meta written with it and of the header before it
     for name, sub in STEPS:
-        if name in digest and name in cur and cur[name][2] == digest[name] and not (d / sub).exists():
-            raise ValueError(f"{undo_dir}: the state of the step {sub} is missing")
+        f = _digest_file(d, sub)
+        if f.exists():
+            got = f.read_bytes()
+            digest[name] = got[:32], got[32:64], got[64:]
+            if name in cur and not (d / sub).exists():
+                raise ValueError(f"{undo_dir}: the state of the step {sub} is missing, or another run added {name} since; "
+                                 "undo that one first")
     kept = [(name, d / sub) for name, sub in STEPS if (d / sub).exists()]
+    for name, sub in kept:
+        if digest and name not in digest:   # earlier versions kept a hash for no step
+            raise ValueError(f"{sub}.sha256 is missing")
     steps = []   # (section, its undo directory, the file's bytes and sections before it)
     for i, (name, sub) in enumerate(kept):
         try:
-            steps.append((name, sub, *undo_state(str(sub))[2:]))
+            head, _, *state = undo_state(str(sub))
+            if name in digest and hashlib.sha256(head).digest() != digest[name][2]:
+                raise ValueError(f"{sub}: header.bin or its hash is damaged")
+            steps.append((name, sub, *state))
         except (ValueError, OSError):
             # append_section keeps its state before it touches the pack: only the last step can have stopped there
             if i + 1 < len(kept) or name in cur:
@@ -179,10 +196,12 @@ def undo_legacy_pack(pack: str, undo_dir: str) -> None:
     for step, (_, sub, _, after) in zip(steps, steps[1:]):
         if not follows(after, step):
             raise ValueError(f"{undo_dir}: the state of a step before {sub.name} is missing")
+        if step[0] in digest and digest[step[0]][:2] != (after[step[0]][2], after["meta"][2]):
+            raise ValueError(f"{step[1]}.sha256 is damaged")
     # the last step the pack still holds; none after an undo that was cut short at its end: the first is repeated
     held = [i for i, step in enumerate(steps) if follows(cur, step, *INDEXES)
             and (i + 1 == len(steps) or all(cur[k] == steps[i + 1][3][k] for k in (step[0], "meta")))
-            and digest.get(step[0], cur[step[0]][2]) == cur[step[0]][2]]
+            and (step[0] not in digest or digest[step[0]][:2] == (cur[step[0]][2], cur["meta"][2]))]
     if not held and (rest(cur, *INDEXES) != rest(first, *INDEXES) or cur["meta"] != first["meta"]):
         raise ValueError(f"{pack}: does not match {undo_dir}, or a section was added since; undo that one first")
     todo = steps[:max(held, default=0) + 1]
