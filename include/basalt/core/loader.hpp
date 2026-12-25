@@ -138,6 +138,9 @@ public:
     bool unbuffered() const;
     /// Whether the loader's live staging buffers are page-locked (false when unallocated or after falling back).
     bool staging_pinned() const;
+    /// The least a plan's plain reads add up to for the loader to take them in file order, neighbours in one read whatever their
+    /// destinations (1 GiB; a test sets less).
+    void set_in_order_bytes(uint64_t bytes);
     /// Fault injection for tests: fail pinned staging allocations (`cudaHostAlloc`) to exercise pageable fallback.
     void set_fail_pinned_staging(bool fail);
 

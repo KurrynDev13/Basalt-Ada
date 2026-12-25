@@ -38,7 +38,7 @@ using namespace basalt::core;
 namespace loader_test {
 
 // ranges at every kind of offset and length, into one host buffer each
-void host_ranges(const TestFile& f, int threads) {
+void host_ranges(const TestFile& f, int threads, bool in_order = false) {
     struct R { uint64_t off, len; };
     const R ranges[] = {{0, 4096}, {1, 5}, {4095, 2}, {12345, 3 << 20}, {4096, 16 << 20}, {777, (17 << 20) + 13},
                         {(5u << 20) + 3, 35u << 20}, {f.bytes.size() - 100, 100}, {0, f.bytes.size()}};
@@ -55,12 +55,73 @@ void host_ranges(const TestFile& f, int threads) {
         plan.add(it);
     }
     Loader loader(threads);
+    if (in_order) loader.set_in_order_bytes(0);
     std::string err;
     check(loader.run(plan, err), "host ranges run");
     for (size_t i = 0; i < out.size(); ++i) {
         check(std::memcmp(out[i].data(), f.bytes.data() + ranges[i].off, ranges[i].len) == 0, "host range bytes");
         check(out[i][ranges[i].len] == 0xEE, "host range wrote past its end");
     }
+}
+
+// A plan read in file order: neighbours in the file with scattered destinations, on the card and in RAM, some ranges for both, with
+// gaps of every size, an item longer than a read and a converted one; every byte lands once and the bar counts what the plan counts.
+void file_order(const TestFile& f) {
+    int devices = 0;
+    const bool dev = cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
+    (void) cudaGetLastError();
+    std::mt19937_64 rng(11);
+    struct Want { uint64_t off, len; uint8_t* host; uint8_t* card; };
+    std::vector<Want> want;
+    LoadPlan plan;
+    const int file = plan.file(f.path);
+    std::vector<uint8_t> host(f.bytes.size() * 2, 0xEE);
+    uint8_t* card = nullptr;
+    if (dev) check(cudaMalloc(&card, f.bytes.size()) == cudaSuccess, "the test's device memory");
+    std::vector<LoadItem> items;
+    uint64_t at = 5, h = 0, c = 0;
+    const auto put = [&](uint64_t len, bool to_card) {
+        LoadItem it;
+        it.file = file, it.off = at, it.bytes = len;
+        if (to_card) it.dev = card + c, it.device = 0, want.push_back({at, len, nullptr, card + c}), c += len;
+        else it.host = host.data() + h, want.push_back({at, len, it.host, nullptr}), h += len + 64;
+        items.push_back(it);
+    };
+    while (at + (18u << 20) < f.bytes.size()) {
+        const uint64_t len = items.size() == 3 ? (17u << 20) + 77 : 1 + rng() % (3u << 20);
+        const int kind = (int) (rng() % 4);   // card, RAM, or a card's bytes mirrored in RAM
+        put(len, card != nullptr && kind != 1);
+        if (card != nullptr && kind == 2) put(len, false);
+        at += len + (rng() % 3 ? 0 : rng() % (600u << 10));
+    }
+    std::shuffle(items.begin(), items.end(), rng);
+    for (const LoadItem& it : items) plan.add(it);
+    LoadItem half;   // converted: read the ordinary way beside the others
+    half.file = file, half.off = 0, half.bytes = 4096, half.conv = Conv::Bf16ToF32;
+    std::vector<float> wide(2048);
+    half.host = (uint8_t*) wide.data();
+    plan.add(half);
+    Loader loader(4);
+    loader.set_in_order_bytes(0);
+    std::string err;
+    check(loader.run(plan, err), "file order runs");
+    std::vector<uint8_t> back(f.bytes.size());
+    bool ok = true;
+    for (const Want& w : want) {
+        const uint8_t* got = w.host;
+        if (w.card != nullptr) ok = ok && cudaMemcpy(back.data(), w.card, w.len, cudaMemcpyDeviceToHost) == cudaSuccess, got = back.data();
+        ok = ok && std::memcmp(got, f.bytes.data() + w.off, w.len) == 0 && (w.host == nullptr || w.host[w.len] == 0xEE);
+    }
+    check(ok && want.size() > 8, "file order bytes");
+    bool conv = true;
+    for (size_t i = 0; i < wide.size(); ++i) {
+        uint16_t b;
+        std::memcpy(&b, f.bytes.data() + 2 * i, 2);
+        const uint32_t v = (uint32_t) b << 16;
+        conv = conv && std::memcmp(&v, &wide[i], 4) == 0;
+    }
+    check(conv, "a converted item beside them");
+    if (card != nullptr) cudaFree(card);
 }
 
 // adjacent items in the file and the destination become one; the count follows
@@ -697,6 +758,8 @@ int main() {
     TestFile f((size_t) 40 << 20 | 777);
     host_ranges(f, 1);
     host_ranges(f, 8);
+    host_ranges(f, 8, true);
+    file_order(f);
     coalescing(f);
     shares_by_target();
     ram_table(f);
