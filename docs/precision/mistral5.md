@@ -88,7 +88,7 @@ card in the same way as the main card's.
 
 ## Short reads
 
-A read of 321 to 512 rows runs in decode windows when experts are off the card, not as a chunk
+Without `--gpu-mode tensor`, a read of 321 to 512 rows runs in decode windows when experts are off the card, not as a chunk
 ([Prompt and decode](../models/mistral5.md#prompt-and-decode)). The suite scores through windows and does not see how a
 prompt was read, so this was scored directly: the first 325 to 505 tokens of 191 of its conversations read as the prompt
 into an empty cache, the 96 assistant rows after them scored (18,336 rows, `--spec 0`), on an `sm_89` card with 8 GB and

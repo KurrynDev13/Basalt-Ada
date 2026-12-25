@@ -139,8 +139,9 @@ int Session::tail_from() const {
     return m_.experts_off() ? kTailFrom : 2 * kRows;
 }
 
-// The limit for every piece of a read of n rows: a longer read leaves its last piece the lower one.
-int Session::read_from(int n) const { return n > chunk_from() ? tail_from() : chunk_from(); }
+// The limit for every piece of a read of n rows: a longer read leaves its last piece the lower one, also when the server
+// hands the pieces over one by one (the prompt path is then still open).
+int Session::read_from(int n) const { return n > chunk_from() || prompt_->began() ? tail_from() : chunk_from(); }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
