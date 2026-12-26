@@ -118,7 +118,21 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
+    // a same-reply continuation re-applies the edit at the reply boundary, once the prompt rows up to it are read;
+    // only when the read starts at or before the boundary, and only when the state was rebuilt (not live), so a
+    // live edited state never replays and a rebuilt one always does
+    int64_t lptune_at = req_reply > 0 && req_reply < n && req_reply >= resume && runtime_.o.lptune && !runtime_.live_ok
+                            ? req_reply : -1;
+    lptune_stop_at = lptune_at;
+    // a resume exactly at the boundary skips the stop loop; replay it before reading further
+    if (lptune_at >= 0 && lptune_at <= at) {
+        const basalt::model::Result rr = replay_lptune_at(lptune_at);
+        if (!rr.ok()) { runtime_.err = rr.message; return Flow::error; }
+        lptune_at = -1;
+        lptune_stop_at = -1;
+    }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    if (lptune_at >= 0) stops.push_back(lptune_at);
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     std::sort(stops.begin(), stops.end());
     // the last window of the last windowed part carries the last prompt token too: the first generated
@@ -136,6 +150,12 @@ Flow Request::read_prompt() {
         const auto start = time_media ? Clock::now() : Clock::time_point{};
         const int64_t begin = at;
         const Flow flow = read_to(to);
+        if (lptune_at >= 0 && at >= lptune_at) {
+            const basalt::model::Result rr = replay_lptune_at(lptune_at);
+            if (!rr.ok()) { runtime_.err = rr.message; return Flow::error; }
+            lptune_at = -1;
+            lptune_stop_at = -1;
+        }
         if (time_media && flow == Flow::proceed && at > begin) {
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);
