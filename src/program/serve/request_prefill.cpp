@@ -167,6 +167,8 @@ Flow Request::read_prompt() {
     mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     mark_first_phase(FirstTokenTiming::PromptEnd);
+    // A fully reused prefix skips read_to, including its cancellation checks.
+    if (!cancelled && runtime_.halted()) cancelled = true;
     const auto t_end = Clock::now();
     prompt_ms = std::chrono::duration<double, std::milli>(t_end - r0).count();
     read_ms = std::chrono::duration<double, std::milli>(t_end - read_t0).count();   // the net read: RESUME to here
