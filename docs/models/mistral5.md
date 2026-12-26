@@ -80,6 +80,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   not MXFP4) it stages one layer at a time, and keeps to that where it fits even if making room for it takes a layer past
   64. Where slices apply (the first case) only they are tried: a read whose slices do not fit runs as windows. The flag has
   no effect with `--gpu-mode tensor`.
+  On a fresh text read with MTP and one slot, a sliced pass can use part of the idle output matrix for more chunks.
+  This keeps the chunk and slice widths unchanged. The planner requires at least three fewer passes and at most
+  half the original pass count. It first checks host memory above the RAM reserve, then saves the borrowed bytes
+  in system RAM. If that memory is unavailable, the original plan stands. After the read, including cancellation,
+  the engine restores and verifies the saved bytes before decode. A failed restore requires reloading the model.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
