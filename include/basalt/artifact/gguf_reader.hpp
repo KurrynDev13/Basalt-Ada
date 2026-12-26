@@ -108,6 +108,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "NVFP4_PLANES";
     case 46:
         return "MXFP8";
+    case 144:
+        return "TQ1_G";
     // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
     case 162:
         return "EXL3_1";
@@ -298,6 +300,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 46:   // MXFP8: 128 values in four 32-value sub-blocks (4 UE8M0 scales + 128 E4M3 codes)
         elems = 128;
         bytes = 132;
+        return true;
+    case 144:  // TQ1_G: 256 values in 58 bytes (trits, gain indices, log scales; kernels/cuda/iq_kernels_tq1g.cuh)
+        elems = 256;
+        bytes = 58;
         return true;
     case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + K-bit steps; 160 here, a tensor's own width in block_geometry(TensorInfo)
         elems = 160;

@@ -34,6 +34,14 @@ __device__ __forceinline__ void put(H16* o, int i, float v) { o[i].v = __half_as
 __device__ __forceinline__ void put(float* o, int i, float v) { o[i] = v; }
 
 __constant__ int8_t kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+// the E2M1 values doubled (kvalues_fp4) and NVFP4's UE4M3 sub-block scale, half the byte value as ggml decodes it
+__constant__ int8_t kv_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+__device__ __forceinline__ float ue4m3_half(uint32_t x) {
+    const uint32_t v = x & 0x7Fu;
+    const uint32_t e = v >> 3, m = v & 7;
+    const float r = e == 0 ? (float) m * (1.0f / 1024.0f) : __uint_as_float(((e + 119) << 23) | (m << 20));
+    return v == 0x7Fu ? 0.0f : r;
+}
 
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
     if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
@@ -43,7 +51,41 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
 // One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
 template <int TYPE, typename T>
 __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row, T* out) {
-    if constexpr (TYPE == 42) {                                   // Q2_0: 64 per block of 18 B
+    if constexpr (TYPE == 40) {                                   // NVFP4: 64 values a block of 36 B (d[4], qs[32]); two groups of 32
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 36;
+        const int half = gi_in_row & 1;                           // sub-blocks 2 half and 2 half + 1
+        for (int sb = 0; sb < 2; ++sb) {
+            const int s = 2 * half + sb;
+            const float sc = ue4m3_half(b[s]);
+            const uint8_t* q = b + 4 + 8 * s;
+            for (int j = 0; j < 8; ++j) {
+                put(out, sb * 16 + j, (float) kv_fp4[q[j] & 0x0F] * sc);
+                put(out, sb * 16 + j + 8, (float) kv_fp4[q[j] >> 4] * sc);
+            }
+        }
+    } else if constexpr (TYPE == 144) {                          // TQ1_G: 256 per block of 58 B, 8 groups of 32
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 58;
+        const int g32 = gi_in_row % 8;                            // 32-value group inside the block
+        static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+        static const float gain[4] = {0.62f, 0.86f, 1.12f, 1.48f};
+        uint8_t u[32];
+        for (int c2 = 0; c2 < 2; ++c2) {                          // two 16-weight chunks
+            const int c = 2 * g32 + c2;
+            uint8_t d16[16];
+            if (c < 10) {
+                const uint8_t p3 = pow3[c >> 1];
+                for (int j = 0; j < 16; ++j) d16[j] = (uint8_t) ((((uint16_t) (uint8_t) (b[16 * (c & 1) + j] * p3)) * 3) >> 8);
+            } else if (c < 15) {
+                const uint8_t p3 = pow3[c - 10];
+                for (int j = 0; j < 16; ++j) d16[j] = (uint8_t) ((((uint16_t) (uint8_t) (b[32 + j] * p3)) * 3) >> 8);
+            } else {
+                for (int j = 0; j < 16; ++j) d16[j] = (uint8_t) ((((uint16_t) (uint8_t) (b[48 + (j & 3)] * pow3[j >> 2])) * 3) >> 8);
+            }
+            const float a = gain[(b[52 + (c >> 2)] >> (2 * (c & 3))) & 3] *
+                            exp2f((float) ((int) b[56 + (c >> 3)] - 128) * (1.0f / 24.0f));
+            for (int j = 0; j < 16; ++j) put(out, 16 * c2 + j, (float) ((int) d16[j] - 1) * a);
+        }
+    } else if constexpr (TYPE == 42) {                            // Q2_0: 64 per block of 18 B
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 18;
         const float d = h2f(b);
         const int e0 = (gi_in_row % 2) * 32;
@@ -202,6 +244,8 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 14: block_elems = 256; block_bytes = 210; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
+    case 40: block_elems = 64; block_bytes = 36; return true;
+    case 144: block_elems = 256; block_bytes = 58; return true;
     default: return false;
     }
 }
@@ -235,6 +279,8 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     case 20: DEQUANT_CASE(20);
     case 23: DEQUANT_CASE(23);
     case 42: DEQUANT_CASE(42);
+    case 40: DEQUANT_CASE(40);
+    case 144: DEQUANT_CASE(144);
     }
 #undef DEQUANT_CASE
     const cudaError_t e = cudaGetLastError();
