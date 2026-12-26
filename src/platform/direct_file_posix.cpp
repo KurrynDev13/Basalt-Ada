@@ -569,6 +569,11 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
     return finish_open(path, err, workers == 0 ? 64 : workers);
 }
 
+bool DirectFile::open_again(const DirectFile& other, const std::string& path, std::string& err, int workers) {
+    if (!other.is_open()) { err = "DirectFile: not open: " + path; return false; }
+    return open(path, err, workers, other.impl_->no_buffering ? FileCache::Bypass : FileCache::Use, other.impl_->fd);
+}
+
 bool DirectFile::finish_open(const std::string& path, std::string& err, int workers) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
