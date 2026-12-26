@@ -205,7 +205,7 @@ int Engine::init_verify() {
     // A lone active slot can bind the solo graphs even on a multi-slot server. Batched commits
     // still use the segmented kernels, whose per-slot bound is independent of the solo width.
     const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);
-    const int single = o.batch > 1 && !wide_lookup() ? segment : std::min(o.spec, basalt::kernels::kVerifySegMaxT);
+    const int single = cli::solo_graph_rows(o, df_on);
     // Borrow rows already provisioned for batch decode. Keep the MTP buffers and ordinary windows at --spec.
     using basalt::program::GpuMode;
     if (o.serve && o.batch > 1 && mtp_on && !dm_on && !df_on && o.suffix_draft > 0 &&

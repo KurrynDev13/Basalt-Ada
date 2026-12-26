@@ -23,6 +23,7 @@ struct LateAsk {
     bool mtp = false;            ///< the MTP drafter runs (its graphs)
     bool prompt_reads = false;   ///< the prompt path reads in chunks (--prefill-chunk > 0)
     int window_slots = 0;        ///< the slots whose sessions run the batch windows (init_slots); 0: none
+    int solo_rows = 0;           ///< a lone sequence's widest window (cli::solo_graph_rows): one graph a width
     int64_t checkpoint_layers = 0;   ///< the first card's layers with a prompt cache (its spare running state); 0: none
     uint64_t draft_bind = 0;     ///< the drafter's bind (MtpDrafter, Dflash2Drafter, DmtpDrafter::bind_bytes)
     uint64_t pinned = 0;         ///< the host bytes locked after the cache (pinned_after_cache)
@@ -31,6 +32,10 @@ struct LateAsk {
 
 /// The verify windows' device buffers at `rows` rows: the window arena and, beside it, the slots' (init_slots).
 uint64_t window_bytes(const LateAsk& a, int rows);
+
+/// What the late allocations at `rows` window rows take beyond those at none, the batch windows' graphs aside: the buffers
+/// and the solo graphs of the widths past one glue tile. The rows a cache leaves room for are priced with it.
+uint64_t window_room(const LateAsk& a, int rows);
 
 /// The late allocations at `rows` window rows and a batch-graph budget of `graph_budget` bytes, item by item.
 struct LateBytes {

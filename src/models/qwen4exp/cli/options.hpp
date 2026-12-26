@@ -19,6 +19,13 @@ std::string profile_key(const basalt::core::Json& meta);
 // The file names under data/profiles the engine ships for the pack `key` names; empty for any other pack.
 std::vector<std::string> shipped_profiles(const std::string& key);
 
+// A lone request's windows may hold more than one segment's rows, filled from repeated text: the block drafter beside prompt
+// lookup, on one card, the whole K/V in VRAM.
+bool wide_lookup(const Options& o, bool block_drafter);
+// The rows of the widest window a lone sequence runs, one graph a width: the verifier takes them and the memory terms charge
+// them. A slot run without wide_lookup stays within one segment.
+int solo_graph_rows(const Options& o, bool block_drafter);
+
 // Resolve defaults after the model's sections and GPU roles are known.
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
 

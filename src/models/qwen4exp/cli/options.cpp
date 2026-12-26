@@ -40,6 +40,16 @@ std::vector<std::string> shipped_profiles(const std::string& key) {
     return {key + ".prof"};
 }
 
+bool wide_lookup(const Options& o, bool block_drafter) {
+    return block_drafter && o.suffix_draft > 0 && o.gpus.mode == basalt::program::GpuMode::One && o.kv_disk.empty() &&
+           !o.kv_resident;
+}
+
+int solo_graph_rows(const Options& o, bool block_drafter) {
+    const bool segment = o.batch > 1 && !wide_lookup(o, block_drafter);
+    return std::min(o.spec, segment ? basalt::kernels::kSegMaxT : basalt::kernels::kVerifySegMaxT);
+}
+
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // Built-in defaults for what is given nowhere: the fastest settings that need no knowledge of the machine.
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts

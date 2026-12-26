@@ -15,6 +15,10 @@ namespace basalt::models::qwen4exp::generate {
 namespace {
 /// The most a count of batch-window rows may take of the budget the start sets aside for their graphs.
 constexpr int64_t kGraphBytesPerCount = 22ll << 20;
+
+uint64_t solo_graphs(const LateAsk& a, int rows) {
+    return a.serve && a.one_card ? serve::solo_graph_bytes(std::min(rows, a.solo_rows)) * (a.slot0_is_solo ? 2 : 1) : 0;
+}
 }  // namespace
 
 uint64_t window_bytes(const LateAsk& a, int rows) {
@@ -22,6 +26,8 @@ uint64_t window_bytes(const LateAsk& a, int rows) {
     return basalt::core::Verifier::arena_bytes(*a.g, a.head, a.n_vocab, a.k, a.max_cells, rows) +
            basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows);
 }
+
+uint64_t window_room(const LateAsk& a, int rows) { return window_bytes(a, rows) + solo_graphs(a, rows) - solo_graphs(a, 0); }
 
 uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows) {
     if (!batch_windows) return 0;
@@ -39,7 +45,7 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
     if (a.prompt_reads) b.first += serve::kPromptLateBytes;
     if (a.one_card) {
         b.hist = serve::kHistSlots * sizeof(int32_t);
-        b.solo_graphs = serve::kSoloGraphBytes * (a.slot0_is_solo ? 2 : 1);
+        b.solo_graphs = solo_graphs(a, rows);
         b.first += basalt::kernels::sampler_wide_bytes((int) a.n_vocab);
     }
     if (a.mtp) b.draft_graphs = serve::kDraftGraphBytes;

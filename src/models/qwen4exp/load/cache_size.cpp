@@ -6,6 +6,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -194,6 +195,7 @@ int cache_size(Context& context) {
         la.mtp = *context.mtp_on;
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
+        la.solo_rows = cli::solo_graph_rows(o, *context.df_on);
         // the deferred checkpoint copy's spare device buffer: one running state of the first card's layers, its head
         // included (on a layer split too)
         la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? (multi_gpu ? (*context.split_at)[0] : g.n_layers) : 0;
@@ -203,8 +205,8 @@ int cache_size(Context& context) {
         if (o.peer_device >= 1) gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
-        const auto window_b = [&](int rows) -> int64_t { return (int64_t) window_bytes(la, rows); };
-        const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
+        const auto window_b = [&](int rows) -> int64_t { return (int64_t) window_room(la, rows); };
+        const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and what their rows add
         // the LPTune adapter is uploaded after the cache (Engine::init), so the late budget carries it
         const int64_t lptune_b = (o.lptune && o.lptune_strength > 0.f)
                                      ? (int64_t) basalt::core::cuda_malloc_bytes((uint64_t) 30 * 32 * 128 * (128 + 1) * sizeof(float))

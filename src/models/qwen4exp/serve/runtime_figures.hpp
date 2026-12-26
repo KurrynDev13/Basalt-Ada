@@ -31,8 +31,14 @@ namespace serve {
 
 /// The reserve (MiB) that the pipelined batch's second chain takes beyond the model's spare, on the first card.
 inline constexpr int kPipeReserveMib = 280;
-/// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's).
+/// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's) for windows
+/// of one glue tile's rows, and what each width past them adds to it.
 inline constexpr uint64_t kSoloGraphBytes = 48ull << 20;
+inline constexpr uint64_t kWideGraphBytes = 9ull << 20;
+/// That set's charge when its widest window holds `rows` rows.
+constexpr uint64_t solo_graph_bytes(int rows) {
+    return kSoloGraphBytes + (uint64_t) (rows > basalt::kernels::kGlueMaxT ? rows - basalt::kernels::kGlueMaxT : 0) * kWideGraphBytes;
+}
 /// The device memory the draft layer's graphs take (MtpDrafter::prewarm: each draft-head tier's, every window width).
 inline constexpr uint64_t kDraftGraphBytes = 56ull << 20;
 /// The device memory the CUDA runtime itself takes while the windows are set up: their streams and events, the kernel

@@ -166,6 +166,24 @@ int main() {
     check(generate::late_bytes(la, 32, budget, false).held() == sized.held() + la.peer_prompt,
           "the peer prompt's main-card allocation is reserved before the cache");
 
+    // ---- the solo windows' graphs: one a width, so windows past one glue tile add theirs to the room their rows take
+    const auto graphs = [&](int solo_rows, int rows) {
+        la.solo_rows = solo_rows;
+        return generate::late_bytes(la, rows, 0, false).solo_graphs;
+    };
+    constexpr uint64_t set = models::qwen4exp::serve::kSoloGraphBytes, wide = models::qwen4exp::serve::kWideGraphBytes;
+    check(graphs(8, 8) == 2 * set && graphs(8, 32) == 2 * set, "windows of one tile, beside a batch window of any rows");
+    check(graphs(32, 32) == 2 * (set + 24 * wide) && graphs(32, 16) == 2 * (set + 8 * wide), "the wider widths, as far as the rows go");
+    la.slot0_is_solo = false;
+    check(graphs(32, 32) == set + 24 * wide, "one session, one set");
+    bool room = true;
+    for (int rows : {8, 16, 24, 32})
+        room = room && generate::late_bytes(la, rows, 0, false).held() == generate::late_bytes(la, 0, 0, false).held() + generate::window_room(la, rows);
+    check(room, "window_room is what the rows add to the late terms");
+    la.one_card = false;
+    check(graphs(32, 32) == 0, "a layer split captures none");
+    la.one_card = true;
+
     // ---- what a batch start without the elastic KV's tail leaves out of its cache for the slots' first use
     const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32), per = 8ull << 20;
     check(generate::batch_first_bytes(true, 32, 0, 1, 10ull << 20, gran) == 0, "one slot: nothing for later slots");
