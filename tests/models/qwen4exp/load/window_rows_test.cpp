@@ -91,6 +91,12 @@ int main() {
     check(auto_window_rows(4, 1, 8, true, false, 11 * GiB, 18 * GiB, wb) == 4, "spec=1 keeps 1 row/slot");
     check(auto_window_rows(3, 4, 8, true, false, 11 * GiB, 18 * GiB, wb) == 12, "3 slots x spec=4 caps at 12 rows");
 
+    // The narrower window the memory plan names, as cache_size narrows --spec
+    using basalt::models::qwen4exp::generate::narrowed_window;
+    check(narrowed_window(0, 32, 8, 0) == 8 && narrowed_window(1, 32, 24, -1) == 24, "an automatic cache narrows, given as 0 or as -1");
+    check(narrowed_window(0, 32, 32, 0) == 0 && narrowed_window(4, 32, 16, 0) == 0 && narrowed_window(0, 32, 8, 6144) == 0,
+          "not a window that fits, several slots or a given cache");
+
     // Tight VRAM guard: counts extra arena bytes against remaining expert-cache VRAM at min_floor
     check(auto_window_rows(4, 8, 8, true, false, 500 * MiB, 18 * GiB, wb) == 16,
           "tiny available VRAM stays at min_floor");

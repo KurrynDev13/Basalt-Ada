@@ -612,6 +612,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
     const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;
     r.window_rows = rows;
+    // cache_size narrows --spec to them; beside a peer it counts room that is not known here, so the plan keeps --spec
+    if (n_cards == 1) p.window = generate::narrowed_window(o.batch, spec, rows, r.expert_cache);
     const uint64_t graph_budget =
         generate::batch_graph_budget(rows, sizing_free - fixed - window_b(rows) - (int64_t) experts_bytes, batch_windows);
     // what the slots' first use takes that a cache without the elastic KV's tail leaves out for them (cache_size)

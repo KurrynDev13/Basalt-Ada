@@ -468,7 +468,10 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
         ask.cards.push_back(r);
     }
     if (!load_request(o, file, adapter, ask.req, err)) return basalt::model::memory_null_json(err);
-    return basalt::model::memory_json(adapter, std::move(ask));
+    int window = 0;
+    std::string json = basalt::model::memory_json(adapter, std::move(ask), &window);
+    if (window > 0) o.plan_spec = window;
+    return json;
 }
 
 int run_session_model(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& model_adapter) {

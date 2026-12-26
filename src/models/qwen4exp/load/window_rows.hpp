@@ -65,6 +65,12 @@ inline int explicit_partial_window_rows(bool serve, bool one_card, int batch, in
     return want > kVerifyHostMaxT ? kVerifyHostMaxT : 0;
 }
 
+/// The verify window a lone sequence starts with where `rows` came out below its --spec, else 0. Only a cache sized from
+/// the free memory (`expert_cache` 0 or -1) narrows it.
+inline int narrowed_window(int batch, int spec, int rows, int64_t expert_cache) {
+    return batch <= 1 && expert_cache <= 0 && rows < spec ? rows : 0;
+}
+
 /// The rows a round packs into one batch window of a verifier of `max_t` rows. Every expert resident (the zero-doorbell
 /// graph): the whole window. Else the device-planned MoE tail's rows (`dm_rows`, 0: no tail is built), since a window of
 /// more rows plans its experts on the host and its rows then differ from the same rows of a narrower window; with no tail

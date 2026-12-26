@@ -159,9 +159,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     }
     CommonOptions& o = *out;
     // the dry run (--gpu-plan) generates nothing: no token ids and no grammar forms
-    if (adapter != nullptr && o.gpu_plan) {
-        o.plan_spec = adapter->planned_spec(o);
-    } else if (adapter != nullptr) {
+    if (adapter != nullptr && !o.gpu_plan) {
         pack_tokens(*adapter, o);
         // nothing would end a reply
         if (o.eos_ids.empty() && o.generates && (o.serve || (o.max_new > 0 && o.stop_eos))) {
@@ -176,8 +174,8 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     }
     // Batched serving reads a prompt on its own thread while verify windows run.  A lazy kernel load on that thread
     // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving of a model that
-    // reads beside windows loads every kernel up front.  An explicit CUDA_MODULE_LOADING wins.
-    if (o.serve && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set)
+    // reads beside windows loads every kernel up front; the dry run reads none.  An explicit CUDA_MODULE_LOADING wins.
+    if (o.serve && !o.gpu_plan && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set)
         basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
     // cuBLAS allocates a default workspace pool with each handle. A model whose handles all run on workspaces of their
     // own never uses it, so it gets the smallest pool the cuBLAS guide names. Such a handle keeps that only while it sets
