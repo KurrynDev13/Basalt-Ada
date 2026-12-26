@@ -159,8 +159,10 @@ int main() {
     std::vector<float> state(n), weights((size_t) 2 * kLayers * kHeads * kKeys * kKeys);
     for (float& v : state) v = nd(rng);
     for (float& v : weights) v = nd(rng) * 0.1f;
+#ifdef BASALT_LPTUNE_QWEN4
     check(state, weights, 1.0f);
     check(state, weights, 0.5f);
+#endif
 #ifdef BASALT_LPTUNE_DENSE
     {
         const size_t dn = (size_t) kDLayers * kDStride;

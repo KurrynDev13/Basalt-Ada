@@ -142,6 +142,9 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     if (tail_only) d.next_token = &outv[(size_t) e0];
     else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
     d.sampling = &req_sp;
+    if (T == 1 && runtime_.o.lptune && !runtime_.bs.empty() &&
+        !runtime_.bs[(size_t) rt_.active_slot()].lptune_edited)
+        runtime_.bs[(size_t) rt_.active_slot()].lptune_pending = true;   // a one-token solo pass leaves the edit pending
     d.history = hist_n > 0 ? history_.data() : nullptr;
     d.history_len = hist_n;
     forced_ = e0;
