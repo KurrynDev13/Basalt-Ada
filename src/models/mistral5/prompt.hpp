@@ -10,6 +10,7 @@
 #pragma once
 
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt_head.hpp"
 
 #include <cuda_runtime.h>
 
@@ -116,6 +117,9 @@ public:
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
     bool restore_tier(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    /// Only for a fresh single-slot text read after the draft context is built.
+    bool extend_pass(int rows, cudaStream_t st, std::string& err);
+    bool head_in_use() const { return saved_head_.active(); }
     /// Decode windows ran while the path was open: they can move the tier's copies the open tables point at, so begin() opens anew.
     void windows_ran() { aged_ = began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
@@ -244,7 +248,8 @@ private:
     uint64_t pass_bytes_ = 0;           // what it takes beside chunk 0's own buffers
     int planned_ = 0;                   // the rows the open sliced plan counted its passes over
     int limit_ = kSlicedChunks;         // fewer chunks after a sliced pass's buffers did not allocate
-    bool open_pass(int n);              // the other buffers of a sliced pass of n chunks
+    PromptHead saved_head_;
+    bool open_pass(int n, uint8_t* scratch = nullptr);              // the other buffers of a sliced pass of n chunks
     float* tail_streams_ = nullptr;     // the short last chunk's streams [tail_rows_][kStreams][E] and its rows [2][rows_]
     int32_t* tail_io_ = nullptr;
     int tail_rows_ = 0;

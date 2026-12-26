@@ -28,6 +28,10 @@ constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's ce
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     if (m_.tp2()) return ensure_tp2(positions, refused, err);
     refused = false;
+    if (prompt_ && prompt_->head_in_use()) {
+        err = "output matrix unavailable, reload the model";
+        return false;
+    }
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
         err = "position " + std::to_string(positions - 1) + " is past the context of " + std::to_string(m_.context());

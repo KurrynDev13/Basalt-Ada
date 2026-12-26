@@ -13,6 +13,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -267,14 +268,25 @@ void PromptPath::use(int s) {
 // Every chunk's latents, choices, weights and experts' rows in one run of memory each, chunk after chunk, so that a product
 // reads an expert's weights once for the whole pass's rows: a narrow chunk alone gives an expert too few rows to fill the
 // product's tiles.
-bool PromptPath::open_pass(int n) {
+bool PromptPath::open_pass(int n, uint8_t* scratch) {
     const Geometry& g = m_.geo();
     const size_t R = (size_t) rows_, P = R * g.n_used, LT = (size_t) g.n_latent, G = (size_t) n;
     bool ok = true;
-    const auto take = [&](size_t b) {
+    size_t used = 0;
+    const auto take = [&](size_t b) -> void* {
+        if (scratch) {
+            const size_t padded = (std::max<size_t>(16, b) + 255) & ~size_t(255);
+            if (!ok || padded > saved_head_.size() - used) {
+                ok = false;
+                return nullptr;
+            }
+            used += padded;
+            return scratch + used - padded;
+        }
         pass_bytes_ += b;
         return bufs_.take(b, ok);
     };
+    if (scratch) pass_rows_ = (float*) take(G * P * LT * sizeof(float));
     float* lat = (float*) take(G * R * LT * 4);
     float* rw = (float*) take(G * P * 4);
     int32_t* ids = (int32_t*) take(G * P * 4);
@@ -298,6 +310,48 @@ bool PromptPath::open_pass(int n) {
         c.lat = lat + s * R * LT, c.rw = rw + s * P, c.ids = ids + s * P, c.ex_rows = pass_rows_ + s * P * LT;
     }
     return ok;
+}
+
+// A prompt uses no output logits. Keep the regular plan, including chunk width and
+// staging rings, and fit only the pass buffers into the idle output allocation.
+bool PromptPath::extend_pass(int rows, cudaStream_t st, std::string& err) {
+    if (!began_ || !sliced_ || m_.slots() != 1 || !m_.mtp() || !m_.tier()->peers().empty() ||
+        !saves_passes(rows, rows_, pass_cap(), kSlicedChunks)) return true;
+    const TensorRef* out = m_.pack().find("output");
+    const auto& head = m_.head();
+    if (!out || !head.w || head.paired || out->bytes == 0) return true;
+    const auto& g = m_.geo();
+    int n = std::min(kSlicedChunks, 1 + (rows - 1) / rows_);
+    uint64_t bytes = 0;
+    for (; saves_passes(rows, rows_, pass_cap(), n); --n) {
+        // open_pass also takes two bounds arrays and aligns each allocation.
+        bytes = sliced_pass_bytes(g, rows_, n) + 2 * (g.n_expert + 1) * sizeof(int32_t) + (2 * n + 12) * 256;
+        if (bytes <= out->bytes) break;
+    }
+    if (!saves_passes(rows, rows_, pass_cap(), n)) return true;
+    platform::HostMemory room;
+    if (!platform::host_available_memory(room) ||
+        platform::ram_usable(room, platform::ram_reserve(), false) < bytes + kMargin) return true;
+    chunks_.reserve(n);
+    const auto read = [&](uint8_t* to, size_t count) {
+        return cudaStreamSynchronize(st) == cudaSuccess &&
+               cudaMemcpy(to, head.w, count, cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    if (!saved_head_.save(bytes, read)) {
+        err = "cannot save the output matrix before a prompt pass";
+        return false;
+    }
+    if (!head_in_use()) return true;
+    const int regular = pass_cap();
+    chunks_.resize(1);
+    if (!open_pass(n, const_cast<uint8_t*>(head.w))) {
+        err = "prompt pass exceeds the borrowed output buffer";
+        return false;
+    }
+    use(0);
+    basalt::log::info("basalt mistral5", "prompt path: %d to %d chunks per pass, %llu MiB from the output matrix",
+                      regular, n, (unsigned long long) (bytes >> 20));
+    return true;
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::string& err) {
@@ -708,10 +762,29 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
-    if (!began_) return true;
+    if (!began_) {
+        if (!head_in_use()) return true;
+        err = "output matrix unavailable after a failed restore";
+        return false;
+    }
     began_ = aged_ = false;
-    cudaStreamSynchronize(st);
+    const auto sync = cudaStreamSynchronize(st);
     free_all();
+    if (head_in_use()) {
+        // Keep the session closed to further requests if the device cannot restore the head.
+        auto* p = const_cast<uint8_t*>(m_.head().w);
+        const auto write = [&](const uint8_t* from, size_t n) {
+            return cudaMemcpy(p, from, n, cudaMemcpyHostToDevice) == cudaSuccess;
+        };
+        const auto read = [&](uint8_t* to, size_t offset, size_t n) {
+            return cudaMemcpy(to, p + offset, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        };
+        if (sync != cudaSuccess || !saved_head_.restore(write, read)) {
+            err = "cannot restore the output matrix after a prompt pass";
+            return false;
+        }
+        basalt::log::info("basalt mistral5", "prompt path: restored and verified the output matrix");
+    }
     if (used_) {
         basalt::log::info("basalt mistral5", "prompt experts: %lld used, %lld copied, %lld from file",
                           (long long) used_, (long long) transfers_, (long long) file_count_);

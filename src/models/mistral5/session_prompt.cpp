@@ -34,6 +34,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
     }
+    if (pos0 == 0 && !embeds && !prompt_->extend_pass(left, stream_, err)) return false;
     if (prompt_->sliced()) rows = left;   // its passes are planned over the whole read, not the chunks handed over at a time
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
@@ -150,6 +151,22 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
 // windows of kRows rows (each window's rows kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    model::Result result;
+    std::string err;
+    try {
+        result = read_prompt(r);
+    } catch (...) {
+        if (!m_.tp2() && prompt_->head_in_use()) prompt_end(err);
+        throw;
+    }
+    if (!m_.tp2() && prompt_->head_in_use() && !prompt_end(err)) {
+        stale_ = true;
+        return {model::Status::Error, "mistral5: " + err};
+    }
+    return result;
+}
+
+model::Result Session::read_prompt(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
