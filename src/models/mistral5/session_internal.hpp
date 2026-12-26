@@ -354,9 +354,12 @@ private:
     void drop_tail(int layer, int32_t* ids, float* weights, int rows);   // --route-tail-skip over the window's routes
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
-    int chunk_from() const;
-    /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
-    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, bool& windows, std::string& err);
+    /// The rows up to which a read, or the tail of one, runs in windows; `read`: the rows of the whole read.
+    int chunk_from(int64_t read = INT64_MAX) const;
+    /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer). At most
+    /// `from` rows (chunk_from) run in windows.
+    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, int from, bool& windows,
+                      std::string& err);
     bool prompt_end(std::string& err);
     void window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq = false);
     void glu(Work& w, float* h, int64_t n);

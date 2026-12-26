@@ -20,10 +20,10 @@ constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
-bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, bool& windows,
-                           std::string& err) {
+bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, int from,
+                           bool& windows, std::string& err) {
     const int E = g_.n_embd;
-    const bool tail = rows <= chunk_from();
+    const bool tail = rows <= from;
     if (!windows && !tail && !prompt_->begin(stream_, rows, left, windows, err)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
@@ -137,11 +137,13 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in experts the card lacks before their
-// products (every one of them in a long read or beside a second card), so with experts off the card from kCopiedFrom.
-int Session::chunk_from() const {
+// The rows up to which a read runs in windows rather than as a chunk: a chunk copies in experts the card lacks before their
+// products (every one of them in a long read or beside a second card), so with experts off the card kCopiedFrom. A read of
+// `read` rows in all, at most that, runs as a chunk where routed-only staging pays (PromptPath::routed_from).
+int Session::chunk_from(int64_t read) const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
+    if (!m_.experts_off()) return 2 * kRows;
+    return read <= kCopiedFrom && !m_.tp2() ? std::min(prompt_->routed_from(), kCopiedFrom) : kCopiedFrom;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
@@ -190,9 +192,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
     bool windows = false;
+    const int from = r.others ? chunk_from() : chunk_from(r.n_tokens);   // the others' windows need the copies a short read would borrow
     // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
     const int last = r.n_tokens % PromptPath::kMaxChunk;
-    prompt_->ride(r.n_tokens > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0);
+    prompt_->ride(r.n_tokens > last && last > from && last <= PromptPath::kTailRides ? last : 0);
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
@@ -201,7 +204,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int left = r.n_tokens - t0;
         // Keep a short final read on the same window kernels as a single-chunk pass.
         const int tail = left % PromptPath::kMaxChunk;
-        const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
+        const int bulk = left > tail && tail <= from ? left - tail : left;
         // the short last piece rides in the last pass, so it is not spread as a chunk of its own
         const int rem = bulk % PromptPath::kMaxChunk;
         const int ride = bulk > rem && rem > 0 && rem <= prompt_->tail_ride() ? rem : 0;
@@ -210,7 +213,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (mark_.here(at) && !take(false)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, bulk, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(r.tokens + t0, nullptr, n, bulk, at, from, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         if (mark_.passed(at, n) && !take(true)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -310,7 +313,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     for (int t0 = 0; t0 < n_rows;) {
         int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, n_rows - t0, pos + t0, windows, err))
+        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, n_rows - t0, pos + t0, chunk_from(), windows, err))
             return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;

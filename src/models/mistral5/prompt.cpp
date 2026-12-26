@@ -337,6 +337,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         free_all();
         limit_ = kSlicedChunks, cap_ = kMaxChunk;
         if (!restore_tier(st, err)) return false;
+        no_room_ = std::max<uint64_t>(room(), 1);
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
         return true;
@@ -577,6 +578,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
             file_buf_ = nullptr;   // mapped file fallback
         }
         began_ = true;
+        no_room_ = 0;
         return true;
     }
     if (sliced_ && pass > 1) {
@@ -717,6 +719,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         return false;
     }
     began_ = true;
+    no_room_ = 0;
     return true;
 }
 

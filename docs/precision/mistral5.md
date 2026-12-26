@@ -126,7 +126,8 @@ The two runs without it differ by 0.000008 ± 0.000019.
 A read of at most 2,048 rows, one chunk a pass, on one card with MXFP4 experts copies in only the experts its rows chose
 ([Prompt and decode](../models/mistral5.md#prompt-and-decode)). An expert off the card that at most eight of a layer's pairs chose
 runs on the CPU, with a decode window's arithmetic, so which experts sit on the card moves the rounding of these reads, as it does
-in decode. Without that share the reads give the same bits as copying every expert.
+in decode. Without that share the reads give the same bits as copying every expert. Whether a read of 97 to 320 rows runs so or in
+decode windows depends on how many experts the card holds, its free memory and the other requests, so its rounding does too.
 Scored against the decode windows over the last 256 rows of 40 texts of 600 to 2,040 tokens (code, documentation, logs; `sm_89`,
 24 GB, ± one standard error):
 

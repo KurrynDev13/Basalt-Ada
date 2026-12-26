@@ -117,6 +117,8 @@ public:
     // Routed-only staging: a read of at most kRoutedOnlyRows rows copies in only the experts off the card its rows route to,
     // once each layer's routing is known, instead of every expert off the card ahead of it.
     static constexpr int kRoutedOnlyRows = 2048;
+    /// The rows from which a short read runs faster routed-only than in windows; INT_MAX where it cannot be routed-only.
+    int routed_from();
     /// The CPU's share of a routed-only read, after experts() and before the rows are combined, into `out` (row r * k + slot).
     void cpu_merge(float* out, cudaStream_t st);
     /// While one lives, a routed-only read's CPU share runs on at most kReadWorkers workers: more slow the copies out of the
@@ -284,6 +286,9 @@ private:
     // pool from its RAM copy; the card leaves those pairs out (negative ids) and cpu_merge() lays their rows in.
     static constexpr int kCpuRows = basalt::kernels::cpu::MAXT;
     bool routed_only_ = false;                    // in this read
+    uint64_t room() const;                        // the free device memory and what the tier's copies hold
+    uint64_t no_room_ = 0;                        // that room when a read last found too little for the buffers
+    double card_share_ = 0;                       // of the experts, on the card while nothing is lent
     bool no_routed_ = false;                      // its buffers did not allocate: such reads stage every expert
     void routed_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     bool routed_buffers();

@@ -64,7 +64,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **Prompt:** a read longer than 320 rows with off-card experts (some shorter ones, see below) or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
@@ -82,7 +82,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   no effect with `--gpu-mode tensor`.
   A read of at most 2,048 rows, one chunk a pass, on one card with MXFP4 experts stages only what it uses: once a layer's
   rows have chosen their experts, the ones off the card that more than eight pairs chose are copied in, and the CPU computes
-  the others.
+  the others. So does a read of 320 rows or fewer, from 900 rows times the share of the experts on the card, at least 96: the
+  fewer the card holds, the more a window's misses cost. It stays in windows while other requests decode, after a longer read whose
+  buffers are still open, and while the card has no room for the buffers.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.

@@ -2,6 +2,7 @@
 // its rows route to, and the CPU pool computes those few pairs route to.
 #include "models/mistral5/prompt.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/log.hpp"
@@ -9,6 +10,7 @@
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <future>
 #include <stdexcept>
 #include <vector>
@@ -21,6 +23,28 @@ namespace mx = basalt::prefill::mxfp8;
 // Whether a read of `rows` rows in all, whose buffers are open, is routed-only: one card, MXFP4 experts, one chunk a pass.
 bool PromptPath::routed_read(int rows) const {
     return mxfp4_card_ && !no_routed_ && staging_ && rows <= kRoutedOnlyRows && pass_slots() == 1;
+}
+
+namespace {
+constexpr uint64_t kRoomBack = 256ull << 20;   // more room than at the last read that found too little: worth another try
+}
+
+uint64_t PromptPath::room() const {
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) cudaGetLastError();
+    return free_b + m_.tier()->slots_by_card().front().bytes;
+}
+
+// The windows get slower with every expert they miss, a routed-only read much less, so it pays from fewer rows on a card that
+// holds fewer experts. A path still open for a longer read would stage every expert, and after a read that found no room the
+// next ones find none either until memory is freed: windows then.
+int PromptPath::routed_from() {
+    if (!mxfp4_card_ || no_routed_ || (began_ && !aged_ && !routed_only_)) return INT_MAX;
+    if (no_room_ > 0 && room() < no_room_ + kRoomBack) return INT_MAX;
+    const core::ExpertTier& tier = *m_.tier();
+    if (!began_ && tier.lent_bytes() == 0)
+        card_share_ = (double) tier.gpu_slots() / (double) (m_.pack().experts.size() * (size_t) m_.geo().n_expert);
+    return std::max(96, (int) (900 * card_share_));
 }
 
 // The buffers of routed-only reads, at the first one. False: no room for them, and such reads go on staging every expert.
