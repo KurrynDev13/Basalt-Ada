@@ -80,10 +80,25 @@ namespace basalt::models::deepseek41 {
 
 void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || in % 8) throw std::invalid_argument("gemv_bf16: bad shape");
-    gemv_bf16_kernel<<<(out * n_tokens + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, as_stream(stream)>>>(
-        w, x, n_tokens, in, out, y);
+    if (in == 1280 && (n_tokens == 2 || n_tokens >= 5)) {
+        const int pairs = (n_tokens + 1) >> 1;
+        gemv_bf16_1280_t2_kernel<<<(out * pairs + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, as_stream(stream)>>>(
+            w, x, n_tokens, out, y);
+    } else {
+        gemv_bf16_kernel<<<(out * n_tokens + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, as_stream(stream)>>>(
+            w, x, n_tokens, in, out, y);
+    }
     check_launch("gemv_bf16");
 }
+
+namespace {
+void gemv_bf16_pair(const uint16_t* w0, const uint16_t* w1, const float* x, int n_tokens, int in, int out, float* y0,
+                    float* y1, void* stream) {
+    const dim3 grid((out * n_tokens + kGemvWarps - 1) / kGemvWarps, 2);
+    gemv_bf16_pair_kernel<<<grid, 32 * kGemvWarps, 0, as_stream(stream)>>>(w0, w1, x, n_tokens, in, out, y0, y1);
+    check_launch("gemv_bf16_pair");
+}
+}  // namespace
 
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
                const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream) {
@@ -131,8 +146,8 @@ void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_t
     float* csc = ckv + kMaxT * kLatent;
     float* pre = csc + kMaxT * kLatent;
     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
-    gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
-    if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
+    if (a.ratio > 1) gemv_bf16_pair(a.w_kv, a.w_gate, x, n_tokens, a.n_embd, kLatent, ckv, csc, stream);
+    else gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
     compress_kernel<<<1, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, n_tokens, a.ratio, a.rms_eps, a.norm_w,
                                           a.rope_freq, a.state_kv, a.state_score,
                                           a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
@@ -150,8 +165,8 @@ void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, 
     float* csc = ckv + kMaxT * kLatent;
     float* pre = csc + kMaxT * kLatent;
     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
-    gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
-    if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
+    if (a.ratio > 1) gemv_bf16_pair(a.w_kv, a.w_gate, x, n_tokens, a.n_embd, kLatent, ckv, csc, stream);
+    else gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
     compress_batch_kernel<<<n_tokens, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, a.ratio, a.rms_eps, a.norm_w,
                                                        a.rope_freq, a.state_kv, a.state_score,
                                                        a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
@@ -220,6 +235,7 @@ void select_top(const float* scores, int n, int K, int32_t* out, int out_ld, int
     const int grid = std::min((n + kSelThreads - 1) / kSelThreads, kSelBlocks);
     select_begin_kernel<<<dim3(1, n_tok), kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, block_size,
                                                                  st, stride);
+    if (n <= kSelOneBlock) return;
     for (int pass = 0; pass < 4; ++pass)
         select_pass_kernel<<<dim3(grid, n_tok), kSelThreads, 0, s>>>(scores, n, K, pos, ratio, block_size, pass, st, stride);
     select_mask_kernel<<<dim3(grid, n_tok), kSelThreads, 0, s>>>(scores, n, K, pos, ratio, block_size, st, stride);
@@ -394,6 +410,13 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
         const int gy = (n_tokens + kTcTok - 1) / kTcTok;
         const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 2 * device_sms() : kTcScoreBlocks));
         launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+    } else
+#else
+    if (a.format == CacheFormat::Fp8 && a.mode != IndexMode::Level2) {
+        // a block reads 128 KB of queries before its first 5 KB tile of keys, so few blocks walk many tiles each
+        const int n_tiles = (a.n_comp + kBfRows - 1) / kBfRows, gy = (n_tokens + kBfTok - 1) / kBfTok;
+        const int gx = std::max(1, std::min(n_tiles, (8 * device_sms() + gy - 1) / gy));
+        launch_idx_score_bf16(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
     } else
 #endif
     {

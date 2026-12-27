@@ -29,9 +29,9 @@ struct Prefill::Run::Chunk::Experts {
     bool fp4_fused();
     bool mx8_flat();
     bool finish();
-    void wait_issued(size_t k) { chunk.wait_issued(k); }
+    bool wait_issued(size_t k) { return chunk.wait_issued(k); }
     void give_back(size_t upto) { chunk.give_back(upto); }
-    void copy_ahead(int64_t L) { chunk.copy_ahead(L); }
+    bool copy_ahead(int64_t L) { return chunk.copy_ahead(L); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return chunk.remote_blob(l,e); }
     Chunk& chunk;
     decltype(Chunk::run)& run = chunk.run;
@@ -73,7 +73,6 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::seq)& seq = chunk.seq;
     decltype(Chunk::seq_start)& seq_start = chunk.seq_start;
     decltype(Chunk::consumed)& consumed = chunk.consumed;
-    decltype(Chunk::a_issued)& a_issued = chunk.a_issued;
     decltype(Chunk::a_consumed)& a_consumed = chunk.a_consumed;
     decltype(Chunk::a_stop)& a_stop = chunk.a_stop;
     decltype(Chunk::iss_ms)& iss_ms = chunk.iss_ms;
@@ -85,6 +84,7 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::ahead_n)& ahead_n = chunk.ahead_n;
     decltype(Chunk::guess_for)& guess_for = chunk.guess_for;
     decltype(Chunk::normed)& normed = chunk.normed;
+    decltype(Chunk::cur_step)& cur_step = chunk.cur_step;
     int64_t l;
     // The Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
@@ -104,7 +104,8 @@ struct Prefill::Run::Chunk::Experts {
         form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
         return form;
     }
-    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
+    // NVFP4 experts: read in place from the blobs, on the FP4 block-scaled tensor cores or, on sm_89, as FP16 products a
+    // group at a time and FP8 ones for the streamed walk's flat batches
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
     const bool fused_nat = use_mmq && stream_all && lay.native &&
@@ -136,9 +137,9 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool start_staging();
     const uint8_t* other_card(int32_t e);
     bool stage_one(size_t j);
-    void fp4_flush();
-    void mx8_flush();
-    void flush();
+    bool fp4_flush();
+    bool mx8_flush();
+    bool flush();
     bool compute(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp4(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mx8(size_t j, const uint8_t* blob_dev, int slot);
@@ -146,7 +147,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
     const uint8_t* resident_blob(size_t j);
     bool walk();
-    void wait_issued(size_t k) { experts.wait_issued(k); }
+    bool wait_issued(size_t k) { return experts.wait_issued(k); }
     void give_back(size_t upto) { experts.give_back(upto); }
     const uint8_t* remote_blob(int64_t l, int32_t e) { return experts.remote_blob(l,e); }
     Experts& experts;
@@ -189,7 +190,6 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::seq)& seq = experts.seq;
     decltype(Experts::seq_start)& seq_start = experts.seq_start;
     decltype(Experts::consumed)& consumed = experts.consumed;
-    decltype(Experts::a_issued)& a_issued = experts.a_issued;
     decltype(Experts::a_consumed)& a_consumed = experts.a_consumed;
     decltype(Experts::a_stop)& a_stop = experts.a_stop;
     decltype(Experts::iss_ms)& iss_ms = experts.iss_ms;
@@ -201,6 +201,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::ahead_n)& ahead_n = experts.ahead_n;
     decltype(Experts::guess_for)& guess_for = experts.guess_for;
     decltype(Experts::normed)& normed = experts.normed;
+    decltype(Experts::cur_step)& cur_step = experts.cur_step;
     decltype(Experts::chunk)& chunk = experts.chunk;
     decltype(Experts::l)& l = experts.l;
     decltype(Experts::lay)& lay = experts.lay;
@@ -223,7 +224,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
     int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
     int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
-    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && m.src != nullptr && lay.native &&
+    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && m.tp_sync == nullptr && m.src != nullptr && lay.native &&
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;

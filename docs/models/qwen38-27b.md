@@ -80,16 +80,16 @@ every draft of the block; the draft policy reads each draft's confidence to pick
 token per step. `--suffix-draft N` (default 3, `0` = off)
 also fills a window from an earlier repeat of at least N tokens in the context, where the draft policy expects it to pay.
 Output is exactly plain decoding's: a row's arithmetic does not depend on the window's rows, drafted or not, alone or batched.
-A sampled request without a `seed` draws the block drafter's drafts and keeps them by speculative sampling: its tokens follow the
-model's distribution exactly, and more drafts are kept than the drafter's best guesses would give
+With DFlash 2, a sampled request without a `seed` draws the block drafter's drafts and keeps them by speculative sampling:
+its tokens follow the model's distribution exactly, and more drafts are kept than the drafter's best guesses would give
 ([precision](../precision/qwen38-27b.md#sampling-with-drafts)).
 
 The optional [UBTree drafter](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree) converts with the same `--drafter`
 option ([conversion](../model-file/qwen38-27b.md#ubtree-drafter)). Its trained block has 16 positions and 64 candidates
 per depth. The selector builds a tree of 16 verification nodes by default; `--spec` caps that budget, up to 32.
 A tree consisting of one chain uses the ordinary causal verifier; branches use ancestor-masked attention and recurrent
-state updates. Sampled requests use causal chains; narrow lists without a seed use rejection sampling.
-The draft backbone batches across slots; pending trees verify individually. Tree arithmetic can change rounding and
+state updates. Sampled requests keep a branch where the sampler's own draw at a node picks it.
+The draft backbone batches across slots, and their trees verify in one window. Tree arithmetic can change rounding and
 greedy output ([precision](../precision/qwen38-27b.md#ubtree-verification)).
 
 One RTX 5090 at 475 W, int8 KV, default windows, ABBA followed by BAAB (four cold engine runs per pack,
@@ -191,6 +191,26 @@ for Flash-Next ([video](../running.md#video)); frames decode on the CPU.
 - Slots whose windows fit 16 rows together (every slot in plain decoding, two slots of 8-row drafted windows) share one pass through the weights each round, and their block drafters run two blocks a pass; a window that does not fit takes a pass of its own. Prompt reads run per slot.
 - **Idle sleep** (`--idle-sleep`) has no cache to give back first: the driver moves all the GPU state, both cards' on two cards (peer or split), to RAM (one card: 3.8 s down, 1.7 s back; the split: 7.7 s and 3.6 s). The next greedy reply is the same as before the sleep.
 - A second card either reads long prompts (`peer`) or runs the later layers (`split`), never both; no second-card drafting.
+
+## LPTune
+
+Qwen3.8-27B can serve with LPTune, a learned state adapter that edits the 48 GDN recurrent
+layers once per response (weights untouched). The adapter file (145 MiB, FP32) loads into VRAM
+once at start, checked by SHA-256; the edit runs at the first continuation of each response.
+
+```sh
+bin/basalt serve PACK --lptune --lptune-file lptune-27b.safetensors --lptune-strength 1
+```
+
+- `--lptune` turns the edit on (off by default).
+- `--lptune-file FILE` sets the adapter path; without it the engine looks for `lptune.safetensors` beside the pack.
+- `--lptune-strength F` sets the edit strength, default 1; 0 bypasses the edit.
+
+Constraints: serve mode, one GPU, batch 1 (an explicit larger `--max-running` is refused at start),
+conversation caches off, only prefill checkpoints reused. The adapter is [LPTune-Qwen3.8-27b-Efficient](https://huggingface.co/latentport/LPTune-Qwen3.8-27b-Efficient)
+from [LatentPort/latentport](https://github.com/LatentPort/latentport) (Apache-2.0), trained for
+this model's geometry (64 layers, 48 GDN, 16/48 heads, state 128); any other `qwen35` shape is
+refused at start.
 
 ## Speed
 

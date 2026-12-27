@@ -11,6 +11,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/layer_ops.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -25,6 +26,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/first_token_experts.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
@@ -36,6 +38,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <stdexcept>
 
 namespace basalt::models::deepseek41 {
 
@@ -115,6 +119,11 @@ DsModel::~DsModel() {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
         if (vhead_ws_) cudaFree(vhead_ws_);
+    }
+    for (size_t il = 0; il < guarded_bias_.size(); ++il) {
+        if (!guarded_bias_[il]) continue;
+        core::OnDevice here(card_device(card_of((int) il)));
+        cudaFree(guarded_bias_[il]);
     }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
@@ -292,6 +301,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
+    // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
+    if (cards() == 1 && s.gpus.mode == program::GpuMode::One && s.share_stride &&
+        core::current_device_integrated() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3))
+        s.ring_pieces = prefillp::file_pieces(s.share_stride, platform::DirectFile::alignment());
     s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
@@ -376,6 +389,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
+    attn_batch_wide_bytes(pack_, d.attn_in_bytes, d.attn_out_bytes);
     return d;
 }
 
@@ -435,6 +449,26 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
                  cards() > 1 ? " (per card where they stand)" : "",
                  note.empty() ? "" : "; ", note.c_str());
     return true;
+}
+
+const float* DsModel::guarded_bias(int il) {
+    const DevTensor* t = tensor(il, "exp_probs_b.bias");
+    if (!t || std::none_of(std::begin(kFirstTokenExperts), std::end(kFirstTokenExperts), [&](const auto& x) { return x.first == il; }))
+        return t ? (const float*) t->ptr : nullptr;
+    float*& d = guarded_bias_[(size_t) il];
+    if (d) return d;
+    std::vector<float> h((size_t) pack_.geo.n_expert);
+    float* p = nullptr;
+    cudaError_t rc = cudaMemcpy(h.data(), t->ptr, h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    for (const auto& [l, e] : kFirstTokenExperts)
+        if (l == il && e < (int) h.size()) h[(size_t) e] = -1e9f;
+    if (rc == cudaSuccess) rc = cudaMalloc(&p, h.size() * sizeof(float));
+    if (rc == cudaSuccess) rc = cudaMemcpy(p, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice);
+    if (rc != cudaSuccess) {
+        if (p) cudaFree(p);
+        throw std::runtime_error(std::string("deepseek41: --short-text-guard: ") + cudaGetErrorString(rc));
+    }
+    return d = p;
 }
 
 const DevTensor* DsModel::tensor(const std::string& name) const {
@@ -694,6 +728,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
+    guarded_bias_.assign((size_t) pack_.geo.n_layers, nullptr);
     path_ = req.paths.front();
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;

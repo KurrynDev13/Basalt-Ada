@@ -12,6 +12,7 @@
 namespace basalt::models::deepseek41 {
 
 class DsModel;
+struct Pack;
 
 /// The per-layer caches the decode path and the batch path share (owned by the decode ops).
 struct AttnCaches {
@@ -33,6 +34,8 @@ public:
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
+    /// Windows of `layer` and the ones after it start at `floor` at the earliest (--prompt-replay; 0 = whole windows).
+    virtual void window_floor(int64_t floor, int layer) = 0;
 };
 
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and
@@ -41,5 +44,7 @@ std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCache
                                            std::string& err);
 uint64_t attn_batch_fixed_bytes(CacheFormat format);
 uint64_t attn_batch_token_bytes();
+/// Bytes per token of a wide piece (prefill_plan.hpp) ahead of and behind the sub-chunks; 0 without MXFP8 weights there.
+void attn_batch_wide_bytes(const Pack& pack, uint64_t& in, uint64_t& out);
 
 }  // namespace basalt::models::deepseek41

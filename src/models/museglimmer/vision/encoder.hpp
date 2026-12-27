@@ -34,12 +34,14 @@ public:
     bool staged() const { return impl_ != nullptr; }
     const Geometry& geometry() const;
     void set_lender(basalt::vision::RegionLender lender);
+    /// Model-owned allocation of region_bytes() bytes, borrowed exclusively between open and release.
+    void set_workspace(uint8_t* workspace);
     uint64_t weights_bytes() const;
     /// The device bytes of the region for a picture of `cells` cells (default the largest picture).
     uint64_t region_bytes(int cells = 0) const;
 
     /// A picture file's rows [cells][text width] (cells in raster order); opens the region when none is open.
-    bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err);
+    bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& w, int& h, std::string& err);
     /// The rows of one frame pair (a video group; `b` the second frame) or one picture (`b` null), both already at a plan's
     /// size (whole cells of 28 x `pool` pixels, at most the largest frame's). After ln_post each `pool` x `pool` square of
     /// patches is averaged (fp32, vLLM's _pool_video_features) before the 2 x 2 shuffle: a cell is one row. `shuffled`

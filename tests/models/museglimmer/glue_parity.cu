@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -234,10 +235,95 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     }
     std::snprintf(what, sizeof what, "rows alone kv %d window %d pos %d", (int) kt, window, pos0);
     ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
+    if (window > 0 && pos0 >= window - 1) {
+        // Shift one turn of the ring and store the new keys in reverse order. A tree path through
+        // those cells must see exactly the original keys, including tiles shared with the prefix.
+        std::vector<int32_t> path((size_t) rows * mg::kTreeSlots);
+        for (int r = 0; r < rows; ++r) {
+            pos[r] += cap;
+            int32_t* t = path.data() + r * mg::kTreeSlots;
+            t[0] = pos0 + cap;
+            for (int j = 0; j <= r; ++j) t[1 + j] = t[0] + rows - 1 - j;
+        }
+        for (int j = 0; j < rows / 2; ++j) {
+            uint8_t* first = kv.data() + ((pos0 + j) % cap) * cb;
+            uint8_t* last = kv.data() + ((pos0 + rows - 1 - j) % cap) * cb;
+            std::swap_ranges(first, first + cb, last);
+        }
+        cudaMemcpy(dk, kv.data(), kv.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dv, kv.data(), kv.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dp, pos.data(), pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        int32_t* tree = up(path);
+        a.tree = tree, a.act = aa;
+        cudaMemset(aa, 0xff, (size_t) rows * H * hd * 2);
+        mg::attn_decode(a, rows, nullptr);
+        std::snprintf(what, sizeof what, "wrapped path kv %d pos %d", (int) kt, pos0);
+        ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
+        cudaFree(tree);
+    }
     for (void* p : {(void*) dq, (void*) dg, (void*) dk, (void*) dv, (void*) dp, (void*) scr, (void*) aa, (void*) ab}) cudaFree(p);
 }
 
 }  // namespace
+
+void ablate_parity(int rows, std::mt19937& g) {
+    constexpr int E = 6656;
+    const size_t n = (size_t) rows * E;
+    std::vector<float> y = rnd(n, g, 1.f), dir = rnd(E, g, 1.f);
+    double nrm = 0.0;
+    for (float v : dir) nrm += (double) v * (double) v;
+    nrm = std::sqrt(nrm);
+    for (float& v : dir) v = (float) ((double) v / nrm);
+
+    float* dd = up(dir);
+    for (float scale : {1.0f, 0.5f}) {
+        float* dy = up(y);
+        mg::ablate_sublayer(dy, dd, scale, rows, E, nullptr);
+        std::vector<float> got(n);
+        cudaMemcpy(got.data(), dy, n * sizeof(float), cudaMemcpyDeviceToHost);
+        double max_err = 0.0, max_dot = 0.0;
+        bool non_finite = false;
+        for (int r = 0; r < rows; ++r) {
+            double dot = 0.0;
+            for (int i = 0; i < E; ++i) dot += (double) y[(size_t) r * E + i] * (double) dir[i];
+            double post_dot = 0.0;
+            for (int i = 0; i < E; ++i) {
+                const float gval = got[(size_t) r * E + i];
+                if (!std::isfinite(gval)) {
+                    non_finite = true;
+                    continue;
+                }
+                const double ref = (double) y[(size_t) r * E + i] - (double) scale * dot * (double) dir[i];
+                max_err = std::max(max_err, std::fabs((double) gval - ref));
+                post_dot += (double) gval * (double) dir[i];
+            }
+            max_dot = std::max(max_dot, std::fabs(post_dot));
+        }
+        if (non_finite || !(max_err < 1e-4) || (scale == 1.0f && !(max_dot < 1e-3))) {
+            std::printf("FAIL: ablate_sublayer rows=%d scale=%.1f max_err=%.3e max_dot=%.3e\n", rows, scale, max_err, max_dot);
+            ++fails;
+        }
+        // row independence: last row run alone must match batch output bit-for-bit
+        if (rows > 1) {
+            std::vector<float> last(y.begin() + (size_t) (rows - 1) * E, y.end());
+            float* d1 = up(last);
+            mg::ablate_sublayer(d1, dd, scale, 1, E, nullptr);
+            ok("ablate_sublayer row alone", rows, dy + (size_t) (rows - 1) * E, d1, (size_t) E * sizeof(float));
+            cudaFree(d1);
+        }
+        cudaFree(dy);
+    }
+    // no-op checks: scale=0 and dir=nullptr leave y bit-identical
+    float* dy = up(y);
+    float* dref = up(y);
+    mg::ablate_sublayer(dy, dd, 0.0f, rows, E, nullptr);
+    ok("ablate_sublayer scale=0 noop", rows, dref, dy, n * sizeof(float));
+    mg::ablate_sublayer(dy, nullptr, 1.0f, rows, E, nullptr);
+    ok("ablate_sublayer null dir noop", rows, dref, dy, n * sizeof(float));
+    cudaFree(dy);
+    cudaFree(dref);
+    cudaFree(dd);
+}
 
 int main() {
     int n = 0;
@@ -246,11 +332,12 @@ int main() {
         return 77;
     }
     std::mt19937 g(7);
-    for (int rows : {1, 2, 3, 5, 8, 16, 64, 2048}) glue(rows, g);
+    for (int rows : {1, 2, 3, 5, 8, 16, 64, 2048}) { glue(rows, g); ablate_parity(rows, g); }
     for (int rows : {1, 3, 4, 6, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000})
                 for (mg::KvType kt : {mg::KvType::F16, mg::KvType::I8}) merge(rows, window, pos0, kt, g);
+    merge(16, 2048, 8184, mg::KvType::I8, g);   // the path straddles the end of the ring
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;

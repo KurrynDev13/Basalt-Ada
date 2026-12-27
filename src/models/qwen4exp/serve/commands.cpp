@@ -15,6 +15,7 @@ namespace basalt::models::qwen4exp::serve {
 
 int64_t Engine::gpu_slots() const {
     int64_t n = xcache.slots();
+    if (tp.active) n += tp.cache.slots();
     for (const auto& st : stages) n += st->cache.slots();
     if (peer.valid()) n += peer.cache().slots();
     for (const auto& xpe : xpeers)
@@ -27,6 +28,7 @@ std::vector<basalt::model::ModelSession::CardExperts> Engine::cards_experts() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
     std::vector<basalt::model::ModelSession::CardExperts> out{{dev, (int64_t) xcache.slots(), (uint64_t) xcache.mapped_bytes()}};
+    if (tp.active) out.push_back({tp.dev, (int64_t) tp.cache.slots(), (uint64_t) tp.cache.mapped_bytes()});
     for (const auto& st : stages) out.push_back({st->dev, (int64_t) st->cache.slots(), (uint64_t) st->cache.mapped_bytes()});
     if (peer.valid()) out.push_back({peer.device(), (int64_t) peer.cache().slots(), (uint64_t) peer.cache().mapped_bytes()});
     for (const auto& xpe : xpeers)
@@ -50,6 +52,7 @@ bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector
         for (int e = 0; e < (int) g.n_expert; ++e) {
             const int64_t p = (int64_t) l * g.n_expert + e;
             bool on_gpu = (size_t) p < host_res.size() && host_res[(size_t) p] >= 0;
+            if (tp.active) on_gpu = on_gpu || ((size_t) p < tp.host_res.size() && tp.host_res[(size_t) p] >= 0);
             for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
             bool on_peer = peer.valid() && peer.has(l, e);
             for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
@@ -125,13 +128,16 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
         basalt::log::info("basalt serve", "WAKE: the RAM copy registered again beside the caches' refill "
                           "in %.0f ms", std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
-    if (down && verr.empty() && cards_idle("SLEEP", verr) && src.complement_ready()) {
-        const auto tu = Clock::now();
-        if (src.unpin_complement(uerr))
-            basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
-                              std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
-        else
-            basalt::log::info("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
+    if (down && verr.empty() && cards_idle("SLEEP", verr)) {
+        if (df_on) dflash2.destroy_batch_graphs();
+        if (src.complement_ready()) {
+            const auto tu = Clock::now();
+            if (src.unpin_complement(uerr))
+                basalt::log::info("basalt serve", "SLEEP: the RAM copy's registration dropped in %.0f ms",
+                                  std::chrono::duration<double, std::milli>(Clock::now() - tu).count());
+            else
+                basalt::log::info("basalt serve", "SLEEP: the RAM copy stays registered (%s)", uerr.c_str());
+        }
     }
     bool any_peer_fail = false;
     for (size_t i = 0; i < all_peers.size(); ++i) {
@@ -190,10 +196,15 @@ Engine::~Engine() {
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
+        if (lptune_weights_ != nullptr) { cudaFree(lptune_weights_); lptune_weights_ = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);
+        (void) cudaDeviceSynchronize();
+    }
+    if (tp.active) {
+        const basalt::core::OnDevice on1(tp.dev);
         (void) cudaDeviceSynchronize();
     }
     if (rows_host_ != nullptr) cudaFreeHost(rows_host_);   // after the streams: the copy into it is synchronous, but no stream may still read it
@@ -249,6 +260,7 @@ std::string Engine::info_words() {
     const int64_t mib_primary = (int64_t) (xcache.bytes() >> 20);
     const int64_t slots_all = gpu_slots();
     int64_t mib_all = mib_primary;
+    if (tp.active) mib_all += (int64_t) (tp.cache.bytes() >> 20);
     for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
     char line[1200];
     std::snprintf(line, sizeof line,
@@ -280,6 +292,13 @@ std::string Engine::info_words() {
 // here, and the shared server takes over (it says READY once the sessions are prepared).
 int Engine::init() {
     (void) home_dev();   // capture CUDA0 here, on the engine's own thread, before a stage's OnDevice can make the first call
+    if (o.lptune) {
+        std::string why;
+        if (!load_lptune(why)) {
+            basalt::log::error("basalt lptune", "%s", why.c_str());
+            return 2;
+        }
+    }
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;

@@ -87,7 +87,7 @@ __global__ void __launch_bounds__(256) pack_vec4_kernel(const float4* __restrict
 __device__ __forceinline__ float widen(float v) { return v; }
 __device__ __forceinline__ float widen(uint16_t v) { return __bfloat162float(__ushort_as_bfloat16(v)); }
 
-// Vectorized norm_pack for BF16 residual rows when K is a multiple of 8 (e.g. K = 5120 -> 640 uint4s, 512 threads).
+// Vectorized norm_pack for BF16 residual rows when K is a multiple of 8.
 // Loads and stores are 16 bytes a thread; the sum of squares still runs in rms_norm_rows' order (thread t takes
 // elements t, t + 512, ...), read back from a shared copy of the row.
 constexpr int kPackVecThreads = kPackThreads;
@@ -170,14 +170,17 @@ __global__ void __launch_bounds__(kPackVecThreads) norm_pack_bf16_vec8_kernel(co
 // A row of up to kPackHeld values a thread: its weights are read before the wait (they are constant) and its values once,
 // kept in registers for the second pass; longer rows loop.  The sums and products are rms_norm_rows' in its order.
 constexpr int kPackHeld = 16;
-template <class X>
+template <class X, int FixedK = 0>
 __global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, const float* __restrict__ w, float eps,
                                                                  int64_t K, uint16_t* out, float* xn) {
-    __shared__ float red[32];
+    static_assert(FixedK % kPackThreads == 0 && FixedK <= kPackHeld * kPackThreads);
+    __shared__ float red[kPackThreads / 32];
     pdl_launch_dependents();
-    const int tid = threadIdx.x, bd = blockDim.x;
+    const int tid = threadIdx.x, bd = FixedK ? kPackThreads : blockDim.x;
+    if constexpr (FixedK) K = FixedK;
     const bool held = K <= (int64_t) kPackHeld * bd;
-    const int n = held ? (int) (K > tid ? (K - tid + bd - 1) / bd : 0) : 0;   // this thread's values: tid + j * bd
+    const int n = FixedK ? FixedK / kPackThreads
+                         : held ? (int) (K > tid ? (K - tid + bd - 1) / bd : 0) : 0;
     float wv[kPackHeld];
 #pragma unroll
     for (int j = 0; j < kPackHeld; ++j) wv[j] = j < n ? w[tid + j * bd] : 0.0f;
@@ -251,6 +254,7 @@ int resident(const Kernel& k) {
             per_sm = it->second;
         } else {
             cudaFuncSetAttribute(k.entry(), cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem);
+            check("window gemm: shared memory allowance");
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.entry(), k.threads, k.smem);
             check("window gemm: occupancy");
             per_sm = known[{dev, k.entry()}] = std::max(1, per_sm);
@@ -424,7 +428,12 @@ void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void
 
 void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream) {
     if (T <= 0) return;
-    if ((K & 7) == 0 && K <= (int64_t) kPackVecMaxChunks * kPackVecThreads * 8 &&
+    // At 5120 inputs every thread can keep its ten residuals in the
+    // reduction order. Skip the vector path's shared copy and reread.
+    if (K == 5120) {
+        launch_pdl(norm_pack_kernel<uint16_t, 5120>, dim3(T), dim3(kPackThreads), 0, (cudaStream_t) stream, x, w, eps,
+                   K, (uint16_t*) act, xn);
+    } else if ((K & 7) == 0 && K <= (int64_t) kPackVecMaxChunks * kPackVecThreads * 8 &&
         (((uintptr_t) x | (uintptr_t) w | (uintptr_t) act | (uintptr_t) xn) & 15) == 0) {
         launch_pdl(norm_pack_bf16_vec8_kernel, dim3(T), dim3(kPackVecThreads), 0, (cudaStream_t) stream,
                    reinterpret_cast<const uint4*>(x), reinterpret_cast<const float4*>(w), eps, K,
@@ -519,7 +528,13 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (k.fn_tm) {
         TmArgs t{};
         t.a = a;
-        for (int i = 0; i < c.n; ++i) t.wmap[i] = code_map(c.m[i], c.K, k.rs);
+        // 8.9 has no TMA: its TM kernels stage with cp.async from Args::w, so the maps are made only where they are read
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            major >= 9)
+            for (int i = 0; i < c.n; ++i) t.wmap[i] = code_map(c.m[i], c.K, k.rs);
+        else
+            (void) cudaGetLastError();
         launch_pdl(k.fn_tm, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, t);
     } else {
         launch_pdl(k.fn, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, a);

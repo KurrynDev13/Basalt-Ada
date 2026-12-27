@@ -392,6 +392,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (dspark_.on() && !dspark_.restore_cells(kv, i, positions, stream_))   // DSPARK HOOK
         return {model::Status::Error, "inkling2: a parked conversation has no drafter cells"};
     if (i != kv.size()) return {model::Status::Error, "inkling2: a parked conversation has other caches"};
+    if (g_.hierarchical) m_.hierarchy().rebuild(positions, stream_);
     return {};
 }
 
@@ -410,6 +411,24 @@ std::string Session::kv_pool_line() const {
                   (double) p.free() / 1048576.0, (double) p.budget() / 1048576.0, (long long) backed_,
                   (double) backing_bytes() / 1048576.0);
     return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (positions > m_.context()) return 0;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+    const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
+    std::array<core::KvCardNeed, 2> cards{};
+    const int n = m_.cards();
+    for (int c = 0; c < n; ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const uint64_t need = positions > backed_ ? grow_on(c, target, positions) : 0;
+        const uint64_t held = other->pooled_[c].pool_held() + (c == 0 ? other->dspark_.pool_held_bytes() : 0);
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards[(size_t) c] = {need, shared.pool.free(), held};
+    }
+    return core::kv_pool_fits_after(cards.data(), (size_t) n);
 }
 
 // The RAM experts want the card back (InklingModel::copy_room_wanted), this slot's caches grown to `positions` first.
@@ -472,7 +491,7 @@ std::string Session::info_words() const {
     const std::string n = std::to_string(expert_pairs() - m_.spill().spilled);
     uint64_t ram = 0;
     for (int l = 0; l < g_.n_layers; ++l) ram += (uint64_t) m_.layer(l).n_spill * m_.layer(l).expert_stride;
-    return "expert_slots=" + n + " expert_slots_primary=" + n + " ram_experts_mib=" + std::to_string(ram >> 20) + (m_.cache_nvfp4() ? " kv=nvfp4 " : m_.cache_int8() ? " kv=int8 " : m_.cache_fp8() ? " kv=fp8 " : " kv=fp16 ") +
+    return "expert_slots=" + n + " expert_slots_primary=" + n + " ram_experts_mib=" + std::to_string(ram >> 20) + (g_.hierarchical ? " kv=zha " : m_.cache_nvfp4() ? " kv=nvfp4 " : m_.cache_int8() ? " kv=int8 " : m_.cache_fp8() ? " kv=fp8 " : " kv=fp16 ") +
            program::spill_words({0, expert_pairs(), 0});
 }
 

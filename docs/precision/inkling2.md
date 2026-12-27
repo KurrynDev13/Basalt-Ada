@@ -41,7 +41,7 @@ Formats measured for layers 20 to 23 over 20 chunks: native MXFP8 0.00265 KLD, Q
 
 | Stage | Format | Arithmetic |
 | --- | --- | --- |
-| Routed experts | NVFP4, MXFP8 (Q8_0 in the DQ8 pack) | decode: q8_1 activations, fp32 sums (MXFP8 decoded to fp32 per block, matching CPU AVX2/AVX-512); experts in RAM on the CPU: Q8_0 activations, fp32 sums (MXFP8 codes decoded to fp32 by F16C, a weight block once for all the tokens of a window, every token's dot the same bits as the table-lookup scalar row on AVX2 and AVX-512), the card's softcapped SwiGLU; prompt chunks: NVFP4 layers on FP4 block-scaled tensor cores (two FP4 terms per activation row, fp16 SwiGLU/down intermediates), MXFP8 layers on block-scaled MXFP8 tensor cores (E4M3 activations + UE8M0 scales, fp32 accumulation, fp16 SwiGLU intermediate); Q8_0 layers via MMQ |
+| Routed experts | NVFP4, MXFP8 (Q8_0 in the DQ8 pack) | decode: q8_1 activations, fp32 sums (MXFP8 decoded to fp32 per block, matching CPU AVX2/AVX-512); experts in RAM on the CPU: Q8_0 activations, fp32 sums (MXFP8 codes decoded to fp32 by F16C, a weight block once for all the tokens of a window, every token's dot the same bits as the table-lookup scalar row on AVX2 and AVX-512), the card's softcapped SwiGLU; prompt chunks: NVFP4 layers on FP4 block-scaled tensor cores (two FP4 terms per activation row, fp16 SwiGLU/down intermediates), or below `sm_100` per-row symmetric int8 (`m16n8k32`, int32 accumulation, experts chunked within a 256 MiB weight scratch cap; not yet quality-scored on this model), MXFP8 layers on block-scaled MXFP8 tensor cores (E4M3 activations + UE8M0 scales, fp32 accumulation, fp16 SwiGLU intermediate); Q8_0 layers via MMQ |
 | Q8_0 projections (`w.proj`, `w.out`), head | Q8_0 (loaded into `q8_planes` for `w.proj`/`w.out`) | q8_1 activations via `native_q8_planes_mmvq` (decode, bitwise `native_q8_0_mmvq`); block-32 Q8_0 2-CTA TMA int8 tensor cores (`prefill::q8`, prompt); fp32 logits, softcap 30 |
 | Router | F32 | fp32 sigmoid, top 8 |
 | Attention-residual mixes, controllers, norms | F32, BF16 weights | fp32 |
@@ -54,6 +54,20 @@ a read of up to 16 tokens (64 with experts in RAM) runs as decode windows and ro
 The prompt path's NVFP4 experts, measured over 20 chunks: one FP4 term per activation (the release's W4A4) 0.00407 KLD, two
 terms 0.00264; the same chunks through MMQ (q8_1 activations) 0.00252. Two terms were taken: the prompt reads about 1.5 times
 as fast as through MMQ.
+
+## Experimental ZHA
+
+`--kv zha` changes attention and can change generated tokens. The figures for ordinary INT8
+on this page do not apply. Quality against the full BF16 reference has not been measured.
+
+The Ada implementation uses 64-token chunks and a single zero reference vector, so the
+FP16 summary is the mean key and mean value with a log mass of log(64). Each query head
+refines the highest-scoring chunk in each group of up to 16 older chunks from INT8 host
+leaves. The other chunks contribute their summaries. At least the newest 1,024 tokens
+use individual INT8 keys and values. The attention sink and relative bias stay active.
+This variant needs no external reference-vector file and uses more host memory than the historical Q4 leaves.
+The `zha_test` GPU test compares the approximation with a double-precision implementation
+on synthetic inputs. That check measures implementation error, not the quality cost of sparsity.
 
 ## Attention caches
 

@@ -96,6 +96,38 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restri
     for (int i = threadIdx.x; i < width; i += kThreads) out[(size_t) r * width + i] = row[i] * inv;
 }
 
+// embed_kernel over an MXFP8 table: a row's values (E4M3 code x the UE8M0 scale of its 32) into shared memory, then the
+// weightless norm. Thread t holds values t, t + kThreads, ...
+constexpr int kEmbHeld8 = 32;   // values a thread holds: rows up to 32 * kThreads values
+__global__ void __launch_bounds__(kThreads) embed_mx8_kernel(const uint8_t* __restrict__ table, const int32_t* __restrict__ tokens,
+                                                              int width, float eps, bool norm, float* __restrict__ out) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    extern __shared__ float row[];
+    const int r = blockIdx.x;
+    const uint8_t* src = table + (int64_t) tokens[r] * (width / 128 * 132);
+    uint8_t cv[kEmbHeld8], sv[kEmbHeld8];
+#pragma unroll
+    for (int j = 0; j < kEmbHeld8; ++j) {
+        const int i = threadIdx.x + j * kThreads;
+        if (i >= width) break;
+        const uint8_t* blk = src + (i >> 7) * 132;
+        cv[j] = blk[4 + (i & 127)], sv[j] = blk[(i & 127) >> 5];
+    }
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < kEmbHeld8; ++j) {
+        const int i = threadIdx.x + j * kThreads;
+        if (i >= width) break;
+        const float v = ldexpf(float(*reinterpret_cast<const __nv_fp8_e4m3*>(&cv[j])), (int) sv[j] - 127);
+        row[i] = v;
+        ss += v * v;
+    }
+    const float total = block_sum(ss);
+    const float inv = norm ? 1.0f / sqrtf(total / (float) width + eps) : 1.0f;
+    for (int i = threadIdx.x; i < width; i += kThreads) out[(size_t) r * width + i] = row[i] * inv;
+}
+
 // The rows' kernels below hold a thread's values in registers (thread t: values t, t + T, ...), read their weights before
 // the wait and every row value in one pass after it; the sums and products are the plain loops' (inv_rms, block_sum) in
 // their order, so the bits are those of a thread per value walking the row.
@@ -103,6 +135,31 @@ constexpr int kHeld = 32;        // values a thread holds at kThreads: rows up t
 constexpr int kEndHeld = 8;      // at kEndThreads
 constexpr int kPackThreads = 512;   // add_norm_pack: window_gemm's norm_pack order
 constexpr int kPackHeld = 16;
+
+// In-place directional ablation: y[r] <- y[r] - (scale * (y[r] . dir)) * dir, row by row in a fixed reduction order.
+__global__ void __launch_bounds__(kThreads) ablate_sublayer_kernel(float* __restrict__ y, const float* __restrict__ dir,
+                                                                   float scale, int width) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const int n = (width - tid + kThreads - 1) / kThreads;
+    float* yr = y + (size_t) r * width;
+    float yv[kHeld], dv[kHeld];
+#pragma unroll
+    for (int j = 0; j < kHeld; ++j) {
+        const int i = tid + j * kThreads;
+        yv[j] = j < n ? yr[i] : 0.f;
+        dv[j] = j < n ? dir[i] : 0.f;
+    }
+    float dot = 0.f;
+#pragma unroll
+    for (int j = 0; j < kHeld; ++j)
+        if (j < n) dot = __fmaf_rn(yv[j], dv[j], dot);
+    const float coeff = -scale * block_sum(dot);
+#pragma unroll
+    for (int j = 0; j < kHeld; ++j)
+        if (j < n) yr[tid + j * kThreads] = __fmaf_rn(coeff, dv[j], yv[j]);
+}
 
 __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ x, const float* __restrict__ y,
                                                              const float* __restrict__ w, float eps, int width) {
@@ -267,6 +324,26 @@ void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const 
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, scale, n_rows, tokens,
                    width, eps, norm, out);
     check("embed_rows");
+}
+
+void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                    bool norm) {
+    if (rows <= 0) return;
+    if (width % 128) throw std::invalid_argument("museglimmer embed_rows_mx8: a width not a multiple of 128");
+    if (width > kEmbHeld8 * kThreads) throw std::invalid_argument("museglimmer embed_rows_mx8: a row wider than 8192");
+    const size_t smem = (size_t) width * sizeof(float);
+    cudaFuncSetAttribute(embed_mx8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    bk::launch_pdl(embed_mx8_kernel, dim3((unsigned) rows), dim3(kThreads), smem, (cudaStream_t) stream, table, tokens, width, eps,
+                   norm, out);
+    check("embed_rows_mx8");
+}
+
+void ablate_sublayer(float* y, const float* dir, float scale, int rows, int width, void* stream) {
+    if (rows <= 0 || !dir || scale == 0.0f) return;
+    if (width > kHeld * kThreads) throw std::invalid_argument("museglimmer ablate_sublayer: a row wider than 8192");
+    bk::launch_pdl(ablate_sublayer_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, y, dir, scale,
+                   width);
+    check("ablate_sublayer");
 }
 
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {

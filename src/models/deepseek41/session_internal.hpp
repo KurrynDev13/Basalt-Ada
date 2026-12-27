@@ -13,6 +13,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
+#include "models/deepseek41/first_token_experts.hpp"
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
 
@@ -62,7 +63,7 @@ namespace session_detail {
 
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
-constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
+constexpr int kStqStepTailTokens = 128; // the same for STQ/EXL3 packs; DsModel::cpu_share() lowers it for a short prompt
 
 constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
 
@@ -79,8 +80,12 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
-    // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
-    float *h_handoff = nullptr, *h_coef = nullptr, *h_feat = nullptr, *h_dfeat = nullptr;
+    // host, on the first card's: the drafter's feature rows on their way to it
+    float *h_feat = nullptr, *h_dfeat = nullptr;
+    // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
+    // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
+    float *hand_x[2] = {nullptr, nullptr}, *hand_coef[2] = {nullptr, nullptr};
+    int hand_next = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -130,6 +135,12 @@ public:
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    /// --short-text-guard: a text's first token runs alone and a window ends where the text stops being short, so rows route
+    /// alike at any width.
+    int window_limit(int64_t pos) const override {
+        if (!m_.tiers().short_text_guard || pos >= kShortText) return 0;
+        return pos == 0 ? 1 : (int) (kShortText - pos);
+    }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
@@ -198,6 +209,7 @@ public:
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
@@ -296,23 +308,33 @@ private:
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
+        if (!exec && graph_pause_ > 0) {
+            --graph_pause_;
+            return body();
+        }
         if (!exec) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
             const bool ok = body();
             cudaGraph_t g = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
-            if (!ok || ce != cudaSuccess) {
-                if (g) cudaGraphDestroy(g);
-                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
+            // no node priorities: with them, identical runs gave different logits on Ada (upstream #4044)
+            const cudaError_t ci = ok && ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
+            if (g) cudaGraphDestroy(g);
+            if (!ok) return false;
+            if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
+                (void) cudaGetLastError();
+                exec = nullptr;
+                graph_pause_ = kGraphPause;
+                basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
+                return body();
             }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
-            cudaGraphDestroy(g);
-            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+            if (ci != cudaSuccess) return fail(std::string("graph capture: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
+    int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
@@ -383,6 +405,12 @@ private:
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
+    // --short-text-guard: the captured heads read their router bias here, [layer] on its card (empty without the option)
+    std::vector<float*> head_bias_;
+    int head_guarded_ = -1;      // whether head_bias_ holds the guarded biases (-1: not filled yet)
+    int64_t read_end_ = 0;       // the length of the prompt being read, its last token (the first window's) included
+    int64_t window_end_ = 0;     // the same while its rows run as windows, else 0
+    bool set_head_bias(bool guarded);
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
     struct DrawnPack {
@@ -412,8 +440,8 @@ private:
     bool peer_ = false;               // the cards can copy to each other's memory directly
     bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
     CardState cs_[2];
-    float* h_handoff_ = nullptr;      // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
-    float* h_coef_ = nullptr;
+    float* hand_x_ = nullptr;         // the hand-off slot of this leader's last window: the rows, and the FFN's pre-mix
+    float* hand_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
@@ -427,6 +455,22 @@ private:
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
+    int64_t replay_floor_ = 0;   ///< --prompt-replay: windows from layer replay_layer_ on start here at the earliest
+    int replay_layer_ = 0;
+    int64_t ring_top_ = 0;   ///< the furthest position written since the start or a restore, as far as the window rings remember
+    bool may_go(int64_t pos) {
+        ring_top_ = std::max(ring_top_, (int64_t) hist_.size());   // before a step back shortens what is held
+        return prefillp::may_resume(pos, ring_top_, whole_from_, replay_floor_, ring_top_ - (kWindowSlots - kWindow));
+    }
+    void set_replay_floor(int64_t floor) {
+        if (floor == 0 && replay_floor_ > 0) whole_from_ = 0;   // back at the start, or restored: no replayed row is held
+        if (floor > 0 && floor < replay_floor_)   // rows from before it lower it, and with it where a state is saved from
+            whole_from_ = prefillp::whole_from(0, kWindow, floor, kWindowSlots - kWindow);
+        if (floor == 0 || floor > replay_floor_) ring_top_ = 0;   // a new sequence, or a read whose replay rewrites every ring slot
+        replay_floor_ = floor;
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c]) op_[(size_t) c]->window_floor(floor, replay_layer_);
+    }
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},

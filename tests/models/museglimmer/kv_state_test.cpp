@@ -4,8 +4,8 @@
 // within 12 positions of the context end, fewer than a drafter block, the drafter offers nothing and the last positions
 // still decode. With --kv-resident the global layers' cells past the resident ones live in page-locked host memory: the
 // same prompt, the same greedy tokens as the all-resident session, and the parked cells read back and written again.
-// Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either; the drafter's
-// checks need a pack that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
+// Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either; the
+// drafter's checks need a pack that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
 #include "models/museglimmer/adapter.hpp"
 
 #include "basalt/core/checkpoint_transfer.hpp"

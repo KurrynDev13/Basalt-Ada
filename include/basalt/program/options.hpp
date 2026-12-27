@@ -58,6 +58,8 @@ struct CommonOptions {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
+    bool prompt_replay = false;   ///< --prompt-replay: a prompt read's later layers run its last window of rows only
+    bool short_text_guard = false;   ///< --short-text-guard: a short text's rows keep off the experts of its first token
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
     std::string ablate_file;
@@ -71,10 +73,11 @@ struct CommonOptions {
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
+    bool ple_io_given = false;        ///< Explicit --ple-io suppresses automatic selection.
     int diag_rows = model::flag_default::diag_rows;
     /// --diag-gpu-cut N: diagnostic, a two-card split's second card from layer N on, whatever the shares give (0: off)
     int diag_gpu_cut = model::flag_default::diag_gpu_cut;
-    /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof, cli::profile_key),
+    /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof where the adapter takes it by default),
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
@@ -141,7 +144,8 @@ struct CommonOptions {
     int mtp_max_t = model::flag_default::mtp_max_t;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
-    /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
+    /// fixed costs, and a drafter that moves its experts keeps a fixed set, so greedy requests replayed one at a time repeat
+    /// their text and expert placement.  For benchmarks.
     bool reproducible = false;
     std::string spec_oracle;
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
@@ -178,11 +182,19 @@ struct CommonOptions {
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = model::flag_default::prompt_cache;
+    // Keep only exact prefill snapshots when the decoder changes recurrent state.
+    bool prefill_only_cache = false;
+    // LPTune: the learned recurrent-state edit, one per continuing response. Opt-in; off by default.
+    bool lptune = false;
+    std::string lptune_file;
+    float lptune_strength = 1.0f;
+    bool lptune_strength_given = false;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
     int64_t conversation_cache_prefault_mib = model::flag_default::conversation_cache_prefault_mib;   // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = model::flag_default::conversation_cache_mib;   // opt-in host RAM for independent conversations
+    bool conversation_cache_page_lock = true;
     int conversation_cache_slots = model::flag_default::conversation_cache_slots;
     int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
     /// --serve: park only conversations of at least N tokens (0 = park every one)
@@ -197,13 +209,22 @@ struct CommonOptions {
     /// byte budget of the disk tier, least recently used first; above 0 turns it on
     int64_t conversation_cache_disk_mib = model::flag_default::conversation_cache_disk_mib;
     /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
-    /// its copy off the card until its files are written).  A conversation whose image is larger is not written.
+    /// its copy off the card until its files are written).  A conversation whose image is larger is not written that
+    /// way: a park the RAM tier cannot hold may instead be written from the session (--conversation-cache-park-mode).
     int64_t conversation_cache_disk_queue_mib = model::flag_default::conversation_cache_disk_queue_mib;
     /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
     /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
     /// often it was reused and how long it has sat idle since)
     enum class ConversationEviction { Lru, Value };
     ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
+    /// --serve: how a parked conversation reaches the disk tier.  Auto (the default): written from the session when the
+    /// RAM tier could never hold its image or RAM cannot admit it, and as a whole image otherwise.  Stream: written
+    /// from the session wherever the disk tier will take it, the RAM tier keeping only what streaming cannot take
+    /// (conversations below the disk tier's token floor, models that copy their cells, no disk tier).  Image: always a
+    /// whole image admitted into RAM first, held there until the writer has it.  A stream that cannot run (another one
+    /// going on, the disk tier not taking it) falls back to Auto's routes either way.
+    enum class ConversationParkMode { Auto, Stream, Image };
+    ConversationParkMode conversation_cache_park_mode = ConversationParkMode::Auto;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = model::flag_default::prompt_cache_root;
@@ -218,9 +239,10 @@ struct CommonOptions {
     /// root goes past a run of leading system turns, to the end of the last.
     int64_t system_role_token = -1;
     /// --serve (opt-in): the role token of a short turn the server puts right before the new assistant turn (the
-    /// "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
-    /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
-    /// -1 = off (the checkpoint at the last <|im_start|>).
+    /// "system" of a trailing reasoning-effort turn).  When the turn before the last turn opener starts with
+    /// `<turn_token><tail_role_token>` (two-token templates, `reply_role_token >= 0`) or `<tail_role_token>` within
+    /// 64 tokens (single-token templates, `reply_role_token < 0`), the checkpoint goes in front of that turn instead.
+    /// -1 = off (the checkpoint at the last turn opener).
     int64_t tail_role_token = model::flag_default::tail_role_token;
     /// A flag on in this start that changes the model's output: the flag as typed and the warning line that says how.
     struct LossyFlag {

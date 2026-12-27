@@ -75,6 +75,10 @@ __device__ __forceinline__ void rowq_emit(const RowQ& rq, const uint16_t* o16, i
 
 __device__ __forceinline__ int swz(int row, int col) { return col ^ ((row & 7) << 3); }   // halves
 __device__ __forceinline__ unsigned saddr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+// The kernels' few static shared bytes put the dynamic block 16 bytes off a 32-byte boundary, where a 32-byte sector of a
+// cp.async lands in two shared lines: the block starts at the next boundary (an offset, so the reads stay shared loads).
+constexpr int kSmemShift = 16;
+__device__ __forceinline__ unsigned smem_shift(const void* raw) { return (0u - saddr(raw)) & 31u; }
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(saddr(dst)), "l"(src));
 }
@@ -84,8 +88,10 @@ __device__ __forceinline__ void cp8(void* dst, const void* src) {
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(saddr(dst)), "l"(src));
 }
-__device__ __forceinline__ void cp8_zfill(void* dst, const void* src, bool valid) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(saddr(dst)), "l"(src), "r"(valid ? 8 : 0));
+template <int BYTES>
+__device__ __forceinline__ void cp_zfill(void* dst, const void* src, bool valid) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n"
+                 ::"r"(saddr(dst)), "l"(src), "n"(BYTES), "r"(valid ? BYTES : 0));
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
