@@ -112,6 +112,7 @@ struct LoadRequest {
     std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     bool prompt_replay = false;       ///< a read's layers past that one run its last window of rows only (changes output)
+    bool short_text_guard = false;    ///< a short text's rows keep off the experts of its first token (changes output)
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
@@ -119,6 +120,7 @@ struct LoadRequest {
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
+    bool draft_follow = true;         ///< those experts follow the text (not with --reproducible: they arrive by disk time)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ablate_file;          ///< --ablate FILE: an external direction bank
@@ -197,6 +199,10 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    /// Optional, for a model with checkpoints_inside(): the running state after this position, inside the tokens and not at
+    /// their end, goes to `checkpoint` on the calling thread before prefill_chunk returns; the read does not stop there.
+    int64_t checkpoint_at = -1;
+    std::function<bool(int64_t pos, const core::RunningState& state, std::string& error)> checkpoint;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -364,6 +370,9 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Whether prefill_chunk takes a checkpoint inside its tokens (PrefillRequest::checkpoint_at). Such a model never reads
+    /// beside running windows on another thread (prefill_beside_rows).
+    virtual bool checkpoints_inside() const { return false; }
     /// Whether a solo prompt may stop after a repeated document to save an ordinary checkpoint.
     virtual bool document_checkpoints() const { return false; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a

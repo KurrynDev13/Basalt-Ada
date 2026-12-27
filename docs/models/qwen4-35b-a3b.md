@@ -47,7 +47,7 @@ EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at
 bin/basalt serve Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
 bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
 bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv int8 --max-context 131072 --ple-io direct --vision dynamic
-bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv int8 --max-context 32768 --ple-io direct --vision dynamic
 bin/basalt serve Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
 ```
 
@@ -254,8 +254,10 @@ Decode windows run the experts on the card with 16-bit activations on the tensor
 and a peer card runs its experts on the same tiles. The experts the CPU computes, and the main card's share beside a peer or
 a layer split while experts spill, read 8-bit activations (q8_1, one scale per 32 values), which measures the same on quality
 suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads of 1,024 tokens or more run them as
-FP4 products. With experts spilled, batched output is not bitwise the solo output: a row's expert can run on the card in a
-wide window and on the CPU alone ([continuous batching](../architecture/continuous.md)).
+FP4 products; on sm_89 with 16-bit activations, and as FP8 products from the size that streams every expert ([which
+chunks](../precision/qwen4-35b-a3b.md#activations)). With experts spilled, batched output is not bitwise the solo output:
+a row's expert can run on the card in a wide window and on the CPU alone ([continuous
+batching](../architecture/continuous.md)).
 
 RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
 Decode, tok/s:

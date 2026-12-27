@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include <filesystem>
 
 namespace basalt::models::qwen35 {
 
@@ -224,7 +225,10 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
             err = "LPTune requires Qwen3.8-27B on a single GPU";
             return false;
         }
-        o.lptune_file = req.lptune_file;
+        // an empty file selects the adapter beside the pack, as the CLI and the flag reader do
+        o.lptune_file = req.lptune_file.empty()
+                            ? (std::filesystem::u8path(path).parent_path() / "lptune.safetensors").string()
+                            : req.lptune_file;
         o.lptune_strength = req.lptune_strength;
     }
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
