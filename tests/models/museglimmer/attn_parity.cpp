@@ -55,10 +55,11 @@ double e4m3(uint8_t b) {
     return s ? -v : v;
 }
 
+// The model's embedding geometry: width 6656, a table of NR rows.
 void run_embed(const char* name) {
-    constexpr int E = 512;
-    constexpr int64_t NR = 64;
-    constexpr int64_t SCALES = 4096;
+    constexpr int E = 6656;
+    constexpr int64_t NR = 256;
+    const int64_t SCALES = ((NR + 127) / 128) * (E / 64) * 512 + 512;
     std::mt19937 rng(7);
     std::uniform_int_distribution<int> cd(0, 255);
     std::vector<uint8_t> table((size_t) NR * (E / 2) + SCALES);
@@ -69,23 +70,24 @@ void run_embed(const char* name) {
     float* d_scale = nullptr;
     ck(cudaMalloc(&d_scale, 4));
     ck(cudaMemcpy(d_scale, &scale_h, 4, cudaMemcpyHostToDevice));
-    std::vector<int32_t> tok = {0, 1, 31, 32, 63, 5};
-    const int rows = (int) tok.size();
     uint8_t* d_table = nullptr;
-    int32_t* d_tok = nullptr;
-    float* d_out = nullptr;
     ck(cudaMalloc(&d_table, table.size()));
-    ck(cudaMalloc(&d_tok, rows * 4));
-    ck(cudaMalloc(&d_out, rows * E * 4));
     ck(cudaMemcpy(d_table, table.data(), table.size(), cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(d_tok, tok.data(), rows * 4, cudaMemcpyHostToDevice));
-    mg::embed_rows(d_table, d_scale, NR, d_tok, rows, E, 1e-5f, d_out, nullptr, true);
-    ck(cudaDeviceSynchronize());
-    std::vector<float> out(rows * E);
-    ck(cudaMemcpy(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost));
-    double worst = 0.0;
-    for (int r = 0; r < rows; ++r) {
-        const int64_t t = tok[r];
+    const auto run_rows = [&](const std::vector<int32_t>& tok) {
+        const int rows = (int) tok.size();
+        int32_t* d_tok = nullptr;
+        float* d_out = nullptr;
+        ck(cudaMalloc(&d_tok, rows * 4));
+        ck(cudaMalloc(&d_out, rows * E * 4));
+        ck(cudaMemcpy(d_tok, tok.data(), rows * 4, cudaMemcpyHostToDevice));
+        mg::embed_rows(d_table, d_scale, NR, d_tok, rows, E, 1e-5f, d_out, nullptr, true);
+        ck(cudaDeviceSynchronize());
+        std::vector<float> out(rows * E);
+        ck(cudaMemcpy(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost));
+        cudaFree(d_tok), cudaFree(d_out);
+        return out;
+    };
+    const auto reference = [&](int64_t t) {
         std::vector<double> row(E, 0.0);
         double ss = 0.0;
         const uint8_t* codes = table.data() + t * (E / 2);
@@ -98,14 +100,35 @@ void run_embed(const char* name) {
         }
         const double inv = 1.0 / std::sqrt(ss / E + 1e-5);
         for (double& v : row) v *= inv;
+        return row;
+    };
+    // the batch: tokens across the row-block and tile boundaries of the scale layout
+    std::vector<int32_t> tok = {0, 1, 31, 32, 63, 127, 128, 255, 5};
+    const std::vector<float> out = run_rows(tok);
+    double worst = 0.0, worst_rel = 0.0;
+    bool finite = true;
+    for (int r = 0; r < (int) tok.size(); ++r) {
+        const std::vector<double> row = reference(tok[r]);
         for (int i = 0; i < E; ++i) {
-            const double d = std::abs(row[i] - out[(size_t) r * E + i]);
-            if (std::isnan(d)) continue;
+            const double v = out[(size_t) r * E + i];
+            if (!std::isfinite(v)) { finite = false; continue; }
+            const double d = std::abs(row[i] - v);
             worst = std::max(worst, d);
+            worst_rel = std::max(worst_rel, d / std::max(1e-6, std::abs(row[i])));
         }
     }
-    check(worst < 1e-3, (std::string(name) + " embed parity (worst " + std::to_string(worst) + ")").c_str());
-    cudaFree(d_table), cudaFree(d_tok), cudaFree(d_out), cudaFree(d_scale);
+    // token independence: the same token alone and at another batch position give the same bits
+    bool independent = true;
+    for (int64_t t : {0, 31, 128, 255}) {
+        const std::vector<float> alone = run_rows({(int32_t) t});
+        const std::vector<int32_t> batch = {(int32_t) t, 7, (int32_t) t};
+        const std::vector<float> in_batch = run_rows(batch);
+        for (int i = 0; i < E; ++i)
+            if (alone[i] != in_batch[i] || alone[i] != in_batch[2 * E + i]) independent = false;
+    }
+    check(finite && worst < 1e-3 && worst_rel < 1e-3 && independent,
+          (std::string(name) + " embed parity (worst " + std::to_string(worst) + ", rel " + std::to_string(worst_rel) + ")").c_str());
+    cudaFree(d_table), cudaFree(d_scale);
 }
 
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
