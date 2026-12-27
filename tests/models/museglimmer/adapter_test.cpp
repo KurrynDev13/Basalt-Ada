@@ -5,11 +5,11 @@
 #include "models/museglimmer/meta.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/core/device.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/program/gpu_select.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 
 #include <cstdio>
@@ -70,11 +70,13 @@ int main(int argc, char** argv) {
         check(a->finish_flags(o).has_value(), "--spec past the widest window is refused");
         o.kv = "", o.spec = 0, o.spec_given = false;
         const mg::StqPromptMode prev_mode = mg::stq_prompt_mode();
-        const bool mxfp8_ok = basalt::core::device_info(0).cc_major >= 10;
         o.stq_prompt_mode = "hybrid";
-        check(a->finish_flags(o).has_value() == !mxfp8_ok &&
-                  (!mxfp8_ok || mg::stq_prompt_mode() == mg::StqPromptMode::Hybrid),
-              "--stq-prompt-mode hybrid is taken when the card supports MXFP8");
+        check(!a->finish_flags(o).has_value() && mg::stq_prompt_mode() == mg::StqPromptMode::Hybrid,
+              "--stq-prompt-mode hybrid is taken");
+        std::vector<basalt::program::GpuCard> lo{{"", -1, "", 8, 9, 0, 0}};
+        std::vector<basalt::program::GpuCard> hi{{"", -1, "", 12, 0, 0, 0}};
+        check(a->run(o, lo).has_value(), "hybrid is refused on a card below compute capability 10");
+        check(!a->run(o, hi).has_value(), "hybrid is taken on a card of compute capability 10 or higher");
         o.stq_prompt_mode = "nope";
         check(a->finish_flags(o).has_value(), "an unknown --stq-prompt-mode is refused");
         o.stq_prompt_mode = "";

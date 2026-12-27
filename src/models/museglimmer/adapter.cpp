@@ -1,7 +1,6 @@
 // Muse Glimmer adapter: registers the architecture, validates and describes the file from its `museglimmer.*` metadata, and
 // loads the pack into a MuseGlimmerModel.
 #include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/core/device.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -88,12 +87,6 @@ public:
         }
         if (!o.stq_prompt_mode.empty()) {
             const std::string m = o.stq_prompt_mode;
-            const bool mxfp8 = (m == "hybrid" || m == "mxfp8-all");
-            if (mxfp8 && core::device_info(0).cc_major < 10) {
-                basalt::log::error("basalt museglimmer",
-                                   "--stq-prompt-mode %s: the MXFP8 path needs compute capability 10 or higher", m.c_str());
-                return 2;
-            }
             if (m == "hybrid") stq_set_prompt_mode(StqPromptMode::Hybrid);
             else if (m == "fp16") stq_set_prompt_mode(StqPromptMode::Fp16);
             else if (m == "mxfp8-all") stq_set_prompt_mode(StqPromptMode::Mxfp8All);
@@ -126,7 +119,16 @@ public:
         }
         return std::nullopt;
     }
-    // <|eot|> ends a reply and <|end_of_text|> the text; <|eom|> only ends one message of a reply (its reasoning to
+    // The MXFP8 modes need a card whose multiply is live; checked here, after the GPU selection, on the chosen card.
+    std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
+        const std::string& m = o.stq_prompt_mode;
+        if ((m == "hybrid" || m == "mxfp8-all") && (cards.empty() || cards[0].cc_major < 10)) {
+            basalt::log::error("basalt museglimmer",
+                               "--stq-prompt-mode %s: the MXFP8 path needs compute capability 10 or higher", m.c_str());
+            return 2;
+        }
+        return std::nullopt;
+    }
     // "self", an update to "commentary"), which goes on with the next <|start|>assistant. <|start|> opens a message, the
     // role word after it; <|patch|> holds a picture's rows.
     model::TokenNames token_names() const override {

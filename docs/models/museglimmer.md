@@ -44,7 +44,8 @@ bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --gpu 0 --kv i
 The STQ prompt path takes one of four modes, set with `--stq-prompt-mode`: `hybrid` (attention in FP16, MLP in
 MXFP8), `fp16` (the exact FP16-to-FP32 reference), `mxfp8-all` (both in MXFP8) and `fp16-block` (FP16 sums per 128
 inputs, folded into FP32). The default follows the hardware; the exact `fp16` path is the parity baseline the other
-three are measured against ([precision](../precision/museglimmer.md#prompt-mode)).
+three are measured against ([precision](../precision/museglimmer.md#prompt-mode)). `hybrid` and `mxfp8-all` need a
+card of compute capability 10 or higher; below it they are refused at start.
 
 ### 8-bit packs
 
