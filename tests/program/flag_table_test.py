@@ -66,6 +66,9 @@ CASES = [
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),
+    ("museglimmer", ["--stq-prompt-mode", "hybrid"], None, "stq_prompt_mode=hybrid"),
+    ("museglimmer", ["--stq-prompt-mode", "fp16-block"], None, "stq_prompt_mode=fp16-block"),
+    ("-", ["--stq-prompt-mode", "hybrid"], 2, "unknown argument: --stq-prompt-mode"),
 ]
 
 

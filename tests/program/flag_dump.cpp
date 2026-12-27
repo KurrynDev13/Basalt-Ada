@@ -61,6 +61,7 @@ void dump_common(const CommonOptions& o) {
     put("pool_affinity", o.pool_affinity); put("resident_budget", o.resident_budget); put("expert_cache", o.expert_cache);
     put("peer_reserve_mib", o.peer_reserve_mib); put("no_prompt_skip", o.no_prompt_skip);
     put("prompt_replay", o.prompt_replay); put("short_text_guard", o.short_text_guard); put("kv", o.kv);
+    put("stq_prompt_mode", o.stq_prompt_mode);
     put("peer_reserve_given", o.peer_reserve_given);
     put("kv_resident", o.kv_resident); put("ple_io", o.ple_io); put("ple_io_given", o.ple_io_given); put("diag_rows", o.diag_rows);
     put("diag_gpu_cut", o.diag_gpu_cut); put("expert_profile", o.expert_profile); put("vram_reserve_mib", o.vram_reserve_mib);

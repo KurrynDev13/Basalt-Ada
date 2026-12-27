@@ -63,6 +63,14 @@ conversations and 96,879 rows, `--kv int8`, `--spec 0`, against BF16 and paired 
 mean KLD 0.04061 against 0.04151 (-0.00090, 95% -0.00136 to -0.00044), top-1 94.38% against 94.35% (+0.03 points, -0.07 to
 +0.12), NLL -0.0025 (-0.0033 to -0.0017).
 
+### Prompt mode
+
+The four `--stq-prompt-mode` modes differ only in how the prompt products accumulate: `fp16` is the exact FP16-to-FP32
+reference, `fp16-block` sums in FP16 per 128 inputs and folds the partial into FP32, `hybrid` keeps attention in that FP16
+block form and runs the MLP in MXFP8, `mxfp8-all` runs both in MXFP8. The parity gate (`stq_prompt_parity`) measures each
+mode against the double-precision CPU reference over all 21 rates and all five geometries; the block and hybrid forms stay
+within the tolerance the gate sets, the MXFP8 forms within the MXFP8 bound.
+
 ## KV cache
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64

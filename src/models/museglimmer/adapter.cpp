@@ -6,6 +6,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "basalt/program/options.hpp"
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
@@ -81,6 +82,18 @@ public:
             uint64_t bytes = 0;
             if (!platform::file_size(o.ablate_file, bytes) || bytes == 0) {
                 basalt::log::error("basalt museglimmer", "--ablate %s: cannot read the ablation file", o.ablate_file.c_str());
+                return 2;
+            }
+        }
+        if (!o.stq_prompt_mode.empty()) {
+            const std::string m = o.stq_prompt_mode;
+            if (m == "hybrid") stq_set_prompt_mode(StqPromptMode::Hybrid);
+            else if (m == "fp16") stq_set_prompt_mode(StqPromptMode::Fp16);
+            else if (m == "mxfp8-all") stq_set_prompt_mode(StqPromptMode::Mxfp8All);
+            else if (m == "fp16-block") stq_set_prompt_mode(StqPromptMode::Fp16Block);
+            else {
+                basalt::log::error("basalt museglimmer",
+                                   "--stq-prompt-mode %s: hybrid, fp16, mxfp8-all or fp16-block", m.c_str());
                 return 2;
             }
         }
