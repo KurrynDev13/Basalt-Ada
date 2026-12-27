@@ -234,7 +234,9 @@ void i8_case(int rows, int W) {
                 amax = std::max(amax, std::fabs(t));
             }
             const double s = amax / 127.0;
-            scale_err = std::max(scale_err, s > 0 ? std::fabs((double) sc[(size_t) r] - s) / s : std::fabs((double) sc[(size_t) r]));
+            // a NaN scale would slip past std::max: reject it before the reduction
+            if (!std::isfinite(sc[(size_t) r])) scale_err = INFINITY;
+            else scale_err = std::max(scale_err, s > 0 ? std::fabs((double) sc[(size_t) r] - s) / s : std::fabs((double) sc[(size_t) r]));
             for (int c = 0; c < W; ++c) {
                 const double q = s > 0 ? v[(size_t) c] / s : 0;
                 const double got = (double) ((const int8_t*) h.data())[(size_t) r * W + c];
@@ -317,6 +319,139 @@ void i8_case(int rows, int W) {
     cudaFree(dx), cudaFree(dw), cudaFree(db), cudaFree(dbias), cudaFree(dact);
 }
 
+// Vision-shape int8 products at the encoder's widths and chunk sizes: the QKV projection (3 * 1536 rows of 1536), the MLP
+// up/down (8960 and 1536 widths) at a GEMV column count (<= kGemvMaxT) and at GEMM column counts above it, full and
+// partial 2048-row chunks (the encoder's kChunk).  Every output is checked against the exact double sum of the codes the
+// device wrote, all finite; the same input row moved between positions gives the same codes, scale and product bits.
+void i8_gemm_case(int rows, int outn, int T, std::mt19937& g) {
+    constexpr float eps = 1e-6f;
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x((size_t) T * rows), mat((size_t) outn * rows), lnw(rows), lnb(rows);
+    for (float& v : x) v = 2.f * nd(g) + 0.25f;
+    for (float& v : mat) v = nd(g);
+    for (float& v : lnw) v = 1.f + 0.15f * nd(g);
+    for (float& v : lnb) v = 0.2f * nd(g);
+    std::vector<int8_t> wc((size_t) outn * rows);
+    std::vector<float> ws((size_t) outn);
+    for (int r = 0; r < outn; ++r) {
+        double amax = 0;
+        for (int c = 0; c < rows; ++c) amax = std::max(amax, (double) std::fabs(mat[(size_t) r * rows + c]));
+        const double s = amax / 127.0;
+        ws[(size_t) r] = (float) s;
+        for (int c = 0; c < rows; ++c)
+            wc[(size_t) r * rows + c] = (int8_t) std::max(-127.0, std::min(127.0, std::rint(mat[(size_t) r * rows + c] / s)));
+    }
+    float *dx = upload(x), *dlw = upload(lnw), *dlb = upload(lnb);
+    uint8_t* dact = nullptr;
+    CU(cudaMalloc(&dact, basalt::prefill::i8::plane_bytes(T, rows)));
+    uint8_t* dmat = nullptr;
+    CU(cudaMalloc(&dmat, basalt::prefill::i8::plane_bytes(outn, rows)));
+    CU(cudaMemcpy(dmat, wc.data(), wc.size(), cudaMemcpyHostToDevice));
+    float* dmats = basalt::prefill::i8::plane_scales(dmat, outn, rows);
+    CU(cudaMemcpy(dmats, ws.data(), ws.size() * 4, cudaMemcpyHostToDevice));
+    float* dy = nullptr;
+    CU(cudaMalloc(&dy, (size_t) T * outn * 4));
+    const basalt::prefill::i8::Segment seg{(const int8_t*) dmat, outn, dy, outn, dmats};
+    const basalt::prefill::i8::Route rt = basalt::prefill::i8::route(&seg, 1, rows, T, basalt::prefill::i8::Epilogue::Store, 0);
+    launch_ln_i8(dx, dlw, dlb, T, rows, eps, dact, nullptr);
+    basalt::prefill::i8::gemm_segmented(&seg, 1, rows, dact, T, basalt::prefill::i8::Epilogue::Store, nullptr);
+    CU(cudaDeviceSynchronize());
+    std::vector<float> y((size_t) T * outn);
+    CU(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+    // the activation plane the device wrote (codes and scales), for the exact reference; also check the devicerows
+    // against the host LayerNorm rounding within one code step
+    std::vector<uint8_t> plane(basalt::prefill::i8::plane_bytes(T, rows));
+    CU(cudaMemcpy(plane.data(), dact, plane.size(), cudaMemcpyDeviceToHost));
+    const size_t sc_at = (size_t) ((uint8_t*) basalt::prefill::i8::plane_scales(dact, T, rows) - dact);
+    std::vector<int8_t> acodes((size_t) T * rows);
+    std::memcpy(acodes.data(), plane.data(), acodes.size());
+    std::vector<float> asc((size_t) T);
+    std::memcpy(asc.data(), plane.data() + sc_at, asc.size() * 4);
+    double code_err = 0, scale_err = 0;
+    for (int t = 0; t < T; ++t) {
+        double mean = 0, var = 0;
+        for (int c = 0; c < rows; ++c) mean += x[(size_t) t * rows + c];
+        mean /= rows;
+        for (int c = 0; c < rows; ++c) var += (x[(size_t) t * rows + c] - mean) * (x[(size_t) t * rows + c] - mean);
+        const double inv = 1.0 / std::sqrt(var / rows + eps);
+        double amax = 0;
+        for (int c = 0; c < rows; ++c) {
+            const double v = (x[(size_t) t * rows + c] - mean) * inv * lnw[(size_t) c] + lnb[(size_t) c];
+            amax = std::max(amax, std::fabs(v));
+        }
+        const double s = amax / 127.0;
+        scale_err = std::max(scale_err, s > 0 ? std::fabs((double) asc[(size_t) t] - s) / s : std::fabs((double) asc[(size_t) t]));
+        for (int c = 0; c < rows; ++c) {
+            const double v = (x[(size_t) t * rows + c] - mean) * inv * lnw[(size_t) c] + lnb[(size_t) c];
+            code_err = std::max(code_err, std::fabs((double) acodes[(size_t) t * rows + c] - v / s));
+        }
+    }
+    check(code_err <= 0.5 + 5e-4 && scale_err <= 1e-4, "vision int8 product rows match the host LayerNorm rounding");
+    std::vector<double> ref((size_t) T * outn);
+    for (int t = 0; t < T; ++t)
+        for (int r = 0; r < outn; ++r) {
+            long long sum = 0;
+            for (int c = 0; c < rows; ++c) sum += (long long) acodes[(size_t) t * rows + c] * (long long) wc[(size_t) r * rows + c];
+            // the engine stores (float) sum * s_token * s_row (i8_gemm.cu's i8_value: two fp32 multiplies), so the
+            // reference applies the same two single-precision multiplies to the exact int32 sum (each done in double,
+            // exact for two fp32 operands, then rounded once to float)
+            const float a = (float) sum;
+            const float m1 = (float) ((double) a * (double) asc[(size_t) t]);
+            const float fl = (float) ((double) m1 * (double) ws[(size_t) r]);
+            ref[(size_t) t * outn + r] = (double) fl;
+        }
+    double max_abs = 0, max_rel = 0, r2 = 0;
+    bool finite = true;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite((double) y[i])) finite = false;
+        max_abs = std::max(max_abs, std::fabs((double) y[i] - ref[i]));
+        r2 += ref[i] * ref[i];
+    }
+    const double rms = std::sqrt(r2 / ref.size());
+    for (size_t i = 0; i < ref.size(); ++i)
+        if (std::fabs(ref[i]) > 0.05 * rms) max_rel = std::max(max_rel, std::fabs((double) y[i] - ref[i]) / std::fabs(ref[i]));
+    char what[240];
+    std::snprintf(what, sizeof what,
+                  "vision int8 product %d rows x %d, %d tokens (%s bt %d): max abs %.3g (ref rms %.3g), max rel %.2e, finite %s",
+                  outn, rows, T, T <= basalt::prefill::i8::kGemvMaxT ? "GEMV" : "GEMM", rt.bt, max_abs, rms, max_rel,
+                  finite ? "yes" : "NO");
+    check(finite && max_abs <= 1e-7 * rms && max_rel < 1e-5, what);
+    // row independence: the last token run alone (1-column GEMV) gives its bits, and its plane row equals a 1-row LN
+    if (T > basalt::prefill::i8::kGemvMaxT) {
+        uint8_t* dact1 = nullptr;
+        CU(cudaMalloc(&dact1, basalt::prefill::i8::plane_bytes(1, rows)));
+        launch_ln_i8(dx + (size_t) (T - 1) * rows, dlw, dlb, 1, rows, eps, dact1, nullptr);
+        float* dy1 = nullptr;
+        CU(cudaMalloc(&dy1, (size_t) outn * 4));
+        const basalt::prefill::i8::Segment seg1{(const int8_t*) dmat, outn, dy1, outn, dmats};
+        basalt::prefill::i8::gemm_segmented(&seg1, 1, rows, dact1, 1, basalt::prefill::i8::Epilogue::Store, nullptr);
+        CU(cudaDeviceSynchronize());
+        std::vector<float> y1((size_t) outn);
+        CU(cudaMemcpy(y1.data(), dy1, y1.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> p1(basalt::prefill::i8::plane_bytes(1, rows));
+        CU(cudaMemcpy(p1.data(), dact1, p1.size(), cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> pT(basalt::prefill::i8::plane_bytes(T, rows));
+        CU(cudaMemcpy(pT.data(), dact, pT.size(), cudaMemcpyDeviceToHost));
+        int act_diff = 0, bits_diff = 0;
+        for (int c = 0; c < rows; ++c) act_diff += p1[(size_t) c] != pT[(size_t) (T - 1) * rows + c];
+        const size_t s1 = (size_t) ((uint8_t*) basalt::prefill::i8::plane_scales(dact1, 1, rows) - dact1);
+        const size_t sT = (size_t) ((uint8_t*) basalt::prefill::i8::plane_scales(dact, T, rows) - dact);
+        act_diff += std::memcmp(p1.data() + s1, pT.data() + sT + (size_t) (T - 1) * 4, 4) != 0;
+        for (int r = 0; r < outn; ++r) {
+            uint32_t a = 0, b = 0;
+            std::memcpy(&a, &y[(size_t) (T - 1) * outn + r], 4);
+            std::memcpy(&b, &y1[(size_t) r], 4);
+            bits_diff += a != b;
+        }
+        std::snprintf(what, sizeof what,
+                      "vision int8 product %d rows x %d, %d tokens: the last token alone gives its codes/scale (%d differ) "
+                      "and output bits (%d of %d differ)", outn, rows, T, act_diff, bits_diff, outn);
+        check(act_diff == 0 && bits_diff == 0, what);
+        cudaFree(dact1), cudaFree(dy1);
+    }
+    cudaFree(dx), cudaFree(dlw), cudaFree(dlb), cudaFree(dact), cudaFree(dmat), cudaFree(dy);
+}
+
 }  // namespace
 
 int main() {
@@ -330,6 +465,17 @@ int main() {
     embed_case(24, 24);
     i8_case(4, 1536);
     i8_case(8, 8960);
+    {
+        // the encoder's int8 products at its widths: GEMV columns (4, 8) and GEMM columns (9-partial, 17, 2048 full
+        // chunk) at the QKV (1536) and MLP (8960) widths, the same input rows across column counts
+        std::mt19937 gg(71);
+        i8_gemm_case(1536, 3 * 1536, 4, gg);    // vision QKV, GEMV
+        i8_gemm_case(1536, 3 * 1536, 8, gg);
+        i8_gemm_case(1536, 3 * 1536, 17, gg);   // GEMM, partial chunk
+        i8_gemm_case(1536, 8960, 2048, gg);     // MLP up, full 2048-row chunk
+        i8_gemm_case(8960, 1536, 4, gg);        // MLP down, GEMV
+        i8_gemm_case(8960, 1536, 2048, gg);     // MLP down, full 2048-row chunk
+    }
     pool_case(8, 4, 2);    // a video group: 4 x 2 pooled patches, 2 x 1 merged rows
     {
         constexpr int width = 8960, count = width * 3;
