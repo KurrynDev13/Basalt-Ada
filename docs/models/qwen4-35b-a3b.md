@@ -107,7 +107,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
 | `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
-| `--drafter`, `--spec` | `dflash2` (the default) or `mtp`; `--spec` default 8, or 32 for a server built for sm_89 with DFlash 2, one card, one slot, the whole KV cache in VRAM, no `--loop` and no `--expert-cache` count; `0` turns drafting off ([drafting](#drafting)). |
+| `--drafter`, `--spec` | `dflash2` (the default) or `mtp`; `--spec` default 8, or up to 32 for a server built for sm_89 with DFlash 2 and prompt lookup, one card, one slot, the whole KV cache in VRAM, no `--loop`, no `--mtp-max-t` and no `--expert-cache` count: the widest of 32, 24 and 16 rows that keeps every expert in VRAM, else 8; `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
 | `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, the server's `tensor` (two cards, every layer split between them) and `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
