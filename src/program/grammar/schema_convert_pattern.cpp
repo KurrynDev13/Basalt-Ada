@@ -4,47 +4,10 @@
 namespace basalt::program::grammar {
 
 std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
-    // A JSON Schema pattern is a search, not a full match: a missing '^' or '$' anchor is a char-star on
-    // that side of the rule built below. A trailing '$' preceded by an odd number of backslashes is a
-    // literal, not an anchor.
-    const bool anchored_start = !pattern.empty() && pattern.front() == '^';
-    bool anchored_end = false;
-    if (!pattern.empty() && pattern.back() == '$') {
-        size_t slashes = 0;
-        for (size_t k = pattern.size() - 1; k > 0 && pattern[k - 1] == '\\'; --k) slashes++;
-        anchored_end = slashes % 2 == 0;
+    if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
+        throw unsupported_pattern("not anchored with '^' and '$'");
     }
-    const size_t begin = anchored_start ? 1 : 0;
-    const size_t end = anchored_end ? pattern.size() - 1 : pattern.size();
-    std::string sub_pattern = end > begin ? pattern.substr(begin, end - begin) : "";
-    // Anchors bind per top-level alternative (`^a|b` anchors only the first), so a partially anchored
-    // pattern with a top-level alternation has no whole-pattern equivalent: keep the string fallback.
-    if (anchored_start != anchored_end) {
-        int depth = 0;
-        bool in_class = false, top_alternation = false;
-        for (size_t k = 0; k < sub_pattern.size() && !top_alternation; ++k) {
-            char ch = sub_pattern[k];
-            if (ch == '\\') { ++k; continue; }
-            if (in_class) { if (ch == ']') in_class = false; continue; }
-            if (ch == '[') in_class = true;
-            else if (ch == '(') depth++;
-            else if (ch == ')') depth--;
-            else if (ch == '|' && depth == 0) top_alternation = true;
-        }
-        if (top_alternation) throw unsupported_pattern("partially anchored top-level alternation");
-    }
-    // A bare regex dot matches a raw quote, so a newly admitted (not fully anchored) pattern that uses
-    // one keeps the string fallback; fully anchored patterns keep the dot they have always had.
-    if (!(anchored_start && anchored_end)) {
-        bool in_class = false;
-        for (size_t k = 0; k < sub_pattern.size(); ++k) {
-            char ch = sub_pattern[k];
-            if (ch == '\\') { ++k; continue; }
-            if (in_class) { if (ch == ']') in_class = false; continue; }
-            if (ch == '[') in_class = true;
-            else if (ch == '.') throw unsupported_pattern("dot in partially anchored pattern");
-        }
-    }
+    std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
     std::unordered_map<std::string, std::string> sub_rule_ids;
 
     size_t i = 0;
@@ -57,21 +20,18 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
         auto s = ls.first;
         return is_literal ? "\"" + s + "\"" : s;
     };
-    auto dot_rule = [&]() { return add_rule("dot", dotall ? "[\\U00000000-\\U0010FFFF]" : "[^\\x0A\\x0D]"); };
-    // The ECMA-262 \s set's raw characters: space, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029,
-    // U+202F, U+205F, U+3000 and U+FEFF (the ASCII whitespace controls ride their JSON escapes below).
-    const std::string unicode_spaces =
-        " " "\xC2\xA0" "\xE1\x9A\x80" "\xE2\x80\x80-\xE2\x80\x8A" "\xE2\x80\xA8" "\xE2\x80\xA9"
-        "\xE2\x80\xAF" "\xE2\x81\x9F" "\xE3\x80\x80" "\xEF\xBB\xBF";
-    const std::string space_class = "[" + unicode_spaces + "]";
-    // A \s atom as JSON string content: the raw space separators, or the escape spelling of a control.
-    const std::string space_atom =
-        "(" + space_class + " | \"\\\\t\" | \"\\\\n\" | \"\\\\r\" | \"\\\\f\" | \"\\\\u000B\")";
-
     std::function<literal_or_rule()> transform = [&]() -> literal_or_rule {
         std::vector<literal_or_rule> seq;
 
-        auto get_dot = [&]() { return dot_rule(); };
+        auto get_dot = [&]() {
+            std::string rule;
+            if (dotall) {
+                rule = "[\\U00000000-\\U0010FFFF]";
+            } else {
+                rule = "[^\\x0A\\x0D]";
+            }
+            return add_rule("dot", rule);
+        };
 
         // Joins the sequence, merging consecutive literals together.
         auto join_seq = [&]() {
@@ -149,71 +109,23 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
             } else if (c == '[') {
                 std::string square_brackets = std::string(1, c);
                 i++;
-                const bool negated_class = i < length && sub_pattern[i] == '^';
-                // In a positive class \s and \b ride JSON escape alternatives beside the raw class,
-                // as space_atom does; a negated class keeps the raw expansion like an explicit [^...].
-                std::vector<std::string> class_alts;
-                bool expanded_shorthand = false;
                 while (i < length && sub_pattern[i] != ']') {
                     if (sub_pattern[i] == '\\') {
-                        if (i + 1 < length && sub_pattern[i + 1] == 's' && !negated_class) {
-                            class_alts.push_back(space_atom);
-                            i += 2;
-                            continue;
-                        }
-                        if (i + 1 < length && sub_pattern[i + 1] == 'b' && !negated_class) {
-                            class_alts.push_back("(\"\\\\b\" | \"\\\\u0008\")");
-                            i += 2;
-                            continue;
-                        }
-                        // Positive shorthands expand into the class (\b is the backspace inside a class);
-                        // the negated ones cannot join a union, so they stay unsupported and degrade.
-                        std::string shorthand;
-                        if (i + 1 < length) {
-                            switch (sub_pattern[i + 1]) {
-                                case 'd': shorthand = "0-9"; break;
-                                case 'w': shorthand = "A-Za-z0-9_"; break;
-                                case 's': shorthand = "\\x20\\t\\r\\n\\x0B\\x0C" + unicode_spaces; break;
-                                case 'b': shorthand = "\\x08"; break;
-                                default: break;
-                            }
-                        }
-                        if (!shorthand.empty()) {
-                            square_brackets += shorthand;
-                            expanded_shorthand = true;
-                            i += 2;
-                            continue;
-                        }
                         auto escape_length = gbnf_escape_length(sub_pattern, i);
                         if (escape_length == 0) {
                             throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
                         }
                         square_brackets += sub_pattern.substr(i, escape_length);
                         i += escape_length;
-                    } else if (!negated_class && square_brackets == "[" && sub_pattern[i] == '^') {
-                        // A literal caret must not land first in the emitted class, where the parser
-                        // would read it as negation (after a \s or \b extraction it can end up first).
-                        square_brackets += "\\x5e";
-                        i++;
                     } else {
                         square_brackets += gbnf_escape_ctl(std::string(1, sub_pattern[i]));
                         i++;
                     }
                 }
                 if (i >= length) throw invalid_pattern("unterminated character class");
-                if (negated_class && expanded_shorthand) {
-                    // A shorthand-expanded complement stays JSON-safe: no bare quote, backslash or control.
-                    square_brackets.insert(2, "\"\\\\\\x00-\\x1F\\x7F");
-                }
                 square_brackets += ']';
                 i++;
-                std::vector<std::string> branches;
-                if (square_brackets.size() > (negated_class ? 3u : 2u) || class_alts.empty())
-                    branches.push_back(square_brackets);
-                branches.insert(branches.end(), class_alts.begin(), class_alts.end());
-                if (!(anchored_start && anchored_end) && branches.size() == 1 && branches[0] == "[0-9]")
-                    branches.push_back(gbnf_format_literal("\\u003") + " [0-9]");
-                seq.emplace_back(branches.size() == 1 ? branches[0] : "(" + join(branches, " | ") + ")", false);
+                seq.emplace_back(square_brackets, false);
                 last_quantified = false;
             } else if (c == '|') {
                 seq.emplace_back("|", false);
@@ -278,33 +190,6 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 seq.back().second = false;
                 if (i < length && sub_pattern[i] == '?') i++;
                 last_quantified = true;
-            } else if (c == '\\' && i + 1 < length &&
-                       (sub_pattern[i + 1] == 'd' || sub_pattern[i + 1] == 'w' || sub_pattern[i + 1] == 's' ||
-                        sub_pattern[i + 1] == 'D' || sub_pattern[i + 1] == 'W' || sub_pattern[i + 1] == 'S')) {
-                // A shorthand escape is a character class, not a literal, matched as JSON string
-                // content: the complements exclude the unescaped quote, backslash and controls, and
-                // \s rides its escape spellings (space_atom).
-                std::string shorthand;
-                const std::string quote_spellings =
-                    gbnf_format_literal("\\\"") + " | " + gbnf_format_literal("\\\\");
-                switch (sub_pattern[i + 1]) {
-                    case 'd':
-                        shorthand = (anchored_start && anchored_end)
-                                        ? "[0-9]"
-                                        : "([0-9] | " + gbnf_format_literal("\\u003") + " [0-9])";
-                        break;
-                    case 'w': shorthand = "[A-Za-z0-9_]"; break;
-                    case 's': shorthand = space_atom; break;
-                    case 'D': shorthand = "([^0-9\"\\\\\\x00-\\x1F\\x7F] | " + quote_spellings + ")"; break;
-                    case 'W': shorthand = "([^A-Za-z0-9_\"\\\\\\x00-\\x1F\\x7F] | " + quote_spellings + ")"; break;
-                    case 'S':
-                        shorthand = "([^\"\\\\\\x00-\\x1F\\x7F" + unicode_spaces + "] | " + quote_spellings + ")";
-                        break;
-                    default: break;
-                }
-                seq.emplace_back(shorthand, false);
-                last_quantified = false;
-                i += 2;
             } else {
                 // Emit one complete atom (escape, quote, or UTF-8 code point) per entry so any following
                 // quantifier binds only to it; join_seq() merges consecutive unquantified literals.
@@ -355,18 +240,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
     auto rule = to_rule(transform());
     if (paren_depth != 0) throw invalid_pattern("unbalanced parentheses");
 
-    std::string body;
-    if (!anchored_start || !anchored_end) {
-        // The search span is JSON string content, so it consumes `char`s (raw or escaped), never a
-        // bare quote or backslash; the regex dot inside the pattern keeps its own rule.
-        const std::string span = prim("char");
-        if (!anchored_start) body += span + "* ";
-        body += rule.empty() ? std::string() : "(" + rule + ")";
-        if (!anchored_end) body += (body.empty() ? std::string() : " ") + span + "*";
-    } else {
-        body = rule;
-    }
-    return add_rule(name, "\"\\\"\" (" + body + ") \"\\\"\"");
+    return add_rule(name, "\"\\\"\" (" + rule + ") \"\\\"\"");
 }
 
 // A rule that matches a JSON string that is none of the provided strings.

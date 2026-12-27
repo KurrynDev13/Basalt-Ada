@@ -572,55 +572,6 @@ static void test_schema_regressions() {
         auto lq = build(R"({"type":"string","pattern":"^a??$"})");
         CHECK(lq && ok(lq, "\"\"") && ok(lq, "\"a\"") && !ok(lq, "\"aa\""));
 
-        // Shorthand escapes are character classes, in and out of a bracket class; an unanchored
-        // pattern is a search (a dot-star on the missing-anchor side), a lookahead still degrades.
-        auto dig = build(R"({"type":"string","pattern":"^\\d+$"})");
-        CHECK(dig && ok(dig, "\"123\"") && !ok(dig, "\"12a\"") && !ok(dig, "\"\""));
-        auto word = build(R"({"type":"string","pattern":"^\\w+$"})");
-        CHECK(word && ok(word, "\"a_1\"") && !ok(word, "\"a-1\""));
-        auto spaces = build(R"({"type":"string","pattern":"^a\\sb$"})");
-        CHECK(spaces && ok(spaces, "\"a b\"") && ok(spaces, "\"a\\tb\"") && !ok(spaces, "\"a\tb\"") && !ok(spaces, "\"a-b\""));
-        const std::string nbsp = "\xC2\xA0";
-        auto ws = build(R"({"type":"string","pattern":"^\\s$"})");
-        CHECK(ws && ok(ws, "\"" + nbsp + "\"") && ok(ws, "\" \"") && ok(ws, "\"\\t\"") && !ok(ws, "\"x\"") && !ok(ws, "\"\t\""));
-        auto ws_class = build(R"({"type":"string","pattern":"^[\\s]$"})");
-        CHECK(ws_class && ok(ws_class, "\"" + nbsp + "\"") && ok(ws_class, "\"\\t\"") && !ok(ws_class, "\"x\""));
-        auto nws = build(R"({"type":"string","pattern":"^\\S$"})");
-        CHECK(nws && ok(nws, "\"x\"") && !ok(nws, "\"" + nbsp + "\"") && !ok(nws, "\" \"") && !ok(nws, "\"\\t\""));
-        auto nondig = build(R"({"type":"string","pattern":"^\\D+$"})");
-        CHECK(nondig && ok(nondig, "\"ab\"") && !ok(nondig, "\"a1\"") && !ok(nondig, "\"\"") && !ok(nondig, "\"\"\"\"") &&
-              ok(nondig, "\"\\\"\"") && ok(nondig, "\"\\\\\""));
-        auto in_class = build(R"({"type":"string","pattern":"^[\\w-]+$"})");
-        CHECK(in_class && ok(in_class, "\"a-1\"") && !ok(in_class, "\"a 1\""));
-        auto not_digit = build(R"({"type":"string","pattern":"^[^\\d]+$"})");
-        CHECK(not_digit && ok(not_digit, "\"ab\"") && !ok(not_digit, "\"a1\"") && !ok(not_digit, "\"\"\"\""));
-        auto search = build(R"({"type":"string","pattern":"[0-9]+"})");
-        CHECK(search && ok(search, "\"abc123xyz\"") && ok(search, "\"123\"") && !ok(search, "\"abc\"") && !ok(search, "\"\"") &&
-              !ok(search, "\"x\"123\"") && ok(search, "\"\\u0031\""));
-        auto head = build(R"({"type":"string","pattern":"^abc"})");
-        CHECK(head && ok(head, "\"abcd\"") && !ok(head, "\"xabc\""));
-        auto tail = build(R"({"type":"string","pattern":"abc$"})");
-        CHECK(tail && ok(tail, "\"xabc\"") && !ok(tail, "\"abcx\""));
-        auto look = build(R"({"type":"string","pattern":"^(?=a)a$"})");
-        CHECK(look && ok(look, "\"anything\""));
-        // A partially anchored top-level alternation keeps the any-string fallback; a grouped one anchors.
-        auto partial = build(R"({"type":"string","pattern":"^a|b"})");
-        CHECK(partial && ok(partial, "\"xb\"") && ok(partial, "\"anything\""));
-        auto grouped = build(R"({"type":"string","pattern":"^(a|b)$"})");
-        CHECK(grouped && ok(grouped, "\"a\"") && ok(grouped, "\"b\"") && !ok(grouped, "\"xb\""));
-        auto partial_end = build(R"({"type":"string","pattern":"a|b$"})");
-        CHECK(partial_end && ok(partial_end, "\"anything\""));
-        // A literal caret stays literal when a \s or \b extraction would leave it first in the class.
-        auto caret = build(R"({"type":"string","pattern":"^[\\s^x]$"})");
-        CHECK(caret && ok(caret, "\"x\"") && ok(caret, "\"^\"") && ok(caret, "\" \"") && !ok(caret, "\"y\"") && !ok(caret, "\"\"\"\""));
-        auto caret_b = build(R"({"type":"string","pattern":"^[\\b^]$"})");
-        CHECK(caret_b && ok(caret_b, "\"^\"") && ok(caret_b, "\"\\b\""));
-        auto not_space = build(R"({"type":"string","pattern":"^[^\\s]$"})");
-        CHECK(not_space && ok(not_space, "\"x\"") && !ok(not_space, "\" \"") && !ok(not_space, "\"\"\"\""));
-        // An unanchored dot keeps the any-string fallback rather than reaching the raw dot rule.
-        auto dot_search = build(R"({"type":"string","pattern":"."})");
-        CHECK(dot_search && ok(dot_search, "\"anything\""));
-
         // Negative/malformed curly bounds degrade safely; inverted bounds and stacked quantifiers fail cleanly
         auto neg = build(R"({"type":"string","pattern":"^a{-1,3}$"})");
         CHECK(neg && ok(neg, "\"any\""));

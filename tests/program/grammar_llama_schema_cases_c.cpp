@@ -419,7 +419,6 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
         )"""
     });
 
-    // an unanchored pattern is a search: JSON chars span the text before and after the match
     test({
         SUCCESS,
         "unanchored regexp",
@@ -429,22 +428,25 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
         })""",
         R"""(
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
-            root ::= "\"" (char* (([0-9] | "\\u003" [0-9])+) char*) "\""
+            root ::= string
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
         )"""
     });
 
+    // the rules of the partial conversion (here "root-0") must not leak into the grammar
     test({
         SUCCESS,
-        "regexp with shorthand escapes",
+        "regexp with unsupported shorthand",
         R"""({
             "type": "string",
             "pattern": "^[0-9]{3}\\w$"
         })""",
         R"""(
-            root ::= "\"" (root-1{3,3} [A-Za-z0-9_]) "\""
-            root-1 ::= [0-9]
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= string
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
         )"""
     });
 
