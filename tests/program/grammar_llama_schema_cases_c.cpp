@@ -419,7 +419,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
         )"""
     });
 
-    // an unanchored pattern is a search: a dot-star spans the text before and after the match
+    // an unanchored pattern is a search: JSON chars span the text before and after the match
     test({
         SUCCESS,
         "unanchored regexp",
@@ -428,8 +428,8 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
             "pattern": "[0-9]+"
         })""",
         R"""(
-            dot ::= [^\x0A\x0D]
-            root ::= "\"" (dot* ([0-9]+) dot*) "\""
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "\"" (char* ([0-9]+) char*) "\""
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
