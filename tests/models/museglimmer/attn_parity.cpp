@@ -2,6 +2,8 @@
 // queries and fp16 or int8 keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
 // of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
 // without a GPU. Cases follow PierpaoloPernici's community port.
+#include <cstdint>
+
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -189,6 +191,8 @@ int main() {
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
     run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
+    run("int8, long global prompt over a full ring", 0, 4096, 0, 4096, 0.25, mg::KvType::I8);
+    run("int8, long global prompt at the chunk boundary", 0, 8192, 4096, 2048, 0.25, mg::KvType::I8);
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);

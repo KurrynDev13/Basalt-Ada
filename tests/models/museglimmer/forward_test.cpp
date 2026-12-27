@@ -102,6 +102,8 @@ int main(int argc, char** argv) {
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 1024;
+    if (const char* lng = std::getenv("BASALT_MUSEGLIMMER_LONG"))
+        req.max_context = std::max(req.max_context, (int64_t) std::atoll(lng));
     req.sessions = 1;
     if (argc > 2) {
         req.vision = true;
@@ -177,9 +179,19 @@ int main(int argc, char** argv) {
     // same logits bits for the window after it
     std::vector<int32_t> text(40);
     for (size_t i = 0; i < text.size(); ++i) text[i] = prompt[i % 5];
+    std::printf("forward test start\n");
+    std::fflush(stdout);
     const auto read = [&](int64_t pos, int n) {
         model::PrefillRequest r;
         r.tokens = text.data() + pos, r.n_tokens = n, r.pos = pos;
+        if (const model::Result e = s.prefill_chunk(r); !e.ok()) {
+            std::fprintf(stderr, "prefill: %s\n", e.message.c_str());
+            std::exit(1);
+        }
+    };
+    const auto read_long = [&](const int32_t* tok, int64_t pos, int n) {
+        model::PrefillRequest r;
+        r.tokens = tok, r.n_tokens = n, r.pos = pos;
         if (const model::Result e = s.prefill_chunk(r); !e.ok()) {
             std::fprintf(stderr, "prefill: %s\n", e.message.c_str());
             std::exit(1);
@@ -254,6 +266,22 @@ int main(int argc, char** argv) {
         }
         check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
               "logits match across a split through a far chunk");
+    }
+    if (const char* lng = std::getenv("BASALT_MUSEGLIMMER_LONG")) {   // a long prompt read in chunks: the issue #234 shape
+        const int64_t n = std::atoll(lng);
+        if (n <= req.max_context) {
+            std::printf("long prompt phase, %lld tokens\n", (long long) n);
+            std::fflush(stdout);
+            std::vector<int32_t> long_text((size_t) n);
+            for (int64_t i = 0; i < n; ++i) long_text[i] = 1000 + int32_t((i * 7919) % 30000);
+            for (int64_t pos = 0; pos < n; pos += 2048) {
+                read_long(long_text.data() + pos, pos, (int) std::min<int64_t>(2048, n - pos));
+                std::printf("long prompt %lld / %lld\n", (long long) (pos + 2048), (long long) n);
+                std::fflush(stdout);
+            }
+            window(long_text.data() + n - 1, 1, n - 1, n3, &whole);
+            check(!whole.empty() && std::isfinite(whole[0]), "a long prompt read in chunks leaves finite logits");
+        }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
