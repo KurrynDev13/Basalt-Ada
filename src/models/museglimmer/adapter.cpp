@@ -1,6 +1,7 @@
 // Muse Glimmer adapter: registers the architecture, validates and describes the file from its `museglimmer.*` metadata, and
 // loads the pack into a MuseGlimmerModel.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -120,12 +121,19 @@ public:
         return std::nullopt;
     }
     // The MXFP8 modes need a card whose multiply is live; checked here, after the GPU selection, on the chosen card.
+    // NVML leaves cc_major at 0 when it cannot read the card; CUDA then answers for the main card, device 0.
     std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
         const std::string& m = o.stq_prompt_mode;
-        if ((m == "hybrid" || m == "mxfp8-all") && (cards.empty() || cards[0].cc_major < 10)) {
-            basalt::log::error("basalt museglimmer",
-                               "--stq-prompt-mode %s: the MXFP8 path needs compute capability 10 or higher", m.c_str());
-            return 2;
+        if (m == "hybrid" || m == "mxfp8-all") {
+            int cc = cards.empty() ? 0 : cards[0].cc_major;
+            if (cc == 0) {
+                try { cc = core::device_info(0).cc_major; } catch (...) { cc = 0; }
+            }
+            if (cc != 0 && cc < 10) {
+                basalt::log::error("basalt museglimmer",
+                                   "--stq-prompt-mode %s: the MXFP8 path needs compute capability 10 or higher", m.c_str());
+                return 2;
+            }
         }
         return std::nullopt;
     }
