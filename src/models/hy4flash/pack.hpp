@@ -41,6 +41,8 @@ struct ExpertLayer {
     bool present = false;
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+
+    size_t stage_stride() const;
 };
 
 /// The Engram hash constants and table.

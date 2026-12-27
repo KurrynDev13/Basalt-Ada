@@ -1,14 +1,28 @@
 // src/models/hy4flash/pack.cpp - reads the Hy4-flash pack's meta section.
 #include "models/hy4flash/pack.hpp"
 
+#include "basalt/ggml/ggml.h"
 #include "basalt/model/pack_json.hpp"
 
 #include <cstdlib>
+#include <numeric>
 #include <sstream>
 
 namespace basalt::models::hy4flash {
 using core::Json;
 using namespace basalt::model::pack_json;
+
+// Each MMQ batch reads one layer. Its gate/up and down steps must both be whole blocks.
+size_t ExpertLayer::stage_stride() const {
+    if (!present) return 0;
+    size_t unit = 16;
+    for (int type : {gu_type, d_type}) {
+        if (type < 0 || type >= GGML_TYPE_COUNT) continue;
+        const size_t block = ggml_type_size((ggml_type) type);
+        if (block) unit = std::lcm(unit, block);
+    }
+    return (blob_bytes + unit - 1) / unit * unit;
+}
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;

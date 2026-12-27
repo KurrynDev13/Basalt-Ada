@@ -25,7 +25,6 @@
 #include <chrono>
 #include <cstring>
 #include <iterator>
-#include <numeric>
 #include <string_view>
 
 namespace basalt::models::hy4flash {
@@ -59,16 +58,9 @@ constexpr float kLayerSlotWeights[41] = {1.380f, 1.420f, 1.410f, 1.310f, 1.195f,
 Hy4Model::Hy4Model() = default;
 
 size_t Hy4Model::expert_stride() const {
-    size_t blob = 0, unit = 16;
-    for (const ExpertLayer& el : pack_.experts) {
-        blob = std::max<size_t>(blob, el.blob_bytes);
-        if (!el.present) continue;
-        for (int t : {el.gu_type, el.d_type}) {
-            const size_t ts = ggml_type_size((ggml_type) t);
-            if (ts > 0) unit = std::lcm(unit, ts);
-        }
-    }
-    return (blob + unit - 1) / unit * unit;
+    size_t largest = 0;
+    for (const ExpertLayer& el : pack_.experts) largest = std::max(largest, el.stage_stride());
+    return largest;
 }
 
 Hy4Model::~Hy4Model() {
