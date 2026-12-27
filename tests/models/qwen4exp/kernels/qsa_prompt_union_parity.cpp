@@ -3,9 +3,9 @@
 // real selections (GPU, no model).
 //
 // Qwen4-35B-A3B geometry (16 query heads over 2 KV heads, head dim 256, 4-cell blocks, 2,051-cell selections), random
-// int8 pools behind a shuffled page table, random queries. Tiles of eight queries alternate two selection shapes: a
-// shared older set that drifts per query plus a recent window (a narrow union: the union kernel), and independent
-// blocks plus the window (a union past the cap: split-D). Checks:
+// int8 (and a few FP16) pools behind a shuffled page table, random queries. Tiles of eight queries alternate two
+// selection shapes: a shared older set that drifts per query plus a recent window (a narrow union: the union kernel),
+// and independent blocks plus the window (a union past the cap: split-D). Checks:
 //   1. against FP64, the error is at most 1.5e-3 of the output scale, on sampled queries of both kernels: the FP32 rows,
 //      and the BF16 gated entry's;
 //   2. a call over a tile-aligned part of the queries gives those queries' bits of the whole call: FP32 rows, and the
@@ -51,9 +51,9 @@ namespace {
 constexpr int64_t UQ = 8, NH = 16, HD = 256;
 
 // the union kernel's cap in blocks, read as qsa_prompt_union.cu reads it
-int64_t union_cap() {
+int64_t union_cap(bool fp16 = false) {
     const char* e = std::getenv("BASALT_QSA_UNION_CAP");
-    const int64_t v = e ? std::atoll(e) : 2048;
+    const int64_t v = e ? std::atoll(e) : fp16 && BASALT_CUDA_CC == 89 ? 1024 : 2048;
     return v < 1 ? 1 : v > 2048 ? 2048 : v;
 }
 
@@ -101,26 +101,28 @@ void fwht256_host(double* x) {
     for (int i = 0; i < 256; ++i) x[i] *= (1.0 / 16.0);
 }
 
-// random int8 or NVFP4 K/V for ctx cells behind a shuffled page table, host and device copies
+enum class Form { Int8, Fp4, Fp16 };
+
+// random int8, NVFP4 or FP16 K/V for ctx cells behind a shuffled page table, host and device copies
 struct Pools {
     int64_t ctx = 0;
-    bool fp4 = false;
+    Form form;
     std::vector<int8_t> kq, vq;
-    std::vector<uint16_t> ks, vs;
+    std::vector<uint16_t> ks, vs, kh, vh;
     std::vector<k::block_q4_0> kf4, vf4;
     std::vector<int32_t> table;
     k::QsaAttnPools dev;
     // k_mul, v_mul: factors on the int8 pool's scales; with one, two dimensions of V hold its largest code in every cell.
     // alike: every cell holds one key, and V's scales are the largest below a power of two
-    Pools(int64_t cells, uint64_t seed, bool fp4_ = false, float k_mul = 1.0f, float v_mul = 1.0f, bool alike = false)
-        : ctx(cells), fp4(fp4_) {
+    Pools(int64_t cells, uint64_t seed, Form form_ = Form::Int8, float k_mul = 1.0f, float v_mul = 1.0f, bool alike = false)
+        : ctx(cells), form(form_) {
         const k::QsaShapes s = shapes();
         const int64_t pages = (ctx + s.page_size - 1) / s.page_size, rows = pages * s.n_head_kv * s.page_size;
         std::mt19937_64 rng(seed);
         table.resize(pages);
         for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
         std::shuffle(table.begin(), table.end(), rng);
-        if (fp4) {
+        if (form == Form::Fp4) {
             std::normal_distribution<float> nd(0.f, 1.f);
             kf4.resize((size_t) rows * 8);
             vf4.resize((size_t) rows * 8);
@@ -133,6 +135,12 @@ struct Pools {
             dev.k_q4 = reinterpret_cast<uint8_t*>(up(kf4));
             dev.v_q4 = reinterpret_cast<uint8_t*>(up(vf4));
             dev.kv_fp4 = true;
+        } else if (form == Form::Fp16) {
+            std::normal_distribution<float> nd(0.f, 1.f);
+            kh.resize(rows * HD); vh.resize(rows * HD);
+            for (auto* v : {&kh, &vh})
+                for (auto& x : *v) x = f2h(nd(rng) * 1.5f);
+            dev.k_pool = up(kh); dev.v_pool = up(vh);
         } else {
             kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
             // codes in [-127, 127], eight from a draw
@@ -161,11 +169,13 @@ struct Pools {
     ~Pools() {
         for (const void* p : {(const void*) dev.k_q, (const void*) dev.v_q, (const void*) dev.k_scale,
                               (const void*) dev.v_scale, (const void*) dev.k_q4, (const void*) dev.v_q4,
-                              (const void*) dev.page_table})
+                              (const void*) dev.k_pool, (const void*) dev.v_pool, (const void*) dev.page_table})
             cudaFree(const_cast<void*>(p));
     }
     void row_vals(bool key, int64_t row, double* out) const {
-        if (fp4) {
+        if (form == Form::Fp16) {
+            for (int64_t d = 0; d < HD; ++d) out[d] = h2f((key ? kh : vh)[row * HD + d]);
+        } else if (form == Form::Fp4) {
             const k::block_q4_0* blks = (key ? kf4 : vf4).data() + row * 8;
             for (int b = 0; b < 8; ++b)
                 for (int d = 0; d < 32; ++d) out[b * 32 + d] = nvfp4::value_of(blks[b], d);
@@ -395,12 +405,12 @@ double reference(const Call& c, const Pools& p, const std::vector<float>& q, int
 
 enum class Expect { Both, SplitOnly, Any };
 
-// the checks on one synthetic call; q_mul: a factor on the queries, with one every cell holds the same key
-bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, bool fp4 = false,
+// checks 1-6 on one synthetic call; q_mul: a factor on the queries, with one every cell holds the same key
+bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, Form form = Form::Int8,
            float k_mul = 1.0f, float v_mul = 1.0f, float q_mul = 1.0f) {
     std::mt19937 rng(77 + (unsigned) ctx + (unsigned) nq);
     const Call c = make_selections(ctx, nq, rng);
-    const Pools p(ctx, 1000 + (uint64_t) ctx, fp4, k_mul, v_mul, q_mul != 1.0f);
+    const Pools p(ctx, 1000 + (uint64_t) ctx, form, k_mul, v_mul, q_mul != 1.0f);
     Dev d(nq, c.cap, 2000 + (uint64_t) nq, q_mul);
     d.load(c);
     const std::vector<float> rows = d.rows(p, 0, nq);
@@ -408,7 +418,7 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
     std::vector<int32_t> stamp((size_t) (ctx / 4 + 2), 0);
     int32_t gen = 0;
     const std::vector<int64_t> U = tile_unions(c, stamp, gen);
-    const int64_t cap = union_cap();
+    const int64_t cap = union_cap(form == Form::Fp16);
     std::vector<int64_t> on_union, on_split;
     for (int64_t t = 0; t < (int64_t) U.size(); ++t)
         (U[t] > cap ? on_split : on_union).push_back(t);
@@ -484,7 +494,7 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
     const bool same_entry = d.gated_bytes(p, 0, nq, true) == g;
     // 5. a query value past FP16's range in a union tile
     bool own_walk = true;
-    if (!fp4 && !on_union.empty()) {
+    if (form == Form::Int8 && !on_union.empty()) {
         const int64_t head = on_union[on_union.size() / 2] * UQ * NH + 9;
         const float past = 1e5f, was = d.q[(size_t) (head * HD + 33)];
         ck(cudaMemcpy(d.dq + head * HD + 33, &past, 4, cudaMemcpyHostToDevice), "upload");
@@ -699,23 +709,28 @@ int main(int argc, char** argv) {
         for (const Case& cs : cases)
             if (!check(cs.name, cs.ctx, cs.nq, cs.aligned, sweep ? Expect::Any : cs.expect, 16)) ++fails;
         // V up to 64,770 and up to 0.004, a flat softmax
-        if (!check("large V", 16384, 256, false, Expect::Any, 16, false, 1e-3f, 17000.0f)) ++fails;
-        if (!check("small V", 16384, 256, false, Expect::Any, 16, false, 1e-3f, 1e-3f)) ++fails;
+        if (!check("large V", 16384, 256, false, Expect::Any, 16, Form::Int8, 1e-3f, 17000.0f)) ++fails;
+        if (!check("small V", 16384, 256, false, Expect::Any, 16, Form::Int8, 1e-3f, 1e-3f)) ++fails;
         // V up to 950, the largest scales whose probabilities keep the smallest FP16 step
-        if (!check("wide V", 16384, 256, false, Expect::Any, 16, false, 1.0f, 249.0f)) ++fails;
+        if (!check("wide V", 16384, 256, false, Expect::Any, 16, Form::Int8, 1.0f, 249.0f)) ++fails;
         // equal scores in the millions under the largest V: a probability above 1 takes a stage's sum past FP16. Union tiles
         // over integer products only: the other walks round such scores by several percent
-        if (BASALT_CUDA_CC < 90 && !sweep && !check("high scores", 2100, 120, false, Expect::Any, 16, false, 17000.0f, 17000.0f, 64.0f)) ++fails;
+        if (BASALT_CUDA_CC < 90 && !sweep && !check("high scores", 2100, 120, false, Expect::Any, 16, Form::Int8, 17000.0f, 17000.0f, 64.0f)) ++fails;
         for (int64_t cells : {1, 6}) {
             page_cells = cells;
             if (!check(cells == 1 ? "pages of 1" : "pages of 6", 16384, 256, false, Expect::Any, 16)) ++fails;
         }
         page_cells = 4;
-        // Selection widths 1 through 128 exercise every partial 64-key stage, including empty warp pairs.
-        if (!check("nvfp4 short", 128, 128, true, Expect::Any, 16, true)) ++fails;
-        for (int i = 0; i < 4; ++i) {
-            const char* nv4_names[] = {"nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"};
-            if (!check(nv4_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true)) ++fails;
+        // Selection widths 1 through 128 exercise every partial 64-key stage, including empty warp pairs (int8 and fp16
+        // reach split-D there with BASALT_QSA_UNION_CAP=1).
+        const char* names[3][5] = {{"int8 short"},
+                                   {"nvfp4 short", "nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"},
+                                   {"fp16 short", "fp16 16K", "fp16 tail", "fp16 across the depth", "fp16 deep"}};
+        for (const Form form : {Form::Int8, Form::Fp4, Form::Fp16}) {
+            const char* const* name = names[(int) form];
+            if (!check(name[0], 128, 128, true, Expect::Any, 16, form)) ++fails;
+            for (int i = 0; i < 4 && form != Form::Int8; ++i)
+                if (!check(name[i + 1], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, form)) ++fails;
         }
     }
     if (!dump.empty() && do_bench) fails += bench(dump, layers, bands, reps, max_tiles);

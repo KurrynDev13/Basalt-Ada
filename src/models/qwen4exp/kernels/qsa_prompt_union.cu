@@ -293,12 +293,13 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         ok = gate ? launch_split_d_nvfp4<true, BF>(q, pools, ids, steps, cap, n_q, s, attn, q_full, out16, rq, st)
                   : launch_split_d_nvfp4<false, BF>(q, pools, ids, steps, cap, n_q, s, attn, q_full, out16, rq, st);
     } else {
-        // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. ULIMIT) for a sweep, else ULIMIT; the output is deterministic for a cap
-        static const int limit = [] {
+        // the cap: BASALT_QSA_UNION_CAP (blocks, 1 .. ULIMIT) for a sweep, else by the K/V form; the output is deterministic
+        // for a cap
+        static const int sweep = [] {
             const char* e = std::getenv("BASALT_QSA_UNION_CAP");
-            const int v = e ? std::atoi(e) : ULIMIT;
-            return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
+            return !e ? 0 : std::atoi(e) < 1 ? 1 : std::atoi(e) > ULIMIT ? ULIMIT : std::atoi(e);
         }();
+        const int limit = sweep ? sweep : q8 ? ULIMIT : UDEFAULT_FP16;
         union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
         // the tiles within the cap walk their union; the wider ones take split-D, per query
         if (q8)

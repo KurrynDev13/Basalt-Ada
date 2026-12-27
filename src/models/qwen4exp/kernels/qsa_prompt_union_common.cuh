@@ -19,8 +19,13 @@ constexpr int UQ = 8;                 // queries per tile
 constexpr int UHEADS = 8;             // query heads per KV head (the MMA's N)
 constexpr int UWIN = 32768;           // blocks per bitmap window
 constexpr int UWORDS = UWIN / 32;
-constexpr int ULIMIT = 2048;          // the default cap: a wider union walks mostly masked keys (split-D instead)
-constexpr int UCAP = ULIMIT;          // blocks a tile's union holds: the largest cap
+constexpr int ULIMIT = 2048;          // the largest cap: a wider union walks mostly masked keys (split-D instead)
+constexpr int UCAP = ULIMIT;          // blocks a tile's union holds
+#if BASALT_CUDA_CC == 89
+constexpr int UDEFAULT_FP16 = 1024;   // the default cap with FP16 K/V: split-D is the cheaper one from about here
+#else
+constexpr int UDEFAULT_FP16 = ULIMIT;
+#endif
 constexpr int UFALLBACK = -1;         // UnionTile::count of a tile left to the split-D kernel
 
 struct UnionBlock {
