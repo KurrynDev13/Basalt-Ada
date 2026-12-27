@@ -596,19 +596,21 @@ def draft_kv(cfg: DraftConfig) -> dict:
 
 
 def q4_0(x: np.ndarray) -> bytes:
-    """ggml's reference Q4_0 rounding over rows of a float32 array: blocks of 32, fp16 d = amax / 8."""
+    """ggml's reference Q4_0 rounding over rows of a float32 array: blocks of 32, the signed largest magnitude m,
+    fp16 d = m / -8 and each nibble trunc(x / d + 8.5) clamped to 15 (the engine's quantize_bf16_q4_0)."""
     b = np.asarray(x, dtype=np.float32).reshape(-1, 32)
     nb = b.shape[0]
     if nb == 0:
         return b""
-    amax = np.abs(b).max(axis=1)
-    d = (amax / 8.0).astype(np.float32)
-    inv = np.where(d > 0, 1.0 / d, 0.0).astype(np.float32)
-    v = np.clip(np.rint(b * inv[:, None]), -8, 7).astype(np.int8) + 8
+    m = b[np.arange(nb), np.argmax(np.abs(b), axis=1)].astype(np.float32)
+    d = (m / np.float32(-8.0)).astype(np.float32)
+    inv = np.where(d != 0, np.float32(1.0) / d, np.float32(0.0)).astype(np.float32)
+    q = (b * inv[:, None] + np.float32(8.5)).astype(np.int32)
+    v = np.minimum(15, q).astype(np.uint8)
     out = np.empty((nb, 18), np.uint8)
     out[:, :2].view(np.float16)[:, 0] = d
     # ggml's Q4_0: byte j holds element j (low nibble) and element j + 16 (high nibble)
-    out[:, 2:] = v[:, :16].astype(np.uint8) | (v[:, 16:].astype(np.uint8) << 4)
+    out[:, 2:] = v[:, :16] | (v[:, 16:] << 4)
     return out.tobytes()
 
 
