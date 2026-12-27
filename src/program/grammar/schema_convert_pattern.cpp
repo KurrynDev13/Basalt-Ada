@@ -33,6 +33,18 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
         }
         if (top_alternation) throw unsupported_pattern("partially anchored top-level alternation");
     }
+    // A bare regex dot matches a raw quote, so a newly admitted (not fully anchored) pattern that uses
+    // one keeps the string fallback; fully anchored patterns keep the dot they have always had.
+    if (!(anchored_start && anchored_end)) {
+        bool in_class = false;
+        for (size_t k = 0; k < sub_pattern.size(); ++k) {
+            char ch = sub_pattern[k];
+            if (ch == '\\') { ++k; continue; }
+            if (in_class) { if (ch == ']') in_class = false; continue; }
+            if (ch == '[') in_class = true;
+            else if (ch == '.') throw unsupported_pattern("dot in partially anchored pattern");
+        }
+    }
     std::unordered_map<std::string, std::string> sub_rule_ids;
 
     size_t i = 0;
@@ -141,6 +153,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 // In a positive class \s and \b ride JSON escape alternatives beside the raw class,
                 // as space_atom does; a negated class keeps the raw expansion like an explicit [^...].
                 std::vector<std::string> class_alts;
+                bool expanded_shorthand = false;
                 while (i < length && sub_pattern[i] != ']') {
                     if (sub_pattern[i] == '\\') {
                         if (i + 1 < length && sub_pattern[i + 1] == 's' && !negated_class) {
@@ -167,6 +180,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                         }
                         if (!shorthand.empty()) {
                             square_brackets += shorthand;
+                            expanded_shorthand = true;
                             i += 2;
                             continue;
                         }
@@ -176,18 +190,29 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                         }
                         square_brackets += sub_pattern.substr(i, escape_length);
                         i += escape_length;
+                    } else if (!negated_class && square_brackets == "[" && sub_pattern[i] == '^') {
+                        // A literal caret must not land first in the emitted class, where the parser
+                        // would read it as negation (after a \s or \b extraction it can end up first).
+                        square_brackets += "\\x5e";
+                        i++;
                     } else {
                         square_brackets += gbnf_escape_ctl(std::string(1, sub_pattern[i]));
                         i++;
                     }
                 }
                 if (i >= length) throw invalid_pattern("unterminated character class");
+                if (negated_class && expanded_shorthand) {
+                    // A shorthand-expanded complement stays JSON-safe: no bare quote, backslash or control.
+                    square_brackets.insert(2, "\"\\\\\\x00-\\x1F\\x7F");
+                }
                 square_brackets += ']';
                 i++;
                 std::vector<std::string> branches;
                 if (square_brackets.size() > (negated_class ? 3u : 2u) || class_alts.empty())
                     branches.push_back(square_brackets);
                 branches.insert(branches.end(), class_alts.begin(), class_alts.end());
+                if (!(anchored_start && anchored_end) && branches.size() == 1 && branches[0] == "[0-9]")
+                    branches.push_back(gbnf_format_literal("\\u003") + " [0-9]");
                 seq.emplace_back(branches.size() == 1 ? branches[0] : "(" + join(branches, " | ") + ")", false);
                 last_quantified = false;
             } else if (c == '|') {
@@ -260,13 +285,21 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 // content: the complements exclude the unescaped quote, backslash and controls, and
                 // \s rides its escape spellings (space_atom).
                 std::string shorthand;
+                const std::string quote_spellings =
+                    gbnf_format_literal("\\\"") + " | " + gbnf_format_literal("\\\\");
                 switch (sub_pattern[i + 1]) {
-                    case 'd': shorthand = "[0-9]"; break;
+                    case 'd':
+                        shorthand = (anchored_start && anchored_end)
+                                        ? "[0-9]"
+                                        : "([0-9] | " + gbnf_format_literal("\\u003") + " [0-9])";
+                        break;
                     case 'w': shorthand = "[A-Za-z0-9_]"; break;
                     case 's': shorthand = space_atom; break;
-                    case 'D': shorthand = "[^0-9\"\\\\\\x00-\\x1F\\x7F]"; break;
-                    case 'W': shorthand = "[^A-Za-z0-9_\"\\\\\\x00-\\x1F\\x7F]"; break;
-                    case 'S': shorthand = "[^\"\\\\\\x00-\\x1F\\x7F" + unicode_spaces + "]"; break;
+                    case 'D': shorthand = "([^0-9\"\\\\\\x00-\\x1F\\x7F] | " + quote_spellings + ")"; break;
+                    case 'W': shorthand = "([^A-Za-z0-9_\"\\\\\\x00-\\x1F\\x7F] | " + quote_spellings + ")"; break;
+                    case 'S':
+                        shorthand = "([^\"\\\\\\x00-\\x1F\\x7F" + unicode_spaces + "] | " + quote_spellings + ")";
+                        break;
                     default: break;
                 }
                 seq.emplace_back(shorthand, false);

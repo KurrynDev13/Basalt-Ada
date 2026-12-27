@@ -429,7 +429,7 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
         })""",
         R"""(
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
-            root ::= "\"" (char* ([0-9]+) char*) "\""
+            root ::= "\"" (char* (([0-9] | "\\u003" [0-9])+) char*) "\""
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
