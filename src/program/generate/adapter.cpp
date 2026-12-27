@@ -11,6 +11,7 @@
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/shipped_profile.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/model/gpu_check.hpp"
 #include "basalt/model/kv_formats.hpp"
@@ -392,8 +393,9 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
         lreq.lptune_strength = o.lptune_strength;
         lreq.lptune_file = o.lptune_file;
     }
-    const std::string key = basalt::core::pack_profile_key(model_file.meta(), adapter.default_full_attention_interval(),
-                                                          adapter.block_count_has_nextn());
+    const std::string base_key = basalt::core::pack_profile_key(model_file.meta(), adapter.default_full_attention_interval(),
+                                                                adapter.block_count_has_nextn());
+    const std::string key = adapter.profile_key_override(model_file.meta(), base_key);
     const bool own_profile = o.expert_profile.empty() && adapter.shipped_profile_by_default();
     {   // what the engine ships for this pack must be there, the main one only where the start reads it
         const std::string miss = basalt::core::missing_shipped_profile(

@@ -727,6 +727,8 @@ def main():
                     help="an EXL3 checkpoint: with --sections-from, the language model is read from it")
     ap.add_argument("--chat-template", metavar="FILE",
                     help="with --exl3: FILE becomes the pack's chat template instead of --sections-from's")
+    ap.add_argument("--engram", metavar="FILE",
+                    help="hy_v4_flash: separate Engram companion GGUF (e.g. Hy4.1-flash-Engram-BF16.gguf)")
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
@@ -848,8 +850,8 @@ def main():
         return
     if a.dmtp:
         ap.error("--dmtp takes --into and --undo-dir")
-    if a.dfly and not a.nvfp4:
-        ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
+    if a.dfly and not a.nvfp4 and not (a.gguf and Path(a.gguf[0]).is_file() and source_architecture(Path(a.gguf[0])) == "hy_v4_flash"):
+        ap.error("--dfly takes --into and --undo-dir, or --nvfp4, or a hy_v4_flash --gguf")
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
@@ -874,6 +876,15 @@ def main():
             import museglimmer_gguf
             museglimmer_gguf.build(a, Job, fingerprint, die)
             return
+        from model_file import ModelFile
+        _pm = json.loads(ModelFile(a.verify).read("meta"))
+        if _pm.get("quantized_from", {}).get("source") == "GSQ-RCO GGUF":
+            import hy4flash_gguf
+            try:
+                ok = hy4flash_gguf.verify(a.verify, a.gguf, a.engram, a.workers)
+            except S.ConvertError as e:
+                die(str(e))
+            sys.exit(0 if ok else 1)
         import verify_pack
         try:
             ok = verify_pack.verify(a.verify, a.gguf, a.workers)
@@ -1007,6 +1018,11 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "hy_v4_flash":
+        import hy4flash_gguf
+        if hy4flash_gguf.is_hy4flash_quant_gguf([Path(p) for p in a.gguf], a.engram):
+            hy4flash_gguf.build(a, Job, source_record, die)
+            return
     if src_arch == "nemochonk":
         if (not a.hf_dir or a.dry_run or a.mmproj or a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab
                 or a.dspark or a.dfly or a.drafter or a.head or a.compat_bf16):

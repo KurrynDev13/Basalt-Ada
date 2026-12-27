@@ -55,6 +55,7 @@ struct Pack;
 
 constexpr int kDflyBlock = 6;       ///< rows of a full block: the anchor and five masks
 constexpr int kDflyDrafts = kDflyBlock - 1;
+constexpr int kDflyMaxDrafts = 7;   ///< DFly2.1 predicts from the anchor and six mask rows
 constexpr int kDflyMaxWindow = 8;   ///< widest decode window the model verifies (prompt lookup may exceed kDflyBlock)
 constexpr int kDflyTapRows = 16;    ///< rows of a window the tap keeps (the draft policy's widest window)
 constexpr int kDflyMaxLayers = 8;
@@ -63,6 +64,18 @@ constexpr int kDflyMaxLayers = 8;
 struct DflyDims {
     int layers = 0, E = 0, q_lora = 0, heads = 0, ffn = 0, hc_ffn = 0;
     int vocab = 0, mask_id = 0;
+    int lc_rank = 0;                  ///< zero for DFly2 hidden correction, 128 for DFly2.1 logit correction
+    int max_drafts() const { return lc_rank ? kDflyMaxDrafts : kDflyDrafts; }
+    int query_rows(int drafts) const { return lc_rank ? drafts : drafts + 1; }
+    int fusion_rows() const { return lc_rank ? 3 : 1; }
+    int mask_rows() const { return lc_rank ? kDflyMaxDrafts : kDflyDrafts; }
+    std::string correction_prefix() const { return lc_rank ? "logit_correction." : "hidden_correction."; }
+    int draft_count(int requested, int64_t pos, int64_t ctx) const {
+        if (requested <= 0 || pos < 0 || pos >= ctx) return 0;
+        const int64_t left = ctx - pos;
+        const int fit = (int) (left > max_drafts() ? max_drafts() : left);
+        return std::min(requested, fit);
+    }
     int topk = 2048;                  ///< the target's selection width (dfly_target_index_topk)
     float rms_eps = 1e-5f, rope_base = 1e7f;
     std::vector<int> kv_layers;       ///< the target layer whose cache each draft layer reads
@@ -122,11 +135,13 @@ public:
 
     DflyDims dims;
     std::vector<DflyLayer> layer;
-    const void *eh_proj = nullptr, *hc_gate = nullptr, *hc_up = nullptr, *hc_down = nullptr;   // Q8_0
-    const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr,
+    const void *eh_proj = nullptr, *hc_gate = nullptr, *hc_up = nullptr, *hc_down = nullptr, *lc_out = nullptr;   // Q8_0
+    const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *gate1 = nullptr, *gate2 = nullptr,
+                *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr, *slot_scale = nullptr,
                 *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
-    const void* head_q8 = nullptr;   ///< the target's Q8_0 head (the model's tensor): the drafts read it as the target does
-    void* head_screen = nullptr;     ///< its 2-bit copy (kernels/q80_screen.hpp)
+    const void* head_q8 = nullptr;   ///< the target's head tensor (Q8_0 for DFly2, or native quantized type for DFly2.1)
+    int head_type = 8;               ///< ggml_type of head_q8 (8 = Q8_0)
+    void* head_screen = nullptr;     ///< its 2-bit copy (kernels/q80_screen.hpp), DFly2 only
 
 private:
     std::map<std::string, void*> slots_;

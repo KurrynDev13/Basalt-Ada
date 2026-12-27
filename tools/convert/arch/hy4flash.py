@@ -42,7 +42,7 @@ class Hy4Flash(Arch):
     needs_hf_dir = True
     sampling_kv = {}
     engram_type = F8_E4M3_RAW     # the source table's type; the BF16 GGUF's is BF16 (hy4flash_bf16.py rounds it)
-    needs_nextn = True            # the Q4_K_M GGUF keeps llama.cpp's next-n block (the BF16 GGUF has none)
+    needs_nextn = False           # GSQ-RCO / Hy4.1 GGUFs have no next-n block
 
     def mtp_layers(self, kv):
         n = int(kv[P + "block_count"])

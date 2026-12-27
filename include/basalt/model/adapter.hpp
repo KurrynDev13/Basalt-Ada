@@ -685,6 +685,8 @@ public:
     Result start(const LoadRequest& req, Started& out) const;
     /// The file names under data/profiles the engine ships for the pack `key` ("<arch>-<layers>x<experts>") names; the
     /// start refuses when one it reads is missing. Empty for a pack the engine ships no profile for.
+    /// Optional override for the profile key derived from pack metadata (defaults to `base_key`).
+    virtual std::string profile_key_override(const core::Json& /*meta*/, const std::string& base_key) const { return base_key; }
     virtual std::vector<std::string> shipped_profiles(const std::string& /*key*/) const { return {}; }
     /// Whether a start without --expert-profile takes the shipped one; false where that placement measured further from the
     /// reference, so the flag asks for it.
