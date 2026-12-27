@@ -151,7 +151,7 @@ int Session::chunk_from(int64_t read) const {
 // beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
     if (m_.tp2()) return 0;   // the tensor pair's prompt borrows from its expert store as it begins
-    if (tokens <= chunk_from() || prompt_->began()) return 0;
+    if (tokens <= chunk_from(tokens) || prompt_->began()) return 0;
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();

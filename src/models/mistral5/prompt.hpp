@@ -119,6 +119,7 @@ public:
     static constexpr int kRoutedOnlyRows = 2048;
     /// The rows from which a short read runs faster routed-only than in windows; INT_MAX where it cannot be routed-only.
     int routed_from();
+    void note_card_share();   // begin() and routed_from()
     /// The CPU's share of a routed-only read, after experts() and before the rows are combined, into `out` (row r * k + slot).
     void cpu_merge(float* out, cudaStream_t st);
     /// While one lives, a routed-only read's CPU share runs on at most kReadWorkers workers: more slow the copies out of the

@@ -309,6 +309,7 @@ bool PromptPath::open_pass(int n) {
 bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::string& err) {
     // the open tables may point at slots that hold other experts by now; a short read's buffers are too narrow for a long one
     if ((aged_ || (began_ && routed_only_ && rows > kRoutedOnlyRows)) && !end(st, err)) return false;
+    note_card_share();
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) {   // a fresh read tries the widest buffers and two staging rings again
         fit_ = cap_;

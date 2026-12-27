@@ -41,10 +41,15 @@ uint64_t PromptPath::room() const {
 int PromptPath::routed_from() {
     if (!mxfp4_card_ || no_routed_ || (began_ && !aged_ && !routed_only_)) return INT_MAX;
     if (no_room_ > 0 && room() < no_room_ + kRoomBack) return INT_MAX;
+    note_card_share();
+    return std::max(96, (int) (900 * card_share_));
+}
+
+// Before anything is lent: a path still open later has fewer slots than the card's share.
+void PromptPath::note_card_share() {
     const core::ExpertTier& tier = *m_.tier();
     if (!began_ && tier.lent_bytes() == 0)
         card_share_ = (double) tier.gpu_slots() / (double) (m_.pack().experts.size() * (size_t) m_.geo().n_expert);
-    return std::max(96, (int) (900 * card_share_));
 }
 
 // The buffers of routed-only reads, at the first one. False: no room for them, and such reads go on staging every expert.
