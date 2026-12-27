@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
     // what each model resolves an unset value to, one card
     struct Want { const VramReserveDefault* d; int mib; int split; };
     const Want want[] = {{&kQwen4expReserve, 700, 700}, {&kQwen4A3bReserve, 544, 544}, {&kGemma4Reserve, 1024, 1024}, {&kInkling2Reserve, 1024, 1024},
-                         {&kHy4flashReserve, 1536, 512}, {&kGlm5nextReserve, 0, 0}, {&kDeepseek41Reserve, 384, 384},
+                         {&kHy4flashReserve, 256, 256}, {&kGlm5nextReserve, 0, 0}, {&kDeepseek41Reserve, 384, 384},
                          {&kErnie55Reserve, 0, 0}, {&kMistral5Reserve, 512, 512}, {&kQwen35Reserve, 0, 0}};
     for (const Want& w : want) {
         const std::string n = w.d->arch;
@@ -73,9 +73,8 @@ int main(int argc, char** argv) {
         check(std::string(kQwen4A3bReserve.docs).find(std::to_string(kQwen4A3bReserve.mib)) != std::string::npos &&
               std::string(kQwen4A3bReserve.docs).find(std::to_string(kQwen4expReserve.mib)) != std::string::npos,
               "docs: Qwen4-35B-A3B's 544 and the paging drivers' 700 are the table's");
-        check(std::string(kHy4flashReserve.docs).find(std::to_string(kHy4flashReserve.mib)) != std::string::npos &&
-              std::string(kHy4flashReserve.docs).find(std::to_string(kHy4flashReserve.split_card_mib)) != std::string::npos,
-              "docs: Hy4-flash's one-card and split values are the table's");
+        check(std::string(kHy4flashReserve.docs).find(std::to_string(kHy4flashReserve.mib)) != std::string::npos,
+              "docs: Hy4-flash's default value is the table's");
         check(kGemma4Reserve.mib == 1024 && std::string(kGemma4Reserve.docs).find("1 GiB") != std::string::npos,
               "docs: Gemma 4 and Inkling's 1 GiB is the table's");
     }

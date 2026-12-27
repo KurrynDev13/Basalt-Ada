@@ -24,7 +24,7 @@ constexpr int kLaunchRows = 32768;              // most (row, expert) pairs of o
 constexpr int kFp4MinRows = 256;                // shortest prompt chunk routed to 2-term FP4 MoE
 constexpr int kSwaStep = 256;                  // a ring's rows written, then read, at a time: a prompt step's in pieces (the rings' room)
 constexpr int kRawRing = kSwaStep + 16;        // the indexer's rows of the last positions (a multiple of the pool size)
-constexpr uint64_t kModuleRoom = 4ull << 27;   // kernel modules + graphs still to load when the tier opens (512 MiB)
+constexpr uint64_t kModuleRoom = 256ull << 20;   // kernel modules + graphs still to load when the tier opens (256 MiB)
 constexpr uint64_t kPromptRoom = 5ull << 29;   // the prompt path's workspaces beside the homes
 constexpr int kMaxUsed = 16;                   // routed experts of a row at most (checked at the session's start)
 constexpr int kSoloK = kMaxWindow * kMaxUsed;  // entries of a session's own decode window (its rows times their experts)
@@ -37,7 +37,7 @@ inline core::ExpertTier::Reserve expert_tier_reserve() {
     core::ExpertTier::Reserve r;
     r.copies = kModuleRoom;
     r.homes = kPromptRoom + kModuleRoom;
-    r.beside_homes = 1ull << 30;
+    r.beside_homes = 0;
     r.modules = kModuleRoom;
     return r;
 }

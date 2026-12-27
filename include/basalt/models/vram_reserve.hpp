@@ -36,10 +36,10 @@ inline constexpr VramReserveDefault kQwen4A3bReserve = {
 inline constexpr int kQwen4expSmallCardReserveMib = 300;
 
 inline constexpr VramReserveDefault kHy4flashReserve = {
-    "hy4flash", 1536, 512,
+    "hy4flash", 256, 256,
     "the 41-layer graph capture, `dfly` and the `mmq` prefill scratch on one card; on a layer split each card runs half "
     "the layers and only the head card runs the drafter, so a card takes a third of it",
-    "1536 on Hy4-flash with one card, 512 a card on a split"};
+    "256 MiB on Hy4-flash"};
 
 inline constexpr VramReserveDefault kGemma4Reserve = {
     "gemma4", 1024, 1024,
