@@ -88,6 +88,24 @@ struct LayerWeights {
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
 
+/// One card, NVFP4 or STQ_PAIR1 projections: a layer's matrices lie in one device allocation at 4 KiB steps, instead of one
+/// allocation each rounded up to 2 MiB pages. The bytes of each layer's allocation; empty for a GGUF or an 8-bit pack.
+constexpr uint64_t slab_step(uint64_t bytes) { return (bytes + 4095) & ~(uint64_t) 4095; }
+std::vector<uint64_t> layer_slabs(const Pack& pack);
+/// The weights a single card holds (drafter included, vision not), as plan() allocates them.
+uint64_t card_weights(const Pack& pack, int64_t want, bool drafter);
+/// A GGUF pack's matrices that go to mapped page-locked RAM, token_embd first, until `weights` and `need` fit the card or `budget`
+/// is spent. Returns their bytes, takes them from `weights` and adds their names to `mapped` (null: a dry run).
+uint64_t place_native(const Pack& pack, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights,
+                      std::set<std::string>* mapped);
+/// Whether token_embd goes to mapped page-locked RAM: the card is short of `weights` + `need` (and a margin for what the
+/// driver takes), and `budget` (platform::ram_budget: no limit where the OS gives no reading) holds it. A row is read a
+/// token, so it costs next to nothing there.
+/// Returns its bytes and takes them from `weights`; 0 leaves it on the card.
+uint64_t place_embedding(const Pack& pack, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights);
+/// platform::ram_budget less `held` and, with --vision, the image encoder's page-locked weights: what a start still pins.
+uint64_t embedding_budget(const Pack& pack, bool vision, uint64_t held = 0);
+
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
@@ -126,6 +144,7 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
+    uint64_t host_embedding_bytes() const;                    ///< token_embd's bytes in mapped RAM (0: on the card)
     int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
@@ -158,6 +177,7 @@ private:
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
+    void* weight_buf(uint64_t bytes);         ///< the next part of the open layer slab, or a device_buf without one
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -186,6 +206,7 @@ private:
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;
     uint64_t weight_bytes_ = 0;
+    uint8_t *slab_at_ = nullptr, *slab_end_ = nullptr;   ///< the layer slab being filled
     std::vector<uint64_t> layer_bytes_;
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;

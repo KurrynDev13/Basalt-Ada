@@ -63,5 +63,7 @@ private:
 
 /// The device bytes of the region for a picture of `cells` cells (0: the largest picture), from the geometry alone.
 uint64_t region_bytes(const Geometry& g, int cells = 0);
+/// The page-locked bytes ImageEncoder::stage takes, from the geometry alone.
+uint64_t host_bytes(const Geometry& g);
 
 }  // namespace basalt::models::museglimmer::vision

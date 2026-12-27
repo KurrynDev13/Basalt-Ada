@@ -181,6 +181,14 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     return p;
 }
 
+void* MuseGlimmerModel::weight_buf(uint64_t bytes) {
+    if (!slab_at_) return device_buf(bytes);
+    if (slab_step(bytes) > (uint64_t) (slab_end_ - slab_at_)) return nullptr;
+    void* p = slab_at_;
+    slab_at_ += slab_step(bytes);
+    return p;
+}
+
 // A norm's BF16 weights as the fp32 factors the kernels read: 1 + w for a layer's centered norms, w for the final one.
 float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
     const int64_t E = pack_.geo.n_embd;
@@ -287,7 +295,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
         }
         pinned_.push_back(host);
         mapped_copies_.push_back({&m, host, t->bytes});
-    } else if (!(p = device_buf(t->bytes))) {
+    } else if (!(p = weight_buf(t->bytes))) {
         err = "out of device memory loading " + name;
         return false;
     }
@@ -348,7 +356,7 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
             err = name + ".weight: malformed STQ_PAIR1 tensor";
             return false;
         }
-        void* p = device_buf(t->bytes);
+        void* p = weight_buf(t->bytes);
         if (!p) {
             err = "out of device memory loading " + name;
             return false;
@@ -395,43 +403,6 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 }
 
 namespace {
-uint64_t card_weights(const Pack& pack, int64_t want, bool drafter) {
-    const Geometry& g = pack.geo;
-    uint64_t weights = 0;
-    for (const auto& [name, t] : pack.tensors) {
-        if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // the drafter's below; vision staged in RAM
-        if (g.native && name.ends_with(".scale")) continue;  // GGUF multipliers stay on the host
-        if (!g.native && t.type == kTypeBF16) {   // release norms widen to fp32, GGUF matrices stay BF16
-            weights += core::cuda_malloc_bytes(t.bytes * 2);
-            continue;
-        }
-        if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
-        weights += core::cuda_malloc_bytes(t.bytes);
-    }
-    if (drafter) weights += drafter_card_bytes(pack);
-    weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
-    return weights;
-}
-
-uint64_t place_native(const Pack& pack, uint64_t free, uint64_t need, uint64_t budget, uint64_t& weights,
-                      std::set<std::string>* mapped) {
-    if (!pack.geo.native || free <= need) return 0;
-    need += std::min<uint64_t>(128 * kMiB, free - need);
-    uint64_t pinned = 0;
-    const auto take = [&](const TensorRef& t) {
-        if (weights <= free - need || t.bytes > budget - pinned) return;
-        pinned += t.bytes;
-        weights -= core::cuda_malloc_bytes(t.bytes);
-        if (mapped) mapped->insert(t.name);
-    };
-    if (const auto* t = pack.find("token_embd.weight")) take(*t);
-    for (const auto& [name, t] : pack.tensors) {
-        if (weights <= free - need) break;
-        if (name.starts_with("blk.") && t.shape.size() == 2) take(t);
-    }
-    return pinned;
-}
-
 uint64_t slot_room(const Geometry& g, int sessions, KvType kv, bool draft) {
     return (uint64_t) std::max(0, sessions - 1) * conv_bytes(g, 256, kv, draft, kRows);
 }
@@ -518,6 +489,22 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             return fail("GGUF weights and context exceed available VRAM and mapped RAM budget; try --spec 0 or a smaller quant");
         if (pinned) basalt::log::info("basalt museglimmer", "GGUF: %llu MiB in mapped RAM (%zu matrices before caching)",
                                       (unsigned long long) (pinned >> 20), mapped_.size());
+    } else if (!cut_.split() && !pack_.mx8) {
+        // a card short of the whole pack keeps token_embd in mapped RAM: every layer and the head stay on the card
+        const bool draft = req.draft && g.draft.layers > 0;
+        size_t free = 0, total = 0;
+        if (core::gpu_mem_info(&free, &total) != cudaSuccess) {
+            cudaGetLastError();
+            free = 0;   // unknown: it stays on the card
+        }
+        const auto reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                                           models::kMuseglimmerReserve.mib, 0);
+        const int slots = std::max(req.sessions, 1), rows = museglimmer::verify_rows(pack_, req, false);
+        const uint64_t need = shared_bytes(g, want, kv_, slots, draft, pack_.has_stq, false, rows) + (uint64_t) reserve.mib * kMiB +
+                              vision_room(pack_, req.vision, draft, kv_ != KvType::F16 ? want : 0) + kSessionOwn +
+                              conv_bytes(g, want, kv_, draft, rows);
+        uint64_t weights = card_weights(pack_, want, draft);
+        if (place_embedding(pack_, free, need, embedding_budget(pack_, req.vision), weights)) mapped_.insert("token_embd.weight");
     }
     if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
                   : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
@@ -545,6 +532,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
+    const std::vector<uint64_t> slabs = cut_.split() ? std::vector<uint64_t>{} : layer_slabs(pack_);
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -552,6 +540,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         load_dev_ = device_of(card_of(l));
         w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
         const uint64_t before = weight_bytes_;
+        if (!slabs.empty() && slabs[(size_t) l] > 0) {
+            if (!(slab_at_ = static_cast<uint8_t*>(device_buf(slabs[(size_t) l])))) return fail("out of device memory loading layer " + std::to_string(l));
+            slab_end_ = slab_at_ + slabs[(size_t) l];
+        }
         if (g.native) {
             if (!mat(b + "attn_q", qd, E, reads, file, w.q, err) || !mat(b + "attn_gate", qd, E, reads, file, w.attn_gate, err) ||
                 !mat(b + "attn_k", kd, E, reads, file, w.k, err) || !mat(b + "attn_v", kd, E, reads, file, w.v, err))
@@ -573,6 +565,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             !proj_mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, w.stq_up, err) ||
             !proj_mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, w.stq_down, err))
             return fail(err);
+        slab_at_ = slab_end_ = nullptr;
         const bool g_stq = w.stq_gate.blob != nullptr, u_stq = w.stq_up.blob != nullptr, d_stq = w.stq_down.blob != nullptr;
         if (g_stq != u_stq || g_stq != d_stq)
             return fail(b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported");
@@ -689,6 +682,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                       (double) weight_bytes_ / (double) kGiB,
                       g.native ? "GGUF" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", (long long) ctx_,
                       (unsigned long long) n_sess, g.hierarchical ? "zha" : kv_name(kv_));
+    if (!g.native && host_embedding_bytes() > 0)
+        basalt::log::info("basalt museglimmer", "token_embd: %.2f GiB in mapped page-locked RAM, not on the card; every layer and the head are on the card",
+                          (double) host_embedding_bytes() / (double) kGiB);
     return {};
 }
 
@@ -948,10 +944,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                               ? conversation_budget(shape_pack, want, kv, (int) n_sess, drafter, gran)
                               : kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
     uint64_t need = shared + c.reserve + conv;
+    const uint64_t leaves = g.hierarchical ? 2ull * want * std::count(g.swa.begin(), g.swa.end(), false) * zha::row_bytes(false, g.n_kv) : 0;
     if (g.native)
         p.host.pinned = place_native(pack, c.free, need + slot_room(g, req.sessions, kv, drafter),
                                      mapped_budget(ask.host_available, req.resident_budget), c.weights, nullptr);
-    if (g.hierarchical) p.host.pinned += 2ull * want * std::count(g.swa.begin(), g.swa.end(), false) * zha::row_bytes(false, g.n_kv);
+    else
+        p.host.pinned = place_embedding(pack, c.free, need, embedding_budget(pack, req.vision, leaves), c.weights);
+    p.host.pinned += leaves;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
