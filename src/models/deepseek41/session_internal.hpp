@@ -171,6 +171,7 @@ public:
     size_t running_bytes() const override;
     // session_state.cpp
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
+    bool cells_whole(int64_t pos) const override { return prefillp::may_save(pos, whole_from_); }
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;

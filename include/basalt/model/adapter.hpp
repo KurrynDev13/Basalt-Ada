@@ -450,6 +450,9 @@ public:
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s) { (void) pos; (void) save; (void) s; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
+    /// Whether any prompt may go on from the cells below `pos`. False inside a read that left rows out for its own end: only
+    /// the prompt it belongs to can go on there.
+    virtual bool cells_whole(int64_t pos) const { (void) pos; return true; }
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.
     virtual Result running_restored(int64_t pos, const uint8_t* head) { (void) pos; (void) head; return {}; }

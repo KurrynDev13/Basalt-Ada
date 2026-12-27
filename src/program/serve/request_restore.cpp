@@ -185,6 +185,8 @@ Flow Request::restore() {
         s0.end_partial();
         if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
     }
+    // a read that gave way may have left rows out that only its own prompt never reads
+    if (runtime_.live_ok && !own_partial && !runtime_.slot_session(in_slot ? slot_b : 0).cells_whole((int64_t) runtime_.live.size())) runtime_.live_ok = false;
     resume = 0;
     from_live = false;
     // the slot this request reads into: its own conversation is `live` already
