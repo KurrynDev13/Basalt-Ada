@@ -62,12 +62,19 @@ int solo_graph_rows(const Options& o, bool block_drafter) {
     return std::min(o.spec, segment ? basalt::kernels::kSegMaxT : basalt::kernels::kVerifySegMaxT);
 }
 
+int default_spec(const Options& o, bool block_drafter) {
+    const bool wide = BASALT_CUDA_CC < 90 && o.serve && wide_lookup(o, block_drafter) && o.mtp_max_t == 0 &&
+                      o.max_running <= 1 && o.loop_path.empty() && o.expert_cache <= 0;   // 0: none given, sized by the start
+    return wide ? basalt::kernels::kVerifySegMaxT : basalt::kernels::kGlueMaxT;
+}
+
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // Built-in defaults for what is given nowhere: the fastest settings that need no knowledge of the machine.
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
-    if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
+    if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty()))
+        o.spec = default_spec(o, !o.dflash2.empty() && !o.expert_profile.empty());
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
         o.prefill_auto_max = 65536;

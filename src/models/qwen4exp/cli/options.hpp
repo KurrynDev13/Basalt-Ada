@@ -28,6 +28,12 @@ struct PackDrafter {
 };
 PackDrafter pack_drafter(const Options& o, const basalt::core::ModelSources& srcs);
 
+// The verify window of a start that names none. Where BASALT_CUDA_CC is below 90, a server fills the verifier's whole width
+// from repeated text for a lone greedy request: with the block drafter over ranked experts (block_drafter) beside prompt
+// lookup, on one card, with one slot, no looped layers, the whole K/V in VRAM and an expert cache it sizes itself, which
+// narrows the window again where some expert would be out of VRAM with the context full. Any other start keeps one glue tile.
+int default_spec(const Options& o, bool block_drafter);
+
 // A lone request's windows may hold more than one segment's rows, filled from repeated text: the block drafter beside prompt
 // lookup, on one card, the whole K/V in VRAM.
 bool wide_lookup(const Options& o, bool block_drafter);

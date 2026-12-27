@@ -718,6 +718,16 @@ int sessions(Context& context) {
             }
         }
     }
+    // A window nobody asked for stays wide only with every expert in VRAM (cache_size). Where they have no room as it is, it
+    // is one glue tile from here on, and the drafter takes no buffers for the rows above.
+    if (!o.spec_given && o.spec > basalt::kernels::kGlueMaxT) {
+        size_t avail = 0, all = 0;
+        if (basalt::core::gpu_mem_info_after_reserve((size_t) std::max(o.vram_reserve_mib, 0) << 20, &avail, &all) == cudaSuccess &&
+            avail < *context.expert_total_bytes) {
+            o.spec = basalt::kernels::kGlueMaxT;
+            o.mtp_max_t = std::min(o.mtp_max_t, o.spec);
+        }
+    }
     // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
     basalt::core::Dflash2Drafter dflash2;
     if (!o.dflash2.empty() && o.spec >= 2) {

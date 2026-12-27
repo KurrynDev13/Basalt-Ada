@@ -214,12 +214,14 @@ int cache_size(Context& context) {
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b + lptune_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
+                                          (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes,
+                                          room_after_rows(o, kv_unbacked, slot_windows, expert_total_bytes, bare.checkpoint));
         o.window_rows = rows;
         // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
         // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)
-        if (o.batch <= 1 && rows < want) {
+        if (narrows_window(o.batch, want, rows)) {
             o.spec = rows;
+            o.mtp_max_t = std::min(o.mtp_max_t, rows);
             // the drafter loaded at the wider --spec: its draft row buffers follow the window, not the flag
             if (context.mtp != nullptr) context.mtp->narrow_rows(rows);
             // the peer split's price follows the narrowed window, so CUDA0 and the peer keep only what these rows use

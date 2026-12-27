@@ -11,6 +11,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
+#include "models/qwen4exp/load/pin_plan.hpp"
+#include "models/qwen4exp/load/window_rows.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
@@ -180,6 +182,36 @@ int main() {
     for (int rows : {8, 16, 24, 32})
         room = room && generate::late_bytes(la, rows, 0, false).held() == generate::late_bytes(la, 0, 0, false).held() + generate::window_room(la, rows);
     check(room, "window_room is what the rows add to the late terms");
+
+    // ---- rows nobody asked for: no expert that one glue tile keeps leaves by the end of the context
+    {
+        constexpr uint64_t MiB = 1ull << 20, experts = 17408 * MiB, kv = 900 * MiB;
+        Options o;
+        o.resident_cpu_experts = o.resident_pin = true;
+        const uint64_t running = sized.checkpoint, limit = (uint64_t) o.checkpoint_pool_mib << 20;
+        const uint64_t pool = generate::checkpoint_topup(0, running, limit, o.prompt_cache, o.batch) + running;
+        const uint64_t later = kv + models::qwen4exp::serve::kGraphHeadroom + core::pin_mapping_bytes(experts + pool);
+        const auto taken = [&] { return (uint64_t) generate::room_after_rows(o, kv, true, experts, running); };
+        check(o.prompt_cache > 0 && taken() == later, "the K/V, the room its grows leave free and the locked memory's mapping");
+        check((uint64_t) generate::room_after_rows(o, 0, true, experts, running) == core::pin_mapping_bytes(experts + pool),
+              "a K/V backed at the start grows no more");
+        // the pool as the start locks it: the solo chain's blocks, then the slots' top-up at the start's own size
+        const uint64_t head = core::kRunningHeadBytes, chain = generate::checkpoint_blocks(running - head, {running - head}, limit, o.prompt_cache, 0).pinned;
+        const uint64_t locked = core::pin_mapping_bytes(experts + chain + generate::checkpoint_topup(chain, running, limit, o.prompt_cache, o.batch));
+        bool kept = chain > 0, seen[33] = {};
+        for (uint64_t avail = experts; avail < experts + 8192 * MiB; avail += 8 * MiB) {
+            const int rows = generate::auto_window_rows(1, 32, la.k, false, false, (int64_t) avail, (int64_t) experts,
+                                                        [&](int r) { return generate::window_room(la, r); }, 0, (int64_t) taken());
+            seen[rows] = true;
+            kept = kept && (rows == 8 || avail - (later - core::pin_mapping_bytes(experts + pool)) - locked - generate::window_room(la, rows) >= experts);
+        }
+        check(kept && seen[8] && seen[16] && seen[24] && seen[32], "every width is taken only with room for all of it");
+        o.resident_pin = false;
+        o.prompt_cache = 0;
+        check(taken() == kv + models::qwen4exp::serve::kGraphHeadroom, "no locked memory, no mapping");
+        o.spec_given = true;
+        check(taken() == 0, "a given width asks for the room at the start alone");
+    }
     la.one_card = false;
     check(graphs(32, 32) == 0, "a layer split captures none");
     la.one_card = true;

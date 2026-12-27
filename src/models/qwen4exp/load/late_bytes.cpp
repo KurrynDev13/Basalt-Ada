@@ -1,11 +1,13 @@
 // src/models/qwen4exp/load/late_bytes.cpp - the late allocations of a serve start (late_bytes.hpp).
 #include "late_bytes.hpp"
+#include "pin_plan.hpp"
 #include "split_budget.hpp"
 
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
 
 #include <algorithm>
@@ -28,6 +30,16 @@ uint64_t window_bytes(const LateAsk& a, int rows) {
 }
 
 uint64_t window_room(const LateAsk& a, int rows) { return window_bytes(a, rows) + solo_graphs(a, rows) - solo_graphs(a, 0); }
+
+int64_t room_after_rows(const Options& o, uint64_t kv_unbacked, bool batch_kernels, uint64_t expert_bytes, uint64_t checkpoint) {
+    if (o.spec_given) return 0;
+    const uint64_t grow = kv_unbacked > 0 ? kv_unbacked + serve::pool_graph_headroom(true, batch_kernels) : 0;
+    const uint64_t copy = o.resident_cpu_experts && o.resident_pin ? expert_bytes : 0;
+    // the start locks the pool in two parts, which may hold one checkpoint more than its count (checkpoint_topup)
+    const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
+    const uint64_t pool = o.prompt_cache > 0 ? checkpoint_topup(0, checkpoint, limit, o.prompt_cache, o.batch) + checkpoint : 0;
+    return (int64_t) (grow + basalt::core::pin_mapping_bytes(copy + pool));
+}
 
 uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows) {
     if (!batch_windows) return 0;

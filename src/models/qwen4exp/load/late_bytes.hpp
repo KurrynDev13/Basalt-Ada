@@ -5,6 +5,7 @@
 
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
 
 #include <cstdint>
 
@@ -36,6 +37,12 @@ uint64_t window_bytes(const LateAsk& a, int rows);
 /// What the late allocations at `rows` window rows take beyond those at none, the batch windows' graphs aside: the buffers
 /// and the solo graphs of the widths past one glue tile. The rows a cache leaves room for are priced with it.
 uint64_t window_room(const LateAsk& a, int rows);
+
+/// What the card still takes from the experts once the window's rows are chosen, for rows nobody asked for (0 for a given
+/// --spec, which asks for the room at the start alone): the K/V up to the end of the context (`kv_unbacked`), the graph room
+/// a grow leaves free beside the reserve (`batch_kernels`: the slots' windows run on them), and the mapping of the most host
+/// memory the start may lock, the RAM copy of the experts (`expert_bytes` whole) and the checkpoint pool (`checkpoint` each).
+int64_t room_after_rows(const Options& o, uint64_t kv_unbacked, bool batch_kernels, uint64_t expert_bytes, uint64_t checkpoint);
 
 /// The late allocations at `rows` window rows and a batch-graph budget of `graph_budget` bytes, item by item.
 struct LateBytes {

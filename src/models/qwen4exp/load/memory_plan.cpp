@@ -340,7 +340,7 @@ struct PlanPack {
     DenseI8 i8;
     int64_t n_vocab = 0;
     core::NativeHead::Form head_form;
-    bool dflash2 = false;   // the block drafter runs (run_engine; the default --spec is 8)
+    bool dflash2 = false;   // the block drafter runs (run_engine)
     core::Dflash2Config dc;
     uint64_t dflash2_book = 0, dflash2_all = 0;
     core::ModelGeometry draft;   // the MTP drafter's, where the block drafter does not run
@@ -412,7 +412,8 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         if (!core::Dflash2Config::from_meta(meta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
         const core::Json* d2 = meta.get("dflash2");
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
-        k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
+        k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, basalt::kernels::verify_window_rows(o.batch, o.plan_spec),
+                                                         k.srcs.dflash2.bytes, head);
     }
     k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
@@ -607,7 +608,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
     const int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
-                                                (int64_t) experts_bytes, window_b);
+                                                (int64_t) experts_bytes, window_b, 0,
+                                                generate::room_after_rows(r, (c.kv_full - c.kv) * (uint64_t) sessions, slot_windows,
+                                                                          experts_bytes, bare.checkpoint));
     const int explicit_rows =
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
     const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;

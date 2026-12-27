@@ -110,7 +110,7 @@ public:
         words = lora_internal::applied_adapter_words(*snap);
         return true;
     }
-    // The verifier includes the extra rows for prompt lookup. A pack's drafter defaults to 8.
+    // The verifier includes the extra rows for prompt lookup.
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? cli::lookup_window(o).value_or(o.spec) : 0;
         core::ModelFile file;
@@ -119,7 +119,9 @@ public:
         (void) file.load_meta(err);
         core::ModelSources srcs;
         core::model_sources(file, srcs);
-        return !srcs.dflash2.empty() || (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) ? 8 : 0;
+        const Options& q = static_cast<const Options&>(o);
+        const cli::PackDrafter drafter = cli::pack_drafter(q, srcs);
+        return !srcs.dflash2.empty() || drafter.has_mtp ? cli::default_spec(q, drafter.block && !srcs.experts.empty()) : 0;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         return qwen4exp::finish_flags(static_cast<Options&>(o));
