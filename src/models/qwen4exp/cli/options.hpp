@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::core { struct Json; }
+namespace basalt::core { struct Json; struct ModelSources; }
 namespace basalt::models::qwen4exp { struct Options; }
 namespace basalt::kernels { struct RopeScaling; struct SamplerParams; }
 
@@ -18,6 +18,15 @@ std::string profile_key(const basalt::core::Json& meta);
 
 // The file names under data/profiles the engine ships for the pack `key` names; empty for any other pack.
 std::vector<std::string> shipped_profiles(const std::string& key);
+
+// The drafter a start takes from the pack's sections, --drafter and the cards' mode. `dmtp` and `block` are never both set;
+// with neither the MTP drafts where the pack has one.
+struct PackDrafter {
+    bool has_mtp = false;
+    bool dmtp = false;    // the MTP's first token, then the dmtp section's block
+    bool block = false;   // the plain block drafter (dflash2)
+};
+PackDrafter pack_drafter(const Options& o, const basalt::core::ModelSources& srcs);
 
 // A lone request's windows may hold more than one segment's rows, filled from repeated text: the block drafter beside prompt
 // lookup, on one card, the whole K/V in VRAM.

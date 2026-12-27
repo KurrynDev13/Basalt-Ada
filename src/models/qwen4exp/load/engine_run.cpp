@@ -90,20 +90,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         if (dense_pack && !srcs.experts.empty())
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
-        const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split/tensor)
         const bool has_dmtp = !srcs.dmtp.empty();
-        // CUDA0 runs the whole stack on one card and beside a peer (the peer holds expert copies only), so the block
-        // drafters' taps are read there in both; a layer split puts the stack on several cards
-        const bool whole_stack = o.gpus.mode == basalt::program::GpuMode::One || o.gpus.mode == basalt::program::GpuMode::Peer;
-        const bool dmtp_on = has_dmtp && has_mtp &&
-                             o.gpus.mode != basalt::program::GpuMode::Split &&
-                             o.gpus.mode != basalt::program::GpuMode::Tensor &&
-                             (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
         // the pack's plain block drafter (one card, beside a peer, TP=2, or across a layer split), or the MTP when --drafter mtp asks for it
-        const bool block = !dmtp_on && !srcs.dflash2.empty() &&
-                           (o.drafter == "dflash2" || o.drafter.empty());
+        const auto [has_mtp, dmtp_on, block] = cli::pack_drafter(o, srcs);
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 is unavailable"));
         if (o.drafter == "dmtp") {

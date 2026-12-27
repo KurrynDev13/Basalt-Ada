@@ -40,6 +40,18 @@ std::vector<std::string> shipped_profiles(const std::string& key) {
     return {key + ".prof"};
 }
 
+PackDrafter pack_drafter(const Options& o, const basalt::core::ModelSources& srcs) {
+    using basalt::program::GpuMode;
+    PackDrafter d;
+    d.has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
+    // CUDA0 runs the whole stack on one card and beside a peer (the peer holds expert copies only), so the block
+    // drafters' taps are read there in both; a layer split puts the stack on several cards
+    const bool whole_stack = o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer;
+    d.dmtp = whole_stack && d.has_mtp && !srcs.dmtp.empty() && (o.drafter == "dmtp" || o.drafter.empty());
+    d.block = !d.dmtp && !srcs.dflash2.empty() && (o.drafter == "dflash2" || o.drafter.empty());
+    return d;
+}
+
 bool wide_lookup(const Options& o, bool block_drafter) {
     return block_drafter && o.suffix_draft > 0 && o.gpus.mode == basalt::program::GpuMode::One && o.kv_disk.empty() &&
            !o.kv_resident;
