@@ -20,6 +20,7 @@ import multiprocessing
 import re
 import sys
 import time
+import types
 from pathlib import Path
 
 import numpy as np
@@ -92,15 +93,18 @@ def _die_on(x):
 class GsqPlan:
     """Conversion plan for a quantized hy_v4_flash GGUF + optional Engram companion GGUF."""
 
-    def __init__(self, body_paths: list[Path], engram_path: Path | None):
+    def __init__(self, body_paths: list[Path], engram_path: Path | None, sections_from: Path | None = None,
+                 engram_meta: dict | None = None):
         self.body_paths = body_paths
         self.engram_path = engram_path
+        self.engram_from_base: tuple[Path, tuple[int, int], dict] | None = None
+        self.engram_skip_compare = False
         self.body = S.SourceModel(body_paths, frozenset())
         self.kv = dict(self.body.files[0].metadata)
         self.T = {n: w[1] for n, w in self.body.where.items()}
         self.paths = {n: w[2] for n, w in self.body.where.items()}
 
-        # Locate Engram tensor (companion file or inside backbone)
+        # Locate Engram tensor (companion file, inside backbone, --sections-from base, or pack metadata on verify)
         if engram_path is not None:
             eg = GGUFFile(engram_path)
             et = next((t for t in eg.tensors if t.name == ENGRAM_TENSOR), None)
@@ -118,8 +122,39 @@ class GsqPlan:
             self.engram_file = ep
             self.engram_off = g.data_start + et.offset
             self.engram_bytes_src = et.expected_bytes()
+        elif sections_from is not None:
+            mf = ModelFile(str(sections_from), one_file=True)
+            base_meta = json.loads(mf.read("meta"))
+            if base_meta.get("gguf_kv", {}).get("general.architecture") != ARCH.name:
+                raise S.ConvertError(f"{sections_from}: architecture is not {ARCH.name}")
+            if ENGRAM_SECTION not in mf.sections or ENGRAM_TENSOR not in base_meta.get("tensors", {}):
+                raise S.ConvertError(f"{sections_from}: missing {ENGRAM_SECTION} section or {ENGRAM_TENSOR} metadata")
+            et_meta = base_meta["tensors"][ENGRAM_TENSOR]
+            self.engram_tensor = types.SimpleNamespace(
+                name=ENGRAM_TENSOR, type_id=F8_E4M3_RAW, type_name="F8_E4M3_RAW",
+                shape=[int(d) for d in et_meta["shape"]],
+            )
+            self.engram_file = sections_from
+            self.engram_off, self.engram_bytes_src = mf.section(ENGRAM_SECTION)
+            if self.engram_bytes_src != self.engram_out_bytes():
+                raise S.ConvertError(
+                    f"{sections_from}: {ENGRAM_SECTION} size {self.engram_bytes_src} != expected {self.engram_out_bytes()}"
+                )
+            self.engram_from_base = (
+                sections_from, mf.section(ENGRAM_SECTION),
+                dict(base_meta.get("quantized_from", {}).get("engram", {})),
+            )
+        elif engram_meta is not None:
+            self.engram_tensor = types.SimpleNamespace(
+                name=ENGRAM_TENSOR, type_id=F8_E4M3_RAW, type_name="F8_E4M3_RAW",
+                shape=[int(d) for d in engram_meta["shape"]],
+            )
+            self.engram_file = None
+            self.engram_off = 0
+            self.engram_bytes_src = int(engram_meta["bytes"])
+            self.engram_skip_compare = True
         else:
-            raise S.ConvertError(f"missing {ENGRAM_TENSOR}: pass --engram Hy4.1-flash-Engram-BF16.gguf")
+            raise S.ConvertError(f"missing {ENGRAM_TENSOR}: pass --engram Hy4.1-flash-Engram-BF16.gguf or --sections-from")
 
         # Validate Engram table metadata (BF16 or F8_E4M3_RAW)
         if self.engram_tensor.type_name not in ("BF16", "F8_E4M3_RAW"):
@@ -279,6 +314,12 @@ def build(a, Job, source_record, die) -> None:
 
     gguf_paths = [Path(p) for p in a.gguf]
     body_paths, engram_path = _split_inputs(gguf_paths, getattr(a, "engram", None))
+    sections_from = Path(a.sections_from) if getattr(a, "sections_from", None) else None
+    if sections_from is not None:
+        if not sections_from.is_file():
+            die(f"missing --sections-from: {sections_from}")
+        if engram_path is not None or a.mmproj or a.dfly:
+            die("--sections-from supplies engram, vision and dfly; do not combine it with --engram, --mmproj or --dfly")
     if not a.hf_dir:
         die("hy_v4_flash GSQ-RCO conversion needs --hf-dir (with config.json and LICENSE)")
     hf_dir = Path(a.hf_dir)
@@ -286,7 +327,7 @@ def build(a, Job, source_record, die) -> None:
         die(f"missing --hf-dir: {hf_dir}")
 
     try:
-        plan = GsqPlan(body_paths, engram_path)
+        plan = GsqPlan(body_paths, engram_path, sections_from=sections_from)
     except S.ConvertError as e:
         die(str(e))
 
@@ -296,22 +337,35 @@ def build(a, Job, source_record, die) -> None:
     # Strip huge token_map? No, pack.cpp/meta keeps it in gguf_kv just like hy4flash_bf16.py
     tok_dir = None
     vision = None
-    mmproj = Path(a.mmproj) if a.mmproj and not a.no_vision else None
-    if mmproj is not None:
-        if not mmproj.is_file():
-            die(f"missing --mmproj: {mmproj}")
-        mg = GGUFFile(mmproj)
-        if mg.metadata.get("general.architecture") != "clip" or mg.metadata.get("clip.projector_type") != ARCH.projector_type:
-            die(f"{mmproj} is not a {ARCH.projector_type} projector GGUF")
-        vision = {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size, "extra": []}
-
+    vision_from_base: tuple[int, int] | None = None
     dfly_payload = None
     dfly_meta = None
-    if a.dfly:
-        dfly_src = Path(a.dfly)
-        if not dfly_src.is_file():
-            die(f"missing --dfly: {dfly_src}")
-        dfly_payload, dfly_meta = load_dfly_source(dfly_src, hf_meta.get("hf_config"))
+    dfly_from_base: tuple[int, int] | None = None
+    copied_sections: list[str] = []
+    mmproj = Path(a.mmproj) if a.mmproj and not a.no_vision and sections_from is None else None
+    if sections_from is not None:
+        base_mf = ModelFile(str(sections_from), one_file=True)
+        base_meta = json.loads(base_mf.read("meta"))
+        if not a.no_vision and "vision/mmproj" in base_mf.sections:
+            vision = base_meta.get("vision")
+            vision_from_base = base_mf.section("vision/mmproj")
+        if "dfly" in base_mf.sections:
+            dfly_meta = base_meta.get("dfly2")
+            dfly_from_base = base_mf.section("dfly")
+    else:
+        if mmproj is not None:
+            if not mmproj.is_file():
+                die(f"missing --mmproj: {mmproj}")
+            mg = GGUFFile(mmproj)
+            if mg.metadata.get("general.architecture") != "clip" or mg.metadata.get("clip.projector_type") != ARCH.projector_type:
+                die(f"{mmproj} is not a {ARCH.projector_type} projector GGUF")
+            vision = {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size, "extra": []}
+
+        if a.dfly:
+            dfly_src = Path(a.dfly)
+            if not dfly_src.is_file():
+                die(f"missing --dfly: {dfly_src}")
+            dfly_payload, dfly_meta = load_dfly_source(dfly_src, hf_meta.get("hf_config"))
 
     out = Path(a.out)
     partial = out.with_suffix(out.suffix + ".partial")
@@ -328,9 +382,15 @@ def build(a, Job, source_record, die) -> None:
             tok_files = CV.export_tokenizer(body_paths[0], Path(td))
             for tf in tok_files:
                 job.file(f"tokenizer/{tf.name}", str(tf))
-        if mmproj is not None:
+        if vision_from_base is not None:
+            job.file("vision/mmproj", str(sections_from), vision_from_base[0], vision_from_base[1])
+            copied_sections.append("vision/mmproj")
+        elif mmproj is not None:
             job.file("vision/mmproj", str(mmproj))
-        if dfly_payload is not None:
+        if dfly_from_base is not None:
+            job.file("dfly", str(sections_from), dfly_from_base[0], dfly_from_base[1])
+            copied_sections.append("dfly")
+        elif dfly_payload is not None:
             if isinstance(dfly_payload, bytes):
                 job.bytes("dfly", dfly_payload)
             else:
@@ -357,8 +417,13 @@ def build(a, Job, source_record, die) -> None:
 
         # engram
         hist = [None]
-        job.chunks(ENGRAM_SECTION, plan.engram_chunks(pool, hist), size=plan.engram_out_bytes())
-        engram_cost = H.engram_error(hist[0]) if hist[0] is not None else {}
+        if plan.engram_from_base is not None:
+            ep_base, (e_off, e_size), engram_cost = plan.engram_from_base
+            job.file(ENGRAM_SECTION, str(ep_base), e_off, e_size)
+            copied_sections.append(ENGRAM_SECTION)
+        else:
+            job.chunks(ENGRAM_SECTION, plan.engram_chunks(pool, hist), size=plan.engram_out_bytes())
+            engram_cost = H.engram_error(hist[0]) if hist[0] is not None else {}
 
         # meta
         et = plan.engram_tensor
@@ -394,6 +459,8 @@ def build(a, Job, source_record, die) -> None:
                 "engram": {"format": "E4M3 codes (llama.cpp type 43), to nearest, ties to even, no scale", **engram_cost},
             },
             **({"dfly2": dfly_meta} if dfly_meta is not None else {}),
+            **({"sections_from": {"path": sections_from.name, "size": sections_from.stat().st_size,
+                                  "copied": copied_sections}} if sections_from is not None else {}),
             **hf_meta,
             "license": {**ARCH.license(kv), **hf_meta.get("license", {})},
         }
@@ -436,7 +503,9 @@ def verify(pack: str, gguf_args, engram_arg: str | None = None, workers: int = 8
     meta = json.loads(m.read("meta"))
     gguf_paths = [Path(p) for p in ([gguf_args] if isinstance(gguf_args, (str, Path)) else gguf_args)]
     body_paths, engram_path = _split_inputs(gguf_paths, engram_arg)
-    plan = GsqPlan(body_paths, engram_path)
+    copied = set(meta.get("sections_from", {}).get("copied", []))
+    engram_meta = meta["tensors"].get(ENGRAM_TENSOR) if (engram_path is None and ENGRAM_SECTION in copied) else None
+    plan = GsqPlan(body_paths, engram_path, engram_meta=engram_meta)
     print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; source {len(body_paths)} backbone + "
           f"{1 if engram_path else 0} engram GGUF")
     for n in m.names():
@@ -476,14 +545,19 @@ def verify(pack: str, gguf_args, engram_arg: str | None = None, workers: int = 8
             if H.compare(gg, at, chunks, n, bad) != at + e["bytes"]:
                 bad(f"{n}: wrong length")
         print("  gguf compared", flush=True)
-        h = [None]
-        H.compare(view(ENGRAM_SECTION), 0, plan.engram_chunks(pool, h), "engram", bad)
-        if h[0] is not None:
-            want_e = meta.get("quantized_from", {}).get("engram", {})
-            got_e = H.engram_error(h[0])
-            if got_e != {k: v for k, v in want_e.items() if k in got_e}:
-                bad("meta Engram rounding error differs from repeat")
-        print("  engram compared", flush=True)
+        if plan.engram_skip_compare:
+            if m.section(ENGRAM_SECTION)[1] != plan.engram_out_bytes():
+                bad(f"{ENGRAM_SECTION}: size differs from metadata")
+            print("  engram copied from --sections-from (sha256 verified)", flush=True)
+        else:
+            h = [None]
+            H.compare(view(ENGRAM_SECTION), 0, plan.engram_chunks(pool, h), "engram", bad)
+            if h[0] is not None:
+                want_e = meta.get("quantized_from", {}).get("engram", {})
+                got_e = H.engram_error(h[0])
+                if got_e != {k: v for k, v in want_e.items() if k in got_e}:
+                    bad("meta Engram rounding error differs from repeat")
+            print("  engram compared", flush=True)
     for key, sec in (("vision", "vision/mmproj"), ("dfly2", "dfly")):
         if bool(meta.get(key)) != (sec in m.sections):
             bad(f"meta.{key} and {sec} section disagree")
