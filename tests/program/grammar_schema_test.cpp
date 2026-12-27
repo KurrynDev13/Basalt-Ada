@@ -572,6 +572,29 @@ static void test_schema_regressions() {
         auto lq = build(R"({"type":"string","pattern":"^a??$"})");
         CHECK(lq && ok(lq, "\"\"") && ok(lq, "\"a\"") && !ok(lq, "\"aa\""));
 
+        // Shorthand escapes are character classes, in and out of a bracket class; an unanchored
+        // pattern is a search (a dot-star on the missing-anchor side), a lookahead still degrades.
+        auto dig = build(R"({"type":"string","pattern":"^\\d+$"})");
+        CHECK(dig && ok(dig, "\"123\"") && !ok(dig, "\"12a\"") && !ok(dig, "\"\""));
+        auto word = build(R"({"type":"string","pattern":"^\\w+$"})");
+        CHECK(word && ok(word, "\"a_1\"") && !ok(word, "\"a-1\""));
+        auto spaces = build(R"({"type":"string","pattern":"^a\\sb$"})");
+        CHECK(spaces && ok(spaces, "\"a b\"") && ok(spaces, "\"a\tb\"") && !ok(spaces, "\"a-b\""));
+        auto nondig = build(R"({"type":"string","pattern":"^\\D+$"})");
+        CHECK(nondig && ok(nondig, "\"ab\"") && !ok(nondig, "\"a1\"") && !ok(nondig, "\"\""));
+        auto in_class = build(R"({"type":"string","pattern":"^[\\w-]+$"})");
+        CHECK(in_class && ok(in_class, "\"a-1\"") && !ok(in_class, "\"a 1\""));
+        auto not_digit = build(R"({"type":"string","pattern":"^[^\\d]+$"})");
+        CHECK(not_digit && ok(not_digit, "\"ab\"") && !ok(not_digit, "\"a1\""));
+        auto search = build(R"({"type":"string","pattern":"[0-9]+"})");
+        CHECK(search && ok(search, "\"abc123xyz\"") && ok(search, "\"123\"") && !ok(search, "\"abc\"") && !ok(search, "\"\""));
+        auto head = build(R"({"type":"string","pattern":"^abc"})");
+        CHECK(head && ok(head, "\"abcd\"") && !ok(head, "\"xabc\""));
+        auto tail = build(R"({"type":"string","pattern":"abc$"})");
+        CHECK(tail && ok(tail, "\"xabc\"") && !ok(tail, "\"abcx\""));
+        auto look = build(R"({"type":"string","pattern":"^(?=a)a$"})");
+        CHECK(look && ok(look, "\"anything\""));
+
         // Negative/malformed curly bounds degrade safely; inverted bounds and stacked quantifiers fail cleanly
         auto neg = build(R"({"type":"string","pattern":"^a{-1,3}$"})");
         CHECK(neg && ok(neg, "\"any\""));

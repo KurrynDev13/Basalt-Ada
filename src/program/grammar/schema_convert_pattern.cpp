@@ -4,10 +4,19 @@
 namespace basalt::program::grammar {
 
 std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
-    if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
-        throw unsupported_pattern("not anchored with '^' and '$'");
+    // A JSON Schema pattern is a search, not a full match: a missing '^' or '$' anchor is a dot-star on
+    // that side of the rule built below. A trailing '$' preceded by an odd number of backslashes is a
+    // literal, not an anchor.
+    const bool anchored_start = !pattern.empty() && pattern.front() == '^';
+    bool anchored_end = false;
+    if (!pattern.empty() && pattern.back() == '$') {
+        size_t slashes = 0;
+        for (size_t k = pattern.size() - 1; k > 0 && pattern[k - 1] == '\\'; --k) slashes++;
+        anchored_end = slashes % 2 == 0;
     }
-    std::string sub_pattern = pattern.substr(1, pattern.length() - 2);
+    const size_t begin = anchored_start ? 1 : 0;
+    const size_t end = anchored_end ? pattern.size() - 1 : pattern.size();
+    std::string sub_pattern = end > begin ? pattern.substr(begin, end - begin) : "";
     std::unordered_map<std::string, std::string> sub_rule_ids;
 
     size_t i = 0;
@@ -20,18 +29,12 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
         auto s = ls.first;
         return is_literal ? "\"" + s + "\"" : s;
     };
+    auto dot_rule = [&]() { return add_rule("dot", dotall ? "[\\U00000000-\\U0010FFFF]" : "[^\\x0A\\x0D]"); };
+
     std::function<literal_or_rule()> transform = [&]() -> literal_or_rule {
         std::vector<literal_or_rule> seq;
 
-        auto get_dot = [&]() {
-            std::string rule;
-            if (dotall) {
-                rule = "[\\U00000000-\\U0010FFFF]";
-            } else {
-                rule = "[^\\x0A\\x0D]";
-            }
-            return add_rule("dot", rule);
-        };
+        auto get_dot = [&]() { return dot_rule(); };
 
         // Joins the sequence, merging consecutive literals together.
         auto join_seq = [&]() {
@@ -111,6 +114,23 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 i++;
                 while (i < length && sub_pattern[i] != ']') {
                     if (sub_pattern[i] == '\\') {
+                        // Positive shorthands expand into the class (\b is the backspace inside a class);
+                        // the negated ones cannot join a union, so they stay unsupported and degrade.
+                        const char* shorthand = nullptr;
+                        if (i + 1 < length) {
+                            switch (sub_pattern[i + 1]) {
+                                case 'd': shorthand = "0-9"; break;
+                                case 'w': shorthand = "A-Za-z0-9_"; break;
+                                case 's': shorthand = "\\x20\\t\\r\\n\\x0B\\x0C"; break;
+                                case 'b': shorthand = "\\x08"; break;
+                                default: break;
+                            }
+                        }
+                        if (shorthand) {
+                            square_brackets += shorthand;
+                            i += 2;
+                            continue;
+                        }
                         auto escape_length = gbnf_escape_length(sub_pattern, i);
                         if (escape_length == 0) {
                             throw unsupported_pattern("unsupported escape in character class: " + sub_pattern.substr(i, 2));
@@ -190,6 +210,23 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 seq.back().second = false;
                 if (i < length && sub_pattern[i] == '?') i++;
                 last_quantified = true;
+            } else if (c == '\\' && i + 1 < length &&
+                       (sub_pattern[i + 1] == 'd' || sub_pattern[i + 1] == 'w' || sub_pattern[i + 1] == 's' ||
+                        sub_pattern[i + 1] == 'D' || sub_pattern[i + 1] == 'W' || sub_pattern[i + 1] == 'S')) {
+                // A shorthand escape is a character class, not a literal; \D \W \S are its complement.
+                const char* shorthand = nullptr;
+                switch (sub_pattern[i + 1]) {
+                    case 'd': shorthand = "[0-9]"; break;
+                    case 'w': shorthand = "[A-Za-z0-9_]"; break;
+                    case 's': shorthand = "[ \\t\\r\\n\\x0B\\x0C]"; break;
+                    case 'D': shorthand = "[^0-9]"; break;
+                    case 'W': shorthand = "[^A-Za-z0-9_]"; break;
+                    case 'S': shorthand = "[^ \\t\\r\\n\\x0B\\x0C]"; break;
+                    default: break;
+                }
+                seq.emplace_back(shorthand, false);
+                last_quantified = false;
+                i += 2;
             } else {
                 // Emit one complete atom (escape, quote, or UTF-8 code point) per entry so any following
                 // quantifier binds only to it; join_seq() merges consecutive unquantified literals.
@@ -240,7 +277,15 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
     auto rule = to_rule(transform());
     if (paren_depth != 0) throw invalid_pattern("unbalanced parentheses");
 
-    return add_rule(name, "\"\\\"\" (" + rule + ") \"\\\"\"");
+    std::string body;
+    if (!anchored_start || !anchored_end) {
+        if (!anchored_start) body += dot_rule() + "* ";
+        body += rule.empty() ? std::string() : "(" + rule + ")";
+        if (!anchored_end) body += (body.empty() ? std::string() : " ") + dot_rule() + "*";
+    } else {
+        body = rule;
+    }
+    return add_rule(name, "\"\\\"\" (" + body + ") \"\\\"\"");
 }
 
 // A rule that matches a JSON string that is none of the provided strings.
