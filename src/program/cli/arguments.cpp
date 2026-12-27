@@ -300,7 +300,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         if (text.empty()) { basalt::log::error("basalt", "--ablate needs a file path"); return 2; }
         o.ablate_file = text;
         break;
-    case Flag::stq_prompt_mode: o.stq_prompt_mode = text; break;
+    case Flag::stq_prompt_mode:
+        if (text.empty()) { basalt::log::error("basalt", "--stq-prompt-mode needs a mode"); return 2; }
+        o.stq_prompt_mode = text;
+        break;
     case Flag::rope_scaling: o.rope.type = text; break;
     case Flag::rope_scale: o.rope.scale = v.real; break;
     case Flag::rope_freq_base: o.rope.freq_base = v.real; break;

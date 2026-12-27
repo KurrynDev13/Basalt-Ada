@@ -68,8 +68,9 @@ mean KLD 0.04061 against 0.04151 (-0.00090, 95% -0.00136 to -0.00044), top-1 94.
 The four `--stq-prompt-mode` modes differ only in how the prompt products accumulate: `fp16` is the exact FP16-to-FP32
 reference, `fp16-block` sums in FP16 per 128 inputs and folds the partial into FP32, `hybrid` keeps attention in that FP16
 block form and runs the MLP in MXFP8, `mxfp8-all` runs both in MXFP8. The parity gate (`stq_prompt_parity`) measures each
-mode against the double-precision CPU reference over all 21 rates and all five geometries; the block and hybrid forms stay
-within the tolerance the gate sets, the MXFP8 forms within the MXFP8 bound.
+mode against the double-precision CPU reference: the all-rates sweep runs on a synthetic 256x256 geometry, the four model
+geometries run selected rates, the block form checks the MLP only, and the MXFP8 checks skip devices below compute
+capability 10; the block and hybrid forms stay within the tolerance the gate sets, the MXFP8 forms within the MXFP8 bound.
 
 ## KV cache
 
