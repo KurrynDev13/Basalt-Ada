@@ -163,7 +163,7 @@ modes it runs.
   127 tokens borrows the memory first and runs as windows only if the workspace still does not fit. The last tail of a long
   read that closed for other slots' windows also runs as windows: under 48 tokens, or under 128 with STQ or EXL3 experts.
 - `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
-  at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
+  at layer 20, and each layer after it starts 127 rows later than the one before, down to the last 255 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
   `--prompt-replay` shortens that to 128 positions and changes output ([precision](../precision/deepseek41.md#prompt-replay)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.

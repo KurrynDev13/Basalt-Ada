@@ -95,10 +95,14 @@ Paired by chunk, the KLD difference is +0.00016 (95% CI -0.00113 to +0.00145) an
 ### Prompt skip
 
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the
-read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-prompt-skip` runs every row.
+read's end (20 × 127 + 128) therefore stops at layer 20's compressor. Each layer after it looks back one window less than the one before and starts
+127 rows later: the last one takes a read's last 255 rows. `--no-prompt-skip` runs every row.
 
-- The math is the same: an 8K read matches a full read bit for bit in the layer outputs, the last prompt token and 60 generated tokens.
-- In a real read the rounding moves. The last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
+- The math is the same. With one common start for the layers after 20, an 8K read matched a full read bit for bit in the layer outputs, the
+  last prompt token and 60 generated tokens.
+- In a real read the rounding moves. The reply's first token against a full read, for 48 texts of 265 to 3,094 tokens and a second message
+  of 127 to 1,886 on each (STQ 1.75, 24 GB card, frozen placement): mean KL 0.0070 and 0.0154, where a second full read gives 0.0068 and
+  0.0572. With one common start, the last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
   chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
 - State is saved or resumed only at a read's end.
 

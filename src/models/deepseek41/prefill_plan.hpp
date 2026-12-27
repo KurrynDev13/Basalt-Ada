@@ -42,6 +42,13 @@ constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from 
 inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window) {
     return stop - (int64_t) (n_layers - skip_layer) * (window - 1) - window;
 }
+/// The first row of a chunk of `T` at `pos0` that layer `il`, at or past the skip layer, puts out: its own keys and values start
+/// at far_below(il), and a row's output is whole one window on, where the next layer's start. `cut`: the skip layer's first row
+/// (or a replay's), which none starts before. `stop` < 0: no layer starts later than that.
+inline int first_out(int64_t stop, int n_layers, int il, int window, int64_t pos0, int cut, int T) {
+    if (stop < 0) return cut;
+    return (int) std::clamp<int64_t>(far_below(stop, n_layers, il + 1, window) - pos0, cut, T);
+}
 /// Rows from here on hold what a full read would at every layer's window, for any token from here on: the state is saved or
 /// resumed only at a read's stop, and one window back from it at most.
 inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }

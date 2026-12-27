@@ -163,6 +163,49 @@ int main() {
         CHECK(whole_from(0, kWin, from - 40, 8) == from - 40 + kWin + 7);   // where a lowered floor lets a state be saved
         CHECK(whole_from(kStop, kWin, 0, 8) == whole && whole_from(kStop, kWin, cut, 8) == whole);
     }
+    // the layers' own starts (first_out): reads after one another, in chunks of any size, leave every layer's rows whole from one
+    // window before what may be saved or resumed on. A row's output is whole when its input and the rows its window reads are.
+    {
+        constexpr int kLayers = 40, kSkip = 20, kWin = 128;
+        for (const int chunk : {1, 100, 256, 1024, 8192})
+            for (const std::vector<int>& reads : {std::vector<int>{5000, 300, 200}, {3000, 700, 2600}, {130, 260, 6000}, {9000, 1, 1, 3000}}) {
+                int total = 0;
+                for (const int n : reads) total += n;
+                std::vector<std::vector<char>> kv((size_t) kLayers, std::vector<char>((size_t) total, 0));
+                int64_t at = 0;
+                int late = 0;
+                for (const int n : reads) {
+                    const int64_t stop = at + n;
+                    for (int64_t pos0 = at; pos0 < stop; pos0 += chunk) {
+                        const int T = (int) std::min<int64_t>(chunk, stop - pos0);
+                        const int cut = (int) std::clamp<int64_t>(far_below(stop, kLayers, kSkip, kWin) - pos0, 0, T);
+                        std::vector<char> in((size_t) T, 1);   // every row reaches the skip layer whole
+                        for (int il = kSkip, r = cut; il < kLayers && r < T; ++il) {
+                            std::vector<char>& own = kv[(size_t) il];
+                            for (int t = r; t < T; ++t) own[(size_t) (pos0 + t)] = in[(size_t) t];
+                            const int out = first_out(stop, kLayers, il, kWin, pos0, cut, T);
+                            CHECK(out >= r);   // the next layer starts no earlier than this one
+                            std::vector<char> next((size_t) T, 0);
+                            for (int t = out; t < T; ++t) {
+                                char ok = 1;
+                                for (int64_t p = std::max<int64_t>(0, pos0 + t - (kWin - 1)); p <= pos0 + t; ++p) ok &= own[(size_t) p];
+                                next[(size_t) t] = ok;
+                            }
+                            in = next;
+                            late += out > cut;
+                            r = out;
+                        }
+                    }
+                    for (int il = kSkip; il < kLayers; ++il)
+                        for (int64_t p = std::max<int64_t>(0, whole_from(stop, kWin) - (kWin - 1)); p < stop; ++p)
+                            CHECK(kv[(size_t) il][(size_t) p]);
+                    at = stop;
+                }
+                CHECK(late > 0);
+            }
+        CHECK(first_out(-1, kLayers, kLayers - 2, kWin, 0, 0, 500) == 0);       // a read that runs every row
+        CHECK(first_out(500, kLayers, kLayers - 2, kWin, 0, 364, 500) == 364);  // a replay's start is later than any layer's
+    }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
