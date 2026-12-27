@@ -311,7 +311,8 @@ private:
                 if (g) cudaGraphDestroy(g);
                 return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
             }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+            // no node priorities: with them, identical runs gave different logits on Ada (upstream #4044)
+            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, 0);
             cudaGraphDestroy(g);
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
