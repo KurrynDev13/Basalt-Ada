@@ -88,23 +88,25 @@ __device__ __forceinline__ int tq1_g_chunk_dot(const int (&w)[4], const int8_t* 
 
 // One call of Fmt<144> (ipb = 8 a super-block, step = 1): iqs is the call index 0..7, 32 values = two 16-weight
 // chunks = one q8_1 block.  Each chunk carries its own gain and its half's log scale.  The call's two chunks are 2 iqs
-// and 2 iqs + 1, whose log-scale byte (c >> 3) is the same one, so the scale is decoded once for both.
+// and 2 iqs + 1, whose log-scale byte (c >> 3) is the same one, so the scale is decoded once for both.  The final sum
+// is the Split path's expression exactly ((float) s0 * a0 + (float) s1 * a1, then the block scale), so the two paths
+// round identically.
 __device__ __forceinline__ float vec_dot_tq1_g_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
     const block_tq1_g* b = (const block_tq1_g*) vbq + kbx;
     const block_q8_1* y = bq8_1 + iqs;
     const float s = tq1_g_scale(b->s[iqs >> 2]);
-    float sum = 0.0f;
+    int sumi[2];
+    float a[2];
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const int c = 2 * iqs + h;
         int w[4];
         tq1_g_chunk(b, c, w);
-        const int sumi = tq1_g_chunk_dot(w, y->qs + 16 * h);
-        const int g = (b->g[c >> 2] >> (2 * (c & 3))) & 3;
-        sum += (float) sumi * tq1_g_gain(g) * s;
+        sumi[h] = tq1_g_chunk_dot(w, y->qs + 16 * h);
+        a[h] = tq1_g_gain((b->g[c >> 2] >> (2 * (c & 3))) & 3) * s;
     }
-    return __low2float(y->ds) * sum;
+    return __low2float(y->ds) * ((float) sumi[0] * a[0] + (float) sumi[1] * a[1]);
 }
 
 // The decode-once Split: a call's trits, gains and scales read once, applied to every column with the arithmetic of
