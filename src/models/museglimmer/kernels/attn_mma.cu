@@ -177,6 +177,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         // A wrap implies that cap fits in the position's 32 bits too.
         return cell < cache.cap ? cell : (int64_t) ((unsigned) cell % (unsigned) cache.cap);
     };
+    // the region a key's (isv 0) or value's (isv 1) cell sits in: the card's before `remote`, the page-locked one from there
+    const auto region = [&](int isv, int64_t cell) { return kv_cell(cache, isv, cell); };
     const auto stage_tiles = [&](int tile, int buf) {   // fp16: the rows into the tiles
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
         __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile);
@@ -184,8 +186,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
-            const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
-                                kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, h, HD, 2) + 8 * c;
+            const KvCell r = region(isv, ok ? cell_of(key) : 0);
+            const __half* src = static_cast<const __half*>(r.base) + kv_elem(r.cs, r.cell, sh.n_kv, h, HD, 2) + 8 * c;
             cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
         }
     };
@@ -199,15 +201,17 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
                 const int key = tile * kKeys + j;
                 const bool ok = key >= kmin && key <= kmax;
-                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, h, (int) head_bytes, 1) + 16 * c;
+                const KvCell r = region(isv, ok ? cell_of(key) : 0);
+                const uint8_t* src = static_cast<const uint8_t*>(r.base) +
+                                     kv_elem(r.cs, r.cell, sh.n_kv, h, (int) head_bytes, 1) + 16 * c;
                 cp16(raw + (isv * kKeys + j) * R::kRow + 16 * c, src, ok);
             }
             for (int i = tid; i < 2 * kKeys; i += C::kThreads) {
                 const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
                 const bool ok = key >= kmin && key <= kmax;
-                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, 0, (int) head_bytes, 1) +
+                const KvCell r = region(isv, ok ? cell_of(key) : 0);
+                const uint8_t* src = static_cast<const uint8_t*>(r.base) +
+                                     kv_elem(r.cs, r.cell, sh.n_kv, 0, (int) head_bytes, 1) +
                                      (int64_t) sh.n_kv * head_bytes + h * (HD / kKvGroup4);
                 cp8(raw + i * R::kRow + (int) head_bytes, src, ok);
             }
@@ -217,14 +221,14 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         uint8_t* raw = sm + R::kOff + buf * R::kStage;
         // K and V use the same cell, but their byte strides may differ. A zero stride means packed rows.
         const int64_t span = (int64_t) sh.n_kv * HD;
-        const int64_t k_stride = cache.cs ? cache.cs : span, v_stride = cache.vcs ? cache.vcs : span;
         for (int i = tid; i < n; i += C::kThreads) {
             const int j = i / per_row, c = i - j * per_row;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
             const int64_t cell = ok ? cell_of(key) : 0;
-            const uint8_t* k = static_cast<const uint8_t*>(cache.k) + cell * k_stride + (int64_t) h * HD;
-            const uint8_t* v = static_cast<const uint8_t*>(cache.v) + cell * v_stride + (int64_t) h * HD;
+            const KvCell kr = region(0, cell), vr = region(1, cell);
+            const uint8_t* k = static_cast<const uint8_t*>(kr.base) + (kr.cs ? kr.cell * kr.cs : kr.cell * span) + (int64_t) h * HD;
+            const uint8_t* v = static_cast<const uint8_t*>(vr.base) + (vr.cs ? vr.cell * vr.cs : vr.cell * span) + (int64_t) h * HD;
             cp16(raw + j * R::kRow + 16 * c, k + 16 * c, ok);
             cp16(raw + (kKeys + j) * R::kRow + 16 * c, v + 16 * c, ok);
         }
@@ -233,8 +237,9 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             for (int i = tid; i < 2 * kKeys; i += C::kThreads) {
                 const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
                 const bool ok = key >= kmin && key <= kmax;
-                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                     (ok ? cell_of(key) : 0) * (isv ? v_stride : k_stride) + span + h * ng * 2;
+                const KvCell r = region(isv, ok ? cell_of(key) : 0);
+                const uint8_t* src = static_cast<const uint8_t*>(r.base) +
+                                     (r.cs ? r.cell * r.cs : r.cell * span) + span + h * ng * 2;
                 cp4(raw + R::kCodes + i * ng * 2, src, ok);
             }
         }

@@ -77,7 +77,8 @@ size_t Session::cells_bytes(int64_t positions) const {
     return n;
 }
 
-// A global layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
+// A global layer's cache is cell-major ([cell][head][dim]), `remote` of them on the card and the rest in page-locked host memory:
+// each part is one run of cells, the host's read by the same copy (the cells' device alias).
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
@@ -94,21 +95,38 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.cells = positions;
         k.heads = s.n_kv;
         k.head_dim = s.hd;
-        const int64_t cs = caches_[(size_t) l].cs;
+        const SegKv& c = caches_[(size_t) l];
         const size_t row = cell_bytes();
+        // the card's cells only: past `remote` they sit in the page-locked host region (cells_remote)
+        const size_t run_card = (size_t) std::min<int64_t>(positions, c.remote) * row;
         const auto down = [&](const void* dev, core::ConversationBuffer& to) {
-            return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-                return core::cells_copy(p, (uint8_t*) dev, at, n, row, cs, true);
+            return to.visit(0, run_card, [&](uint8_t* p, size_t n, size_t at) {
+                return core::cells_copy(p, (uint8_t*) dev, at, n, row, c.cs, true);
             });
         };
         k.k.resize_for_overwrite(run);
         k.v.resize_for_overwrite(run);
         const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
-        if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
+        if (!down(c.k, k.k) || !down(c.v, k.v) || !cells_remote(c, positions, k.k, k.v, true))
             return {model::Status::Error, "museglimmer: reading a cache back failed"};
         kv.push_back(std::move(k));
     }
     return {};
+}
+
+// The streamed cells of a global layer, past the ones on the card: the page-locked region's cells are cell-major like the
+// card's, so its first `positions - remote` are one run there (read and written through its device alias).
+bool Session::cells_remote(const SegKv& c, int64_t positions, const core::ConversationBuffer& k,
+                          const core::ConversationBuffer& v, bool to_host) const {
+    const int64_t up = std::min(positions, c.remote);
+    if (up >= positions) return true;
+    const size_t row = cell_bytes(), at = (size_t) up * row, n = (size_t) (positions - up) * row;
+    const auto one = [&](void* dev, const core::ConversationBuffer& b) {
+        return b.visit(at, n, [&](const uint8_t* p, size_t len, size_t off) {
+            return core::cells_copy(const_cast<uint8_t*>(p), static_cast<uint8_t*>(dev), off - at, len, row, c.fcs, to_host);
+        });
+    };
+    return one(c.fk, k) && one(c.fv, v);
 }
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
@@ -125,15 +143,16 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
             kv[i].head_dim != s.hd || kv[i].k.size() < run || kv[i].v.size() < run)
             return {model::Status::Error, "museglimmer: a parked conversation has other caches"};
-        const int64_t cs = caches_[(size_t) l].cs;
+        const SegKv& c = caches_[(size_t) l];
         const size_t row = cell_bytes();
+        const size_t run_card = (size_t) std::min<int64_t>(positions, c.remote) * row;   // the card's cells only
         const auto up = [&](void* dev, const core::ConversationBuffer& from) {
-            return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
-                return core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, cs, false);
+            return from.visit(0, run_card, [&](const uint8_t* p, size_t n, size_t at) {
+                return core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, c.cs, false);
             });
         };
         const core::OnDevice on(m_.device_of(m_.card_of(l)));
-        if (!up(caches_[(size_t) l].k, kv[i].k) || !up(caches_[(size_t) l].v, kv[i].v))
+        if (!up(c.k, kv[i].k) || !up(c.v, kv[i].v) || !cells_remote(c, positions, kv[i].k, kv[i].v, false))
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }

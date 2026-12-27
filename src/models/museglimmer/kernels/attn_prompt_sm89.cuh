@@ -44,11 +44,10 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
             const int row = x / per_row, c = x - row * per_row;
             const int part = row >= kKeys, rr = row - part * kKeys;
             const int64_t cell = (int64_t) c0 + rr;
-            const uint8_t* base = static_cast<const uint8_t*>(part ? cache.v : cache.k);
-            const int64_t cs = part ? cache.vcs : cache.cs;
             uint4 out = make_uint4(0u, 0u, 0u, 0u);
             if (cell < cells) {
-                const uint8_t* crow = base + cell * cs;
+                const KvCell reg = kv_cell(cache, part, cell);   // the card's cells before `remote`, the page-locked ones from there
+                const uint8_t* crow = static_cast<const uint8_t*>(reg.base) + reg.cell * reg.cs;
                 if constexpr (C::kDirect) {
                     out = *reinterpret_cast<const uint4*>(crow + ((int64_t) h * HD + 8 * c) * 2);
                 } else if constexpr (KF == (int) KvType::N4) {
@@ -368,6 +367,9 @@ bool launch_ada_stream(PromptArgs a, int rows, int G, void* ks, void* vs, size_t
     const int64_t cells = std::min<int64_t>(kv.cap, a.pos0 + rows);
     const uint8_t *kb = static_cast<const uint8_t*>(kv.k), *vb = static_cast<const uint8_t*>(kv.v);
     int64_t cs = kv.cs, vcs = kv.vcs;
+    // a streamed cache's cells past `remote` live in page-locked host memory with their own stride: the whole-block loader
+    // reads them (attn_prompt_kernel_ada), this kernel copies one contiguous region only
+    if (kv.fk != nullptr) return false;
     if constexpr (KF != (int) KvType::F16) {
         if (ks == nullptr || vs == nullptr || (size_t) (cells * wide) > bytes) return false;
         const dim3 sgrid((unsigned) ((cells * a.sh.n_kv * (HD / 8) + 255) / 256), 2);

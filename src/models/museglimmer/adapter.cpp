@@ -77,6 +77,11 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        if (o.kv_resident < 0) {
+            basalt::log::error("basalt museglimmer", "--kv-resident %lld: cells per attention layer kept in VRAM, or 0 (all)",
+                               (long long) o.kv_resident);
+            return 2;
+        }
         if (!o.ablate_file.empty()) {
             uint64_t bytes = 0;
             if (!platform::file_size(o.ablate_file, bytes) || bytes == 0) {
