@@ -124,7 +124,8 @@ void run_embed(const char* name) {
         const std::vector<int32_t> batch = {(int32_t) t, 7, (int32_t) t};
         const std::vector<float> in_batch = run_rows(batch);
         for (int i = 0; i < E; ++i)
-            if (alone[i] != in_batch[i] || alone[i] != in_batch[2 * E + i]) independent = false;
+            if (std::memcmp(&alone[i], &in_batch[i], 4) != 0 || std::memcmp(&alone[i], &in_batch[2 * E + i], 4) != 0)
+                independent = false;
     }
     check(finite && worst < 1e-3 && worst_rel < 1e-3 && independent,
           (std::string(name) + " embed parity (worst " + std::to_string(worst) + ", rel " + std::to_string(worst_rel) + ")").c_str());
