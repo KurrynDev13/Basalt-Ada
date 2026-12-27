@@ -283,7 +283,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
 // integer steps. Stop at the first unknown piece, including a tokenizer boundary.
 int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                                   const std::function<std::string_view(int32_t)>& bytes,
-                                  const std::function<int32_t(std::string_view)>& piece, int* row_out) const {
+                                  const std::function<int32_t(std::string_view)>& piece, int* two_out) const {
     constexpr int max_stride = 256;   // bound the search independently of context length
     constexpr int max_cycle = 4;
     const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
@@ -380,7 +380,7 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
             out[k] = id;
         }
         if (k < LONG_ORDER) continue;
-        if (row_out != nullptr) *row_out = stride;
+        if (two_out != nullptr) *two_out = 2 * stride;
         return k;
     }
     return 0;
@@ -398,9 +398,10 @@ int SuffixDrafter::propose_list(size_t generated, int cap, int32_t* out, const i
     const int known = propose_after(nullptr, 0, cap, there.data(), nullptr, &source);
     const size_t end = hist_.size(), begin = end - std::min(generated, end);
     const bool quotes = known > 0 && source < begin && (count <= 0 || there[0] == drafts[0]);
-    const auto copies = [&](int k, int row) {
+    const auto copies = [&](int k, std::ptrdiff_t two) {
         if (!quotes || (k >= known && std::equal(there.begin(), there.begin() + known, out))) return false;
-        const std::ptrdiff_t two = 2 * (std::ptrdiff_t) row, reach = 4096, back = (std::ptrdiff_t) source;
+        const std::ptrdiff_t back = (std::ptrdiff_t) source;
+        constexpr std::ptrdiff_t reach = 4096;   // bound the search independently of context length: past it the lookup drafts
         if (back < two) return false;
         // read from the end: rows of one token repeated nearly match at every start
         const auto rows_end = [&](auto p) { return std::equal(hist_.rbegin(), hist_.rbegin() + two, std::make_reverse_iterator(p)); };
@@ -413,24 +414,24 @@ int SuffixDrafter::propose_list(size_t generated, int cap, int32_t* out, const i
             if (rows_end(p) && std::equal(out, out + same + 1, p)) return false;
         return true;
     };
-    const auto stands = [&](int k, int row) {
+    const auto stands = [&](int k, int two) {
         if (k <= 0 || (count > 0 && out[0] != drafts[0]) || (k < window && std::equal(out, out + k, drafts))) return false;
-        return !copies(k, row);
+        return !copies(k, two);
     };
-    int row = 0;
-    int k = propose_rows(generated, cap, out, bytes, piece, &row);
-    if (!stands(k, row)) k = 0;
+    int two = 0;
+    int k = propose_rows(generated, cap, out, bytes, piece, &two);
+    if (!stands(k, two)) k = 0;
     if (k == cap) return k;
     std::vector<int32_t> rows(out, out + k);
-    const int m = propose_series(generated, cap, out, bytes, piece, &row);
-    if (m > k && stands(m, row)) return m;
+    const int m = propose_series(generated, cap, out, bytes, piece, &two);
+    if (m > k && stands(m, two)) return m;
     std::copy(rows.begin(), rows.end(), out);
     return k;
 }
 
 int SuffixDrafter::propose_rows(size_t generated, int cap, int32_t* out,
                                 const std::function<std::string_view(int32_t)>& bytes,
-                                const std::function<int32_t(std::string_view)>& piece, int* row_out) const {
+                                const std::function<int32_t(std::string_view)>& piece, int* two_out) const {
     constexpr size_t most_tokens = 4096;   // bound the search independently of context length
     constexpr int max_stride = 512, max_cycle = 8, max_run = 256;
     constexpr int most_digits = 18;   // a wider number is read past, never continued
@@ -582,9 +583,9 @@ int SuffixDrafter::propose_rows(size_t generated, int cap, int32_t* out,
             for (int i = 0; i < length && k < cap; ++i) out[k++] = digit_id[p[i] - '0'];
         }
         if (k < LONG_ORDER) continue;
-        if (row_out != nullptr) {
-            *row_out = 0;
-            for (int i = 1; i <= stride; ++i) *row_out += std::max(end[-i].width, 1);
+        if (two_out != nullptr) {
+            *two_out = 0;
+            for (int i = 1; i <= 2 * stride; ++i) *two_out += std::max(end[-i].width, 1);
         }
         return k;
     }

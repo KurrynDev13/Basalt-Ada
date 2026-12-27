@@ -226,6 +226,9 @@ void unit_tests() {
         check(follow(ports, list(5, 11, open_port), 31).empty(), "a reply that copies its prompt is left to the lookup where they differ");
         const std::string few = "copy:\n" + list(5, 7, open_port) + list(40, 43, open_port) + "reply:\n";
         check(behind(false, piece, few, list(5, 7, open_port), 31).empty(), "also where the lookup has to search for the place");
+        const auto of = [](int i) { return "- " + std::to_string(i) + " of " + std::to_string(i) + " is open\n"; };
+        check(follow("copy:\n" + list(9, 10, of) + list(40, 49, of) + "reply:\n", list(5, 10, of), 31).empty() &&
+              !follow("", list(5, 10, of), 31).empty(), "two rows are a copy where the last is the longer one");
         const std::string gap = "copy:\n" + list(20, 28, open_port) + list(40, 49, open_port) + "reply:\n";
         check(behind(true, grouped, gap, list(20, 28, open_port), 31).empty() && !behind(true, grouped, "", list(20, 28, open_port), 31).empty(),
               "the series is held to the same");

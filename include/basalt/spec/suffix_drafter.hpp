@@ -69,16 +69,16 @@ public:
                       size_t* source_out = nullptr) const;
 
     /// A periodic continuation from the last generated tokens. Only a proposal, every row needs verification.
-    /// `row_out`: the tokens of one period.
+    /// `two_out`: the tokens of two periods.
     int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
-                       const std::function<int32_t(std::string_view)>& piece, int* row_out = nullptr) const;
+                       const std::function<int32_t(std::string_view)>& piece, int* two_out = nullptr) const;
     /// The next rows of a list the reply is writing, for tokenizers that write every digit as its own token: a row may
     /// change its length where a number gains a digit, keep leading zeros, and repeat words in cycles of up to eight rows.
     /// Its search costs much more than a lookup, still far less than a verify pass.
-    /// Reads only the last `generated` tokens; writes up to `cap` and returns how many (0 below LONG_ORDER). `row_out`: the
-    /// tokens of the last row.
+    /// Reads only the last `generated` tokens; writes up to `cap` and returns how many (0 below LONG_ORDER). `two_out`: the
+    /// tokens of the last two rows.
     int propose_rows(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
-                     const std::function<int32_t(std::string_view)>& piece, int* row_out = nullptr) const;
+                     const std::function<int32_t(std::string_view)>& piece, int* two_out = nullptr) const;
     /// The longer of the two above. Beside another drafter's `count` ready `drafts`: one that begins like them and is not just
     /// the beginning of the `window` drafts that drafter would verify itself. 0 where the reply copies its prompt and propose()
     /// knows more.
