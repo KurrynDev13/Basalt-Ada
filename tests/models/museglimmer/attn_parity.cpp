@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -15,10 +16,13 @@
 #include <cstring>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
+namespace bk = basalt::kernels;
 
 namespace {
 
@@ -36,6 +40,73 @@ void ck(cudaError_t e) {
 }
 
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
+
+double e2m1(int c) {
+    constexpr double v[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+    return (c & 8) ? -v[c & 7] : v[c & 7];
+}
+double e4m3(uint8_t b) {
+    const int s = b >> 7, e = (b >> 3) & 15, m = b & 7;
+    double v = m ? (1.0 + m / 8.0) : 1.0;
+    if (e == 0) v = m / 8.0 * 0.015625;
+    else if (e < 15) v *= std::pow(2.0, e - 7);
+    else if (m < 7) v *= 256.0;   // e == 15, m < 7: finite, (1 + m / 8) * 2^8
+    else return std::numeric_limits<double>::quiet_NaN();   // e == 15, m == 7
+    return s ? -v : v;
+}
+
+void run_embed(const char* name) {
+    constexpr int E = 512;
+    constexpr int64_t NR = 64;
+    constexpr int64_t SCALES = 4096;
+    std::mt19937 rng(7);
+    std::uniform_int_distribution<int> cd(0, 255);
+    std::vector<uint8_t> table((size_t) NR * (E / 2) + SCALES);
+    for (auto& b : table) b = (uint8_t) cd(rng);
+    for (size_t i = (size_t) NR * (E / 2); i < table.size(); ++i)
+        if (table[i] == 0x7F || table[i] == 0xFF) table[i] = 0x00;   // finite: e==15,m==7 is nan
+    float scale_h = 1.0f;
+    float* d_scale = nullptr;
+    ck(cudaMalloc(&d_scale, 4));
+    ck(cudaMemcpy(d_scale, &scale_h, 4, cudaMemcpyHostToDevice));
+    std::vector<int32_t> tok = {0, 1, 31, 32, 63, 5};
+    const int rows = (int) tok.size();
+    uint8_t* d_table = nullptr;
+    int32_t* d_tok = nullptr;
+    float* d_out = nullptr;
+    ck(cudaMalloc(&d_table, table.size()));
+    ck(cudaMalloc(&d_tok, rows * 4));
+    ck(cudaMalloc(&d_out, rows * E * 4));
+    ck(cudaMemcpy(d_table, table.data(), table.size(), cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(d_tok, tok.data(), rows * 4, cudaMemcpyHostToDevice));
+    mg::embed_rows(d_table, d_scale, NR, d_tok, rows, E, 1e-5f, d_out, nullptr, true);
+    ck(cudaDeviceSynchronize());
+    std::vector<float> out(rows * E);
+    ck(cudaMemcpy(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost));
+    double worst = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        const int64_t t = tok[r];
+        std::vector<double> row(E, 0.0);
+        double ss = 0.0;
+        const uint8_t* codes = table.data() + t * (E / 2);
+        for (int b = 0; b < E / 2; ++b) {
+            const uint8_t c = codes[b];
+            const double gs = (double) e4m3(table[(size_t) NR * (E / 2) + bk::nvfp4p::scale_index(t, b / 8, E)]) * (double) scale_h;
+            const double lo = e2m1(c & 15) * gs, hi = e2m1(c >> 4) * gs;
+            row[2 * b] = lo, row[2 * b + 1] = hi;
+            ss += lo * lo + hi * hi;
+        }
+        const double inv = 1.0 / std::sqrt(ss / E + 1e-5);
+        for (double& v : row) v *= inv;
+        for (int i = 0; i < E; ++i) {
+            const double d = std::abs(row[i] - out[(size_t) r * E + i]);
+            if (std::isnan(d)) continue;
+            worst = std::max(worst, d);
+        }
+    }
+    check(worst < 1e-3, (std::string(name) + " embed parity (worst " + std::to_string(worst) + ")").c_str());
+    cudaFree(d_table), cudaFree(d_tok), cudaFree(d_out), cudaFree(d_scale);
+}
 
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
 void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
@@ -196,6 +267,7 @@ int main() {
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
+    run_embed("embed");
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
