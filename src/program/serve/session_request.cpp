@@ -59,8 +59,9 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
         std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
     if (most < 2) return;
+    const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     if (most > neural) {
-        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
+        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_, T, is_tree);
         if (series > 0) {
             T = series + 1;
             from_sfx = true;
@@ -69,7 +70,6 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     }
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
-    const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
     const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
