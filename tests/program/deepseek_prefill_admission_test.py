@@ -52,6 +52,9 @@ def resume_beside_short(eng, prompt, short, at):
 
 def other_prompt_after_yield(args, extra):
     """A parked read has left out rows only its own end never reads: another prompt with the same start must not go on from it."""
+    if "--no-prompt-skip" in extra:
+        print("--no-prompt-skip: a parked read leaves nothing out, so another prompt may go on from it", flush=True)
+        return
     words = [100 + (i * 7919) % 20011 for i in range(20000)]
     with tempfile.TemporaryDirectory(prefix="deepseek_admission_") as tmp:
         eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--prompt-cache", "4",
