@@ -354,10 +354,11 @@ void run_fp4(F4& f, Bufs& b, const Layer& L, const float* x_dev, const int32_t* 
             ck(cudaMemcpy(hh.data(), h_in, hh.size() * 4, cudaMemcpyDefault), "h down");
         }
         for (float& v : hh) v = f16(v);
-        Dev h16(std::max<size_t>(hh.size(), 1) * 4);
+        std::unique_ptr<Dev> h16;
         if (group_h) {
-            ck(cudaMemcpyAsync(h16.p, hh.data(), hh.size() * 4, cudaMemcpyHostToDevice, s), "h up");   // in order with the quantize
-            h_in = h16.as<float>();
+            h16 = std::make_unique<Dev>(hh.size() * 4);
+            ck(cudaMemcpyAsync(h16->p, hh.data(), hh.size() * 4, cudaMemcpyHostToDevice, s), "h up");   // in order with the quantize
+            h_in = h16->as<float>();
         }
 #endif
         fp4::plan(rel, ngx, f.toh.as<int32_t>(), s);

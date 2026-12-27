@@ -577,7 +577,7 @@ void test_experts_fp4() {
     run(R, dids, dx, dw, y, true);
     const std::vector<float> got = host(y, (size_t) R * E);
     // the CPU reference on the first 8 rows: x and H as the experts round them, the weights as they read them
-    std::vector<std::vector<float>> wg = ex.wg, wu = ex.wu, wd = ex.wd;
+    std::vector<std::vector<float>>&wg = ex.wg, &wu = ex.wu, &wd = ex.wd;   // rounded in place: nothing reads them after
     for (int e = 0; e < NE; ++e) {
         const uint8_t* b = ex.blobs.data() + (size_t) e * ex.stride;
         for (int f = 0; f < F; ++f) {
