@@ -80,7 +80,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   not MXFP4) it stages one layer at a time, and keeps to that where it fits even if making room for it takes a layer past
   64. Where slices apply (the first case) only they are tried: a read whose slices do not fit runs as windows. The flag has
   no effect with `--gpu-mode tensor`.
-  A read of at most 2,048 rows, one chunk a pass, on one card with MXFP4 experts stages only what it uses: once a layer's
+  A read of at most 4,096 rows, one chunk a pass, on one card with MXFP4 experts stages only what it uses: once a layer's
   rows have chosen their experts, the ones off the card that more than eight pairs chose are copied in, and the CPU computes
   the others.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.

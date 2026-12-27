@@ -123,7 +123,7 @@ The two runs without it differ by 0.000008 ± 0.000019.
 
 ## Routed reads
 
-A read of at most 2,048 rows, one chunk a pass, on one card with MXFP4 experts copies in only the experts its rows chose
+A read of at most 4,096 rows, one chunk a pass, on one card with MXFP4 experts copies in only the experts its rows chose
 ([Prompt and decode](../models/mistral5.md#prompt-and-decode)). An expert off the card that at most eight of a layer's pairs chose
 runs on the CPU, with a decode window's arithmetic, so which experts sit on the card moves the rounding of these reads, as it does
 in decode. Without that share the reads give the same bits as copying every expert.
@@ -134,6 +134,14 @@ Scored against the decode windows over the last 256 rows of 40 texts of 600 to 2
 |---|---:|---:|---:|
 | Mean KLD | 0.00560 | 0.00557 | −0.00003 ± 0.00011 |
 | Top-1 agreement | 96.71 % | 96.67 % | |
+
+Reads of 2,060 to 4,050 tokens, scored against the published BF16 weights over the 96 assistant rows after them (190 reads of 101 of the
+suite's conversations, frozen placement, 95% interval over conversations):
+
+| | every expert | routed | paired difference |
+|---|---:|---:|---:|
+| Mean KLD | 0.00869 | 0.00857 | −0.00012 (−0.00065 to +0.00043) |
+| Top-1 agreement | 97.18 % | 97.26 % | +0.08 points (−0.12 to +0.30) |
 
 ## Tight staging
 

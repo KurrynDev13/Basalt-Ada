@@ -116,7 +116,7 @@ public:
     void hold(bool h) { hold_ = h; }
     // Routed-only staging: a read of at most kRoutedOnlyRows rows copies in only the experts off the card its rows route to,
     // once each layer's routing is known, instead of every expert off the card ahead of it.
-    static constexpr int kRoutedOnlyRows = 2048;
+    static constexpr int kRoutedOnlyRows = 4096;
     /// The CPU's share of a routed-only read, after experts() and before the rows are combined, into `out` (row r * k + slot).
     void cpu_merge(float* out, cudaStream_t st);
     /// While one lives, a routed-only read's CPU share runs on at most kReadWorkers workers: more slow the copies out of the
