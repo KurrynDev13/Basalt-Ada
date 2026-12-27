@@ -68,7 +68,10 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restri
     extern __shared__ float row[];
     const int r = blockIdx.x;
     const int64_t tok = tokens[r];
-    if (tok < 0 || tok >= n_rows) return;   // a net: a token outside the table reads nothing
+    if (tok < 0 || tok >= n_rows) {   // a net: a token outside the table writes a zero row
+        for (int i = threadIdx.x; i < width; i += kThreads) out[(size_t) r * width + i] = 0.f;
+        return;
+    }
     const uint8_t* codes = table + tok * (width / 2);
     const uint8_t* scales = table + bk::nvfp4p::scale_offset(n_rows, width);
     const float s2 = *scale;

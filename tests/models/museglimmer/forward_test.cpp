@@ -268,8 +268,9 @@ int main(int argc, char** argv) {
               "logits match across a split through a far chunk");
     }
     if (const char* lng = std::getenv("BASALT_MUSEGLIMMER_LONG")) {   // a long prompt read in chunks: the issue #234 shape
-        const int64_t n = std::atoll(lng);
-        if (n <= req.max_context) {
+        char* end = nullptr;
+        const int64_t n = std::strtoll(lng, &end, 10);
+        if (end && end != lng && n > 0 && n <= req.max_context) {
             std::printf("long prompt phase, %lld tokens\n", (long long) n);
             std::fflush(stdout);
             std::vector<int32_t> long_text((size_t) n);
@@ -280,7 +281,9 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
             }
             window(long_text.data() + n - 1, 1, n - 1, n3, &whole);
-            check(!whole.empty() && std::isfinite(whole[0]), "a long prompt read in chunks leaves finite logits");
+            bool finite = !whole.empty();
+            for (float v : whole) finite = finite && std::isfinite(v);
+            check(finite, "a long prompt read in chunks leaves finite logits");
         }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
