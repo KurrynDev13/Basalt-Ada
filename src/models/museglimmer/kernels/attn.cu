@@ -48,10 +48,11 @@ __device__ __forceinline__ KvCell cell_of(const SegKv& c, int kind, int64_t cell
     return {r.base, r.cell, r.cs};
 }
 
-// The byte address of `off` in the cell of `kind` `cell` of the cache (the address of the region it lives in).
-__device__ __forceinline__ uint8_t* cell_at(const SegKv& c, int kind, int64_t cell, int64_t off) {
+// The byte address of `off` in the cell of `kind` `cell` of the cache (the address of the region it lives in). A packed
+// cache (stride 0, kernels.hpp SegKv::cs) has its cells `packed` bytes apart.
+__device__ __forceinline__ uint8_t* cell_at(const SegKv& c, int kind, int64_t cell, int64_t off, int64_t packed) {
     const KvCell r = cell_of(c, kind, cell);
-    return static_cast<uint8_t*>(r.base) + r.cell * r.cs + off;
+    return static_cast<uint8_t*>(r.base) + r.cell * (r.cs ? r.cs : packed) + off;
 }
 
 // The rotation of a head row held across the warp: lanes 0..15 hold the first half's dims, 16..31 their partners. Dim i
@@ -95,7 +96,7 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
         const int64_t key = lo + i / (2 * L);
         const int kind = (int) (i / L) & 1, j = (int) (i % L);
         const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
-        const uint8_t* a = cell_at(c, kind, key % c.cap, off);
+        const uint8_t* a = cell_at(c, kind, key % c.cap, off, len);
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
     }
 }
@@ -262,8 +263,8 @@ __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const int n4 = cb / 4;
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(cell_at(c, kind, (t.w0 + t.path[k]) % c.cap, 0));
-        uint32_t* dst = reinterpret_cast<uint32_t*>(cell_at(c, kind, (t.w0 + k) % c.cap, 0));
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(cell_at(c, kind, (t.w0 + t.path[k]) % c.cap, 0, cb));
+        uint32_t* dst = reinterpret_cast<uint32_t*>(cell_at(c, kind, (t.w0 + k) % c.cap, 0, cb));
         for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
         __syncthreads();
     }
