@@ -3,6 +3,8 @@
 // BASALT_MUSEGLIMMER_PACK), the pack's metadata and geometry. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
+#include "models/museglimmer/model.hpp"
+#include "models/museglimmer/pack.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -108,8 +110,58 @@ int main(int argc, char** argv) {
             const model::MemoryPlan hosted = plan(1024, 1ull << 40);
             check(hosted.why.empty() && hosted.host.pinned > 0, "--kv-resident 1024 fits 1 TiB of host RAM");
             const model::MemoryPlan visioned = plan(1024, 1ull << 40, true);
-            check(visioned.host.pinned > hosted.host.pinned,
-                  "--vision counts the encoder's page-locked weights in the dry run's host figure");
+            // a text-only pack has no tower to stage, so --vision changes nothing there
+            mg::Pack opened;
+            std::string perr;
+            const bool has_tower = mg::open_pack(pack, opened, perr) && mg::vision_host_bytes(opened, true) > 0;
+            if (has_tower)
+                check(visioned.host.pinned > hosted.host.pinned,
+                      "--vision counts the encoder's page-locked weights in the dry run's host figure");
+            else
+                check(visioned.host.pinned == hosted.host.pinned,
+                      "a pack without the vision tower stages no encoder weights, so --vision leaves the pinned figure");
+            // the dry run's host budget follows the start's RAM policy (platform::ram_usable): the host keeps the full
+            // --ram-reserve-mib while the leaf cgroup keeps at most 2 GiB of it
+            {
+                model::MemoryAsk cg;
+                cg.host_available = 8ull << 30;   // a reading capped by the leaf cgroup
+                cg.host_pinnable = 32ull << 30;   // the host's own page-locked room
+                cg.host_cgroup_available = 8ull << 30;
+                check(mg::host_budget(cg, 6ull << 30) == (6ull << 30),
+                      "32 GiB host under an 8 GiB leaf cgroup with a 6 GiB reserve leaves a 6 GiB host budget");
+                model::MemoryAsk legacy;
+                legacy.host_available = 8ull << 30;   // only the injected reading (the planner-test path)
+                check(mg::host_budget(legacy, 6ull << 30) == (2ull << 30),
+                      "an ask carrying only host_available keeps the reading less the full reserve");
+                cg.host_cgroup_available = ~uint64_t{0};
+                check(mg::host_budget(cg, 6ull << 30) == (26ull << 30),
+                      "no cgroup limit: the host room less the full reserve");
+            }
+            // the dry run's host-RAM refusal follows the same policy: 32 GiB host under an 8 GiB leaf cgroup with a 6 GiB
+            // reserve allows 6 GiB of page-locked host memory, not the 2 GiB a flat reading less the reserve gives
+            {
+                const uint64_t saved = platform::ram_reserve();
+                platform::set_ram_reserve(6ull << 30);
+                model::MemoryAsk ask;
+                ask.req.paths = {pack};
+                ask.req.max_context = 131072;
+                ask.req.kv = "int8";
+                ask.req.kv_resident = 1024;
+                ask.req.sessions = 3;   // 3 x ~877 MiB of streamed cells: fits 6 GiB, not 2 GiB
+                ask.file = &file;
+                ask.cards.push_back({0, 0, 64ull << 30, 64ull << 30});
+                ask.kv = "int8";
+                ask.context = 131072;
+                ask.host_available = 8ull << 30;    // the reading the leaf cgroup caps
+                ask.host_pinnable = 32ull << 30;    // the host's own page-locked room
+                ask.host_cgroup_available = 8ull << 30;
+                ask.host_known = true;
+                model::MemoryPlan cg_plan;
+                a->plan_memory(ask, cg_plan);
+                check(cg_plan.why.find("page-locked host memory") == std::string::npos && cg_plan.host.pinned > (2ull << 30),
+                      "the dry run keeps the cgroup leaf's 2 GiB reserve cap (fits 6 GiB past a 6 GiB reserve)");
+                platform::set_ram_reserve(saved);
+            }
             const model::MemoryPlan short_ = plan(1024, hosted.host.pinned / 2);
             check(!short_.why.empty() && short_.why.find("page-locked host memory") != std::string::npos,
                   "--kv-resident 1024 past the host's RAM is refused, not reported as fitting");
