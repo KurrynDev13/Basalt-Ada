@@ -5,7 +5,7 @@ ternary. Guide: [Muse Glimmer 1.5](museglimmer.md). Pack: [model file](../model-
 
 ## Pack
 
-`tools/convert/convert.py --checkpoint LOYAL_PULI_DIR --out Loyal-Puli-1.5-30B.basalt` builds a text-only pack from
+`python3 tools/convert/convert.py --checkpoint LOYAL_PULI_DIR --out Loyal-Puli-1.5-30B.basalt` builds a text-only pack from
 LoyalAI/Loyal-Puli-1.5-30B: 7.43 GB (6.91 GiB) with no vision tower and no drafter. All six projection matrices of
 every layer (query, attention gate, output, the three MLP projections) stay ternary as ggml type 144 (`TQ1_G`: 256
 values in 58 bytes, 1.81 bpw — base-3 trits five to a byte in TQ1_0's digit order, a 2-bit gain index per 16 weights
@@ -15,8 +15,8 @@ per-input-channel factor (`<name>.in_scale`), rotates it by the normalized 512-p
 multiplies the blocks and scales the rows by the release's per-row factor (`<name>.out_scale`). The key and value
 projections are Q8_0, and the embedding and output head Q4_0, their rotation and per-input-channel factor baked into
 the weights at conversion (so the graph runs them plain: no rotation, no scale). The release is text only: no `v.*`
-tower of its own. The pack is `native_gguf`, so it starts at `--spec 0` even with `--drafter DIR`: an explicit
-`--spec N` turns drafting on only for N >= 2 (`--spec 1` leaves it off).
+tower of its own. The pack is `native_gguf`, so it starts at `--spec 0` even with `--drafter DIR`: the [Drafter](#drafter)
+section states the `--spec N` that turns drafting on.
 
 ```sh
 bin/basalt serve Loyal-Puli-1.5-30B.basalt --kv nvfp4 --max-context 450000 --vram-reserve-mib 128
