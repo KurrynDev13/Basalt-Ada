@@ -743,6 +743,52 @@ int main() {
         }
     }
 
+    // 9. Copies-only replan: uses reclaim_room() (not full beside_homes), clears debt at 0 slots,
+    //    and restores back to the initial capacity with resident experts filled.
+    {
+        core::ExpertTierSpec sp = make_spec(0, false, "copies-replan");
+        sp.lead_copies = true;   // keeps ext_ closed so replan must refill reopened base slots directly
+        sp.vram_reserve_mib = 1;
+        uint64_t free_b = 0, total_b = 0;
+        CHECK(core::device_memory(-1, free_b, total_b, err));
+        core::ExpertTier::Reserve res;
+        // Large beside_homes (simulating unbacked KV pool) with small copies reserve and 1 MiB modules.
+        res.copies = free_b - (uint64_t) kTotalTarget * one_each;
+        res.beside_homes = free_b - (2ull << 20);
+        res.modules = 1ull << 20;
+        auto tier_p = std::make_unique<core::ExpertTier>(sp);
+        auto& tier = *tier_p;
+        core::LoadPlan plan;
+        bool ok = tier.open(res, h_rows, plan, err);
+        if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+        CHECK(ok);
+        if (ok) {
+            const int64_t start_slots = tier.gpu_slots();
+            CHECK(start_slots > 0);
+            uint64_t base_free = 0;
+            CHECK(core::device_memory(-1, base_free, total_b, err));
+            const uint64_t total_free = base_free + (uint64_t) start_slots * aligned;
+            const int64_t half_mib = (int64_t) ((base_free + ((uint64_t) start_slots / 2) * aligned) >> 20);
+            // Partial shrink keeps slots using modules_ headroom rather than raw beside_homes.
+            CHECK(tier.replan(half_mib, err));
+            const int64_t partial_slots = tier.gpu_slots();
+            CHECK(partial_slots > 0 && partial_slots < start_slots);
+            int resident = 0;
+            CHECK(verify_all_resident(tier, 0, data, blob, resident));
+            CHECK(resident == tier.slots());
+            // Explicit 0-slot shrink clears closed-slot debt.
+            const int64_t zero_mib = (int64_t) (total_free >> 20) + 64;
+            CHECK(tier.replan(zero_mib, err));
+            CHECK(tier.gpu_slots() == 0);
+            CHECK(tier.closed_wanted(total_free) == 0);
+            // Restore (-1) returns to start_slots (no ratchet) and refills resident experts.
+            CHECK(tier.replan(-1, err));
+            CHECK(tier.gpu_slots() >= start_slots);
+            CHECK(verify_all_resident(tier, 0, data, blob, resident));
+            CHECK(resident == tier.slots());
+        }
+    }
+
     cudaFreeHost(h_rows);
     platform::close_fd(fd);
     std::printf("expert_tier_grow_test: %s\n", g_fail ? "FAILED" : "ok");

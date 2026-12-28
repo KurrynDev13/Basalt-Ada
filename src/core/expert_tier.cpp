@@ -464,6 +464,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     modules_ = reserve.modules;
     per_layer_ = homes_.main > 0 ? homes_.main : copies;
+    if (homes_.main == 0) start_per_layer_ = per_layer_;
     if (homes_.main == 0 && per_layer_ < s_.top_k) {
         // A card cap below one token's pick count is not tight memory, it is a configuration that cannot run: with
         // nothing resident on the card, every picked expert lands in a card copy, so `top_k` copies per layer are the
