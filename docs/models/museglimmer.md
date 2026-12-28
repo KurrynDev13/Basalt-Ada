@@ -115,13 +115,17 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 quantized) and a tree window's kept path.
 
 `--kv-resident N` keeps each of the 13 global layers' first N cells on the card and the rest of `--max-context` in
-page-locked (device-mapped) host RAM, read over the bus by every decoded token, so the weights keep the VRAM those cells
-would have taken; the 39 window layers' rings stay in VRAM, and the KV pool's cells stop at the N resident ones. The
-tokens match the all-resident run on the measured arch (Ada, `--kv int8` and `--kv nvfp4`: the same greedy tokens and
+page-locked (device-mapped) host RAM, read over the bus by every decoded token; the 39 window layers' rings stay in VRAM,
+and the KV pool's cells stop at the N resident ones. `--kv-resident 0` (the default) keeps the entire context in VRAM,
+and a value at or above `--max-context` streams nothing either: neither puts the whole context in host RAM. The VRAM the
+streamed cells free keeps more weights on the card only when those weights would otherwise be mapped to host memory: when
+the weights and the all-resident cache already fit, streaming adds bus reads without that benefit, so leave it off when
+the cache fits. The tokens match the all-resident run (`--kv int8` and `--kv nvfp4`: the same greedy tokens and
 identical logits bits for the cells both paths read); decode slows as the conversation passes N positions. It applies to
 every `--kv` (the streamed cells are the same quantized cells as the resident ones). A streamed prompt chunk reads its
 two regions through the whole-block loader on every arch, so on sm_120 that path has not been measured against the
-all-resident one. It is not available with `--kv zha`.
+all-resident one. `--kv zha` keeps the global layers' caches in host RAM itself, so it refuses a resident count that
+would stream any cells: a count of 0, or of the whole context, passes.
 
 ## Slots
 
