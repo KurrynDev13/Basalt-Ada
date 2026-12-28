@@ -301,8 +301,10 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 ## Control vectors
 
 A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
-its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
-A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+its requests: `false` runs them as the stock model, bit for bit. That promise holds one request at a time: the switch is
+the engine's rather than the slot's, set as a request starts, so requests decoding together share the value the last of
+them asked for, and `true` beside `false` is one selection, not two. A split or a peer's prompt stage keeps it on every
+card: each stage applies the vector to the steered layers it reads.
 `experimental-speed-projection` on the model says what a request that leaves the field out gets: `off` sends `cvec=0` with
 every such request, so the model serves its stock self until a question asks for the vector. The switch stays the
 request's: one that sets the field true takes the vector, and the next request that leaves it out is back to `off`.
