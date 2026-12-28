@@ -676,7 +676,7 @@ penalty-last-n.flag = {value = "N", type = "sampling", scope = "entry"}
 penalty-last-n.help = "default penalty_last_n for requests that leave it out, over the model file's: the window the penalties look back over, in tokens (at most 4096)"
 penalty-last-n.doc_in = "temperature"
 experimental-speed-projection.flag = {value = "on|off", type = "sampling", scope = "entry"}
-experimental-speed-projection.help = "keep the control vector this model loaded on (default) or off for the requests that\nleave `experimental_speed_projection` out: off sends `cvec=0`, so the model runs its stock\nself until a request asks for the vector, which switches that request and no other"
+experimental-speed-projection.help = "keep the control vector this model loaded on (default) or off for the requests that\nleave `experimental_speed_projection` out: off sends `cvec=0`, so the model runs its stock\nself until a request asks for the vector. The switch is the engine's, set as a request\nstarts: requests decoding together share it, and a `true` beside a `false` is one selection"
 experimental-speed-projection.doc = {type = "`on`, `off` (a config `true`/`false` too)", default = "on (the engine's)", text = "Flash-Next only. Default `experimental_speed_projection` for a request that leaves it out: `off` runs the stock model until a request asks for the vector. Needs `control-vector` — a refusal bank (`ablate`) has no request switch. [control vectors](#control-vectors)"}
 seed.flag = {value = "N", type = "sampling", scope = "entry"}
 seed.help = "default seed for requests that leave it out, over the model file's: fix the random draw, an integer"
