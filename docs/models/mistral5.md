@@ -134,7 +134,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   full amount.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
-  after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
+  after a prompt, the tier leaves room for kernel modules without reserving the session a second time. `POST /v1/vram`
+  replans the expert copies to keep a requested reserve free (one card or peer; not tensor mode).
 
 ## Chat format
 

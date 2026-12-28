@@ -687,6 +687,11 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     return true;
 }
 
+uint64_t ExpertTier::reclaim_room() const {
+    const uint64_t mod_room = (any_per_expert() && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
+    return homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
+}
+
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
@@ -699,13 +704,8 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;
     }
-    // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
-    // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
-    // graph capture or kernel module loading when vram-reserve-mib is 0. On v8 tiered caches, once decode has started
-    // (token_ > 0), modules and graphs are already resident, so 128 MiB of scratch headroom above free_floor_ suffices.
     const bool v8_tier = any_per_expert();
-    const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
-    const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
+    const uint64_t reclaim_room = this->reclaim_room();
     if (partial_lend() && lent_per_layer_ == 0 && cache_.mapped_bytes() < cache_.full_bytes()) {   // a bounded lend: map the tail again
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -860,12 +860,22 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
         return false;
     }
     base_layer_cap_ = 0;
-    if (lent_per_layer_ > 0) {
-        const int64_t n = (homes_.main == 0 && any_per_expert())
-            ? fit_tiered_slots(free_b, reserve_, free_floor_, lent_per_layer_)
-            : core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
-        if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
-        if (n >= 1) planned_per_layer_ = n;
+    const uint64_t room_base = reclaim_room();
+    bool reopened_base = false;
+    if (homes_.main == 0 && (lent_per_layer_ > 0 || start_per_layer_ > 0)) {
+        const int64_t want = std::max(lent_per_layer_, start_per_layer_);
+        const int64_t n = any_per_expert()
+            ? fit_tiered_slots(free_b, room_base, free_floor_, want)
+            : core::policy::reclaim_slots(free_b, room_base, free_floor_, one_each_, want);
+        if (n >= 1) {
+            if (!reopen_base(n, err)) return false;
+            planned_per_layer_ = n;
+            reopened_base = true;
+        } else {
+            // Leave no closed-slot debt behind when the explicit reserve requests 0 base slots.
+            lent_per_layer_ = 0;
+            planned_per_layer_ = 0;
+        }
         if (!core::device_memory(-1, free_b, total_b, why)) {
             err = s_.name + ": cannot query the free device memory: " + why;
             return false;
@@ -876,7 +886,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source || no_ext_filler) {
         ext_n_ = 0;
     } else {
-        const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+        const uint64_t room = homes_.main > 0 ? reserve_ + (token_ > 0 ? 0 : modules_) : room_base;
         const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
@@ -885,6 +895,12 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     }
     grow_start();
     if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
+    if (reopened_base && ext_per_layer_ == 0) {
+        if (!(recalled() ? restore(true) : seed_copies(per_layer_, /*base_shares=*/true))) {
+            err = s_.name + ": failed to restore the VRAM expert tier";
+            return false;
+        }
+    }
     open_fetch_scratch(/*after_reclaim=*/token_ > 0);
     return true;
 }

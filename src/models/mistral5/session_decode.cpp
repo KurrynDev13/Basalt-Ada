@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -265,6 +266,35 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     }
     if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "mistral5: " + e};
+    expert_slots = t->gpu_slots();
+    return {};
+}
+
+// VRAM: replan the card's expert copies to keep `mib` MiB free (-1: the start's reserve).
+model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
+    if (m_.tp2()) return {model::Status::NotImplemented, "mistral5: tensor mode does not support VRAM reserve changes"};
+    core::ExpertTier* const t = m_.tier();
+    if (!t || !m_.experts()) return {model::Status::Error, "mistral5: the expert tier is not open"};
+    const core::OnDevice on(m_.device());
+    std::string e;
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess)
+        return {model::Status::Error, std::string("mistral5: the session stream failed: ") + cudaGetErrorString(ce)};
+    if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    if (!m_.experts()->prompt_begin(stream_, e)) return {model::Status::Error, "mistral5: " + e};
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess)
+        return {model::Status::Error, std::string("mistral5: the session stream failed: ") + cudaGetErrorString(ce)};
+    t->settle();
+    if (!t->replan(mib, e)) {
+        t->settle();
+        std::string pe;
+        (void) m_.experts()->prompt_begin(stream_, pe);
+        (void) cudaStreamSynchronize(stream_);
+        return {model::Status::Error, "mistral5: " + e};
+    }
+    t->settle();
+    if (!m_.experts()->prompt_begin(stream_, e)) return {model::Status::Error, "mistral5: " + e};
+    if (const cudaError_t ce = cudaStreamSynchronize(stream_); ce != cudaSuccess)
+        return {model::Status::Error, std::string("mistral5: the session stream failed: ") + cudaGetErrorString(ce)};
     expert_slots = t->gpu_slots();
     return {};
 }
