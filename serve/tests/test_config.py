@@ -583,12 +583,17 @@ class SamplingOptions(unittest.TestCase):
         self.assertIs(parse([], {"engine": {"experimental-speed-projection": "on"}})[0].experimental_speed_projection, True)
         # v2() sends an entry-scope key from "server" into the model entry, so this is the entry's own setting
         self.assertIs(parse([], {"server": {"experimental-speed-projection": False}})[0].experimental_speed_projection, False)
-        for given, want in (("off", False), ("on", True), (False, False), (True, True), (0, False), (1, True)):
+        # JSON writes a whole number as 1.0, so the config's numbers come in both spellings
+        for given, want in (("off", False), ("on", True), (False, False), (True, True),
+                            (0, False), (1, True), (0.0, False), (1.0, True)):
             self.assertIs(parse([], {"engine": {"experimental-speed-projection": given}})[0]
                           .experimental_speed_projection, want, given)
         for bad in ("maybe", "2", ""):
             with self.assertRaises(SystemExit, msg=bad):
                 parse(["--experimental-speed-projection", bad])
+        for bad in ("maybe", "2", 2.0, 0.5):
+            with self.assertRaises(SystemExit, msg=bad):
+                parse([], {"engine": {"experimental-speed-projection": bad}})
 
     def test_bad_values(self):
         for flag, bad in (("--temperature", "-1"), ("--temperature", "hot"), ("--temperature", "nan"),

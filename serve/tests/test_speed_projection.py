@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -37,10 +38,17 @@ class Served(unittest.TestCase):
         self.httpd.server_close()
 
     def sent(self, **extra) -> str:
+        return self.asked("/v1/chat/completions",
+                          {"model": "basalt", "max_tokens": 4, "temperature": 0,
+                           "messages": [{"role": "user", "content": "hi"}], **extra})
+
+    def sent_completion(self, **extra) -> str:
+        return self.asked("/v1/completions", {"model": "basalt", "prompt": "hi", "max_tokens": 4, **extra})
+
+    def asked(self, path: str, body: dict) -> str:
         """The sampling keys of the one request the engine was sent for this body."""
         self.engine.requests.clear()
-        body = {"model": "basalt", "max_tokens": 4, "temperature": 0, "messages": [{"role": "user", "content": "hi"}], **extra}
-        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             self.assertEqual(r.status, 200)
@@ -57,6 +65,11 @@ class Http(Served):
             with self.subTest(extra=extra):
                 self.assertNotIn("cvec=", self.sent(**extra))
 
+    def test_the_raw_api_carries_the_field_too(self):
+        self.assertNotIn("cvec=", self.sent_completion())
+        self.assertIn(" cvec=0", self.sent_completion(**{KEY: False}))
+        self.assertIn(" cvec=1", self.sent_completion(**{KEY: True}))
+
 
 class StartsOff(Served):
     """`experimental-speed-projection: off` on the model entry: the default the server sends for a request
@@ -69,6 +82,18 @@ class StartsOff(Served):
 
     def test_the_request_still_asks_for_the_vector(self):
         self.assertIn(" cvec=1", self.sent(**{KEY: True}))
+
+    def test_the_raw_api_takes_the_default_and_the_override(self):
+        self.assertIn(" cvec=0", self.sent_completion())
+        self.assertIn(" cvec=1", self.sent_completion(**{KEY: True}))
+
+    def test_the_raw_api_refuses_a_value_that_is_not_a_bool(self):
+        body = {"model": "basalt", "prompt": "hi", "max_tokens": 4, KEY: "yes"}
+        req = urllib.request.Request(self.base + "/v1/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as got:
+            urllib.request.urlopen(req, timeout=30)
+        self.assertEqual(got.exception.code, 400)
 
 
 class RequestLine(unittest.TestCase):

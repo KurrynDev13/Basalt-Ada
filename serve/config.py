@@ -187,16 +187,25 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
     if isinstance(value, list) and not isinstance(act, argparse._AppendAction):
         raise ValueError(f"{where}.{key}: one value, not a list")
     words: list[str] = []
-    for item in items:
-        if isinstance(item, bool) and getattr(act.type, "sampling_bool", False):
-            item = "on" if item else "off"          # a sampling switch: the file writes true/false, the parser reads on/off
-        if isinstance(item, bool) or not isinstance(item, (str, int, float)):
-            raise ValueError(f"{where}.{key}: expected a string or number, not {item!r}")
-        item = str(item)
+    for given in items:
+        word = sampling_bool_word(given) if getattr(act.type, "sampling_bool", False) else None
+        if word is None and (isinstance(given, bool) or not isinstance(given, (str, int, float))):
+            raise ValueError(f"{where}.{key}: expected a string or number, not {given!r}")
+        item = word if word is not None else str(given)
         if name in CONFIG_PATHS and item:
             item = str((here / os.path.expanduser(item)))
         words += [flag, item]
     return words
+
+
+def sampling_bool_word(given) -> str | None:
+    """The engine's word for a sampling switch's config value: a JSON `true`/`false`, or the `1`/`0` its schema allows
+    (JSON writes a whole number as 1.0 too); None for anything else, which the option's parser checks as a word."""
+    if given is True or given == 1:
+        return "on"
+    if given is False or given == 0:
+        return "off"
+    return None
 
 
 def config_name(key) -> str:
