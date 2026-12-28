@@ -564,8 +564,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                               conversation_budget(pack_, want, kv_, slots, draft, gran, req.kv_resident) +
                               slot_room(g, req.sessions, kv_, draft, req.kv_resident);
         uint64_t weights = card_weights(pack_, want, draft) + ablation_bytes;
-        // the streamed cells are page-locked host memory too: they come out of the mapped budget the weights are placed in
-        const uint64_t pinned = place_native(pack_, free, need, weight_budget(platform::available_memory(), req.resident_budget, remote),
+        // the streamed cells and the encoder's staged weights are page-locked host memory too: they come out of the mapped
+        // budget the weights are placed in
+        const uint64_t pinned = place_native(pack_, free, need, weight_budget(platform::available_memory(), req.resident_budget, host_pinned),
                                              weights, &mapped_);
         if (weights > free || need > free - weights)
             return fail("GGUF weights and context exceed available VRAM and mapped RAM budget; try --spec 0 or a smaller quant");
@@ -1027,11 +1028,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                               : kSessionOwn + conv_bytes(g, res, kv, drafter, rows);
     uint64_t need = shared + c.reserve + conv;
     const uint64_t remote = kv_remote_bytes(g, want, kv, (int) n_sess, req.kv_resident);   // --kv-resident's streamed cells
+    const uint64_t encoder = vision_host_bytes(pack, req.vision);   // --vision stages the encoder's weights in page-locked RAM
     if (g.native)
         p.host.pinned = place_native(pack, c.free, need + slot_room(g, req.sessions, kv, drafter, req.kv_resident),
-                                     weight_budget(ask.host_available, req.resident_budget, remote), c.weights, nullptr);
+                                     weight_budget(ask.host_available, req.resident_budget, remote + encoder), c.weights, nullptr);
     p.host.pinned += remote;
-    p.host.pinned += vision_host_bytes(pack, req.vision);   // --vision stages the encoder's weights in page-locked RAM
+    p.host.pinned += encoder;
     if (g.hierarchical) p.host.pinned += 2ull * want * std::count(g.swa.begin(), g.swa.end(), false) * zha::row_bytes(false, g.n_kv);
     c.workspace = shared;
     c.kv_full = conv;
@@ -1066,8 +1068,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     // the streamed cells (--kv-resident), the encoder's staged weights and the mapped weights are page-locked host
     // memory: they must fit the host's RAM past --ram-reserve-mib. An unknown reading is not treated as exhaustion.
-    const bool host_known = ask.host_known || ask.host_available != 0;
-    const uint64_t host_room = host_budget(ask.host_available, platform::ram_reserve());
+    const bool host_known = ask.host_known || ask.host_available != 0 || ask.host_pinnable != 0;
+    const uint64_t host_room = host_budget(ask, platform::ram_reserve());
     if (p.why.empty() && host_known && p.host.pinned > host_room)
         p.why = "museglimmer: the page-locked host memory (" + std::to_string(p.host.pinned >> 20) +
                 " MiB, the streamed KV cells and the mapped weights) is past the " + std::to_string(host_room >> 20) +

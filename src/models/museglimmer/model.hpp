@@ -11,6 +11,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
@@ -240,8 +241,17 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 /// The page-locked (device-mapped) host memory the global layers' cells from `resident_cells` on take for `sessions` slots:
 /// what the start asks for beside the card's, and what a session's own block of it holds.
 uint64_t kv_remote_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, int64_t kv_resident);
-/// A dry run's host budget: the available bytes less the RAM the start keeps free (--ram-reserve-mib), saturating at 0.
-inline uint64_t host_budget(uint64_t available, uint64_t reserve) { return available > reserve ? available - reserve : 0; }
+/// A dry run's host budget for page-locked host memory: what the start's RAM policy allows past --ram-reserve-mib
+/// (platform::ram_usable): the host's page-locked room less the full reserve, against the cgroup chain's room less at
+/// most 2 GiB of reserve (only the leaf keeps the smaller cushion). An ask carrying only `host_available` (planner tests)
+/// is that room, cgroup caps aside.
+inline uint64_t host_budget(const model::MemoryAsk& ask, uint64_t reserve) {
+    const uint64_t host = ask.host_pinnable ? ask.host_pinnable : ask.host_available;
+    platform::HostMemory m;
+    m.host_available = m.host_pinnable = m.available = m.pinnable = host;
+    m.cgroup_available = m.cgroup_limit = ask.host_cgroup_available;
+    return platform::ram_usable(m, reserve, true);
+}
 /// The cells of each global layer a session keeps on the card under --kv-resident `kv_resident`: that many, the rest of the
 /// context in page-locked host memory (0, or a context of `kv_resident` cells or fewer: every cell on the card).
 inline int64_t resident_cells(int64_t context, int64_t kv_resident) {

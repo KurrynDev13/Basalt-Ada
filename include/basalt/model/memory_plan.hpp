@@ -66,6 +66,11 @@ struct MemoryAsk {
     std::vector<CardRoom> cards;
     uint64_t host_available = 0;   ///< RAM available now (platform::available_memory)
     bool host_known = false;       ///< host_available is a reading: 0 there is exhaustion, not an unknown reading
+    /// The host reading's parts for the start's RAM budget (platform::ram_usable): the page-locked room the host and its
+    /// cgroup ancestors leave (HostMemory::shared_room(true)), and the tightest cgroup room along the chain. 0 and ~0 when
+    /// only host_available was given (planner tests): then it is the host room alone.
+    uint64_t host_pinnable = 0;
+    uint64_t host_cgroup_available = ~uint64_t{0};
     std::string kv;
     int64_t context = 0;
     /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).

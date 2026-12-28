@@ -218,8 +218,8 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     }
     // the streamed cells (--kv-resident), the encoder's weights and the mapped weights are page-locked host memory: they
     // must fit the host's RAM past --ram-reserve-mib. An unknown reading is not treated as exhaustion.
-    const bool host_known = ask.host_known || ask.host_available != 0;
-    const uint64_t host_room = host_budget(ask.host_available, platform::ram_reserve());
+    const bool host_known = ask.host_known || ask.host_available != 0 || ask.host_pinnable != 0;
+    const uint64_t host_room = host_budget(ask, platform::ram_reserve());
     if (p.why.empty() && host_known && p.host.pinned > host_room)
         p.why = "museglimmer: the page-locked host memory (" + std::to_string(p.host.pinned >> 20) +
                 " MiB, the streamed KV cells) is past the " + std::to_string(host_room >> 20) +
