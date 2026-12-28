@@ -21,6 +21,7 @@ OWN_FORMS = {
     "gpu": {"anyOf": [SCALAR, {"type": "array", "items": {"type": "number"}}]},
     "gpu-share": {"anyOf": [SCALAR, {"type": "array", "items": {"type": "number"}}]},
     "kv-pool": {"anyOf": [{"const": True}, {"type": ["string", "integer"]}]},
+    "experimental-speed-projection": {"anyOf": [{"type": "boolean"}, {"enum": ["on", "off", 0, 1]}]},
 }
 
 

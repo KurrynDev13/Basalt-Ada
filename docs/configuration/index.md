@@ -105,6 +105,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `temperature`, `top-p`, `top-k`, `min-p`, `presence-penalty`, `frequency-penalty`, `repetition-penalty`, `penalty-last-n`, `seed` | entry or engine | number (`top-k`, `penalty-last-n`, `seed`: integer) | the model file's `sampling`, else the engine's | Default for a request that leaves the field out. See [sampling](sampling.md). |
 | `tfs`, `typical`, `top-a`, `xtc-threshold`, `xtc-probability`, `dynatemp-min`, `dynatemp-max`, `dynatemp-exponent`, `smoothing-factor`, `smoothing-curve` | server | number | the model file's `sampling`, else off | Default for a request that leaves the field out; needs `more-samplers` `on` when it switches the sampler on. Ranges: [sampling](sampling.md). |
 | `thinking-temperature` | server | number >= 0 | the model file's `sampling`, else off | Default `thinking_temperature` for a request that leaves it out: the thinking block's temperature; `temperature` applies after `</think>`. See [sampling](sampling.md). |
+| `experimental-speed-projection` | entry or engine | `on`, `off` (a config `true`/`false` too) | on (the engine's) | Flash-Next only. Default `experimental_speed_projection` for a request that leaves it out: `off` runs the stock model until a request asks for the vector. Needs `control-vector` — a refusal bank (`ablate`) has no request switch. [control vectors](#control-vectors) |
 | `reasoning-effort` | entry or engine | `none`, `low`, `medium`, `high`, `xhigh` or `max` | unset (the template's default) | Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md). |
 | `reasoning-budget-tokens` | entry or engine | integer | `0` | Thinking budget for requests that name none. A request's own value wins. |
 | `reasoning-wrap-up` | entry or engine | `model` or `bare` | `model` | At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking). |
@@ -302,6 +303,8 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 A GGUF control vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
 its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
 A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+`experimental-speed-projection` on the model says what a request that leaves the field out gets: `off` starts the engine
+switched off, so it serves its stock self until a request asks for the vector.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |

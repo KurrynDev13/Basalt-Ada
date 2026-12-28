@@ -20,29 +20,16 @@ ROOT = Path(__file__).resolve().parents[2]
 KEY = "experimental_speed_projection"
 
 
-class RequestLine(unittest.TestCase):
-    def test_off_asks_for_the_stock_model(self):
-        self.assertEqual(ProcessEngine.projection_key({KEY: False}), " cvec=0")
+class Served(unittest.TestCase):
+    """One chat request through the server; `defaults` are the server's sampling defaults (its model entry's)."""
 
-    def test_on_and_absent_leave_the_vector_on(self):
-        self.assertEqual(ProcessEngine.projection_key({KEY: True}), " cvec=1")
-        self.assertEqual(ProcessEngine.projection_key({}), "")
+    defaults: dict = {}
 
-    def test_only_a_bool_switches(self):
-        for value in (None, 0, 1, "false", "true", [], {}):
-            self.assertEqual(ProcessEngine.projection_key({KEY: value}), "", value)
-
-    def test_it_travels_with_the_other_sampling_keys(self):
-        self.assertEqual(ProcessEngine.sampling_keys({KEY: False, "temperature": 0.0}), " cvec=0")
-        self.assertEqual(ProcessEngine.sampling_keys({KEY: True, "top_p": 0.5}), " top_p=0.5 cvec=1")
-        self.assertEqual(ProcessEngine.sampling_keys({"temperature": 0.5}), " temperature=0.5")
-
-
-class Http(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = MockEngine(tok, "ok", max_context=4096)
-        self.httpd = serve(Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")), port=0)
+        self.httpd = serve(Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
+                                   sampling_defaults=dict(self.defaults)), port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
     def tearDown(self):
@@ -59,6 +46,8 @@ class Http(unittest.TestCase):
             self.assertEqual(r.status, 200)
         return ProcessEngine.sampling_keys(self.engine.requests[0][1])
 
+
+class Http(Served):
     def test_false_reaches_the_engine_as_cvec_0(self):
         self.assertIn(" cvec=0", self.sent(**{KEY: False}))
         self.assertIn(" cvec=1", self.sent(**{KEY: True}))
@@ -67,6 +56,37 @@ class Http(unittest.TestCase):
         for extra in ({}, {KEY: None}):
             with self.subTest(extra=extra):
                 self.assertNotIn("cvec=", self.sent(**extra))
+
+
+class StartsOff(Served):
+    """`experimental-speed-projection: off` on the model entry: the default the server sends for a request
+    that leaves the key out, and a request can still ask for the vector."""
+
+    defaults = {KEY: False}
+
+    def test_the_default_sends_cvec_0(self):
+        self.assertIn(" cvec=0", self.sent())
+
+    def test_the_request_still_asks_for_the_vector(self):
+        self.assertIn(" cvec=1", self.sent(**{KEY: True}))
+
+
+class RequestLine(unittest.TestCase):
+    def test_off_asks_for_the_stock_model(self):
+        self.assertEqual(ProcessEngine.projection_key({KEY: False}), " cvec=0")
+
+    def test_on_and_absent_leave_the_vector_on(self):
+        self.assertEqual(ProcessEngine.projection_key({KEY: True}), " cvec=1")
+        self.assertEqual(ProcessEngine.projection_key({}), "")
+
+    def test_only_a_bool_switches(self):
+        for value in (None, 0, 1, "false", "true", [], {}):
+            self.assertEqual(ProcessEngine.projection_key({KEY: value}), "", value)
+
+    def test_it_travels_with_the_other_sampling_keys(self):
+        self.assertEqual(ProcessEngine.sampling_keys({KEY: False, "temperature": 0.0}), " cvec=0")
+        self.assertEqual(ProcessEngine.sampling_keys({KEY: True, "top_p": 0.5}), " top_p=0.5 cvec=1")
+        self.assertEqual(ProcessEngine.sampling_keys({"temperature": 0.5}), " temperature=0.5")
 
 
 if __name__ == "__main__":

@@ -576,6 +576,20 @@ class SamplingOptions(unittest.TestCase):
     def test_under_engine_in_the_config_applies_to_every_model(self):
         self.assertEqual(parse([], {"engine": {"temperature": 0.5}})[0].temperature, 0.5)
 
+    def test_the_control_vector_starts_on_or_off(self):
+        self.assertEqual(parse(["--experimental-speed-projection", "off"])[0].sampling_launch,
+                         {"experimental_speed_projection": False})
+        # the engine's words on the command line, and the config file's own: the entry's model setting, or true/false
+        self.assertIs(parse([], {"engine": {"experimental-speed-projection": "on"}})[0].experimental_speed_projection, True)
+        # v2() sends an entry-scope key from "server" into the model entry, so this is the entry's own setting
+        self.assertIs(parse([], {"server": {"experimental-speed-projection": False}})[0].experimental_speed_projection, False)
+        for given, want in (("off", False), ("on", True), (False, False), (True, True), (0, False), (1, True)):
+            self.assertIs(parse([], {"engine": {"experimental-speed-projection": given}})[0]
+                          .experimental_speed_projection, want, given)
+        for bad in ("maybe", "2", ""):
+            with self.assertRaises(SystemExit, msg=bad):
+                parse(["--experimental-speed-projection", bad])
+
     def test_bad_values(self):
         for flag, bad in (("--temperature", "-1"), ("--temperature", "hot"), ("--temperature", "nan"),
                           ("--top-p", "0"), ("--top-p", "1.5"), ("--min-p", "2"), ("--top-k", "-2"),
@@ -773,6 +787,8 @@ class EveryOption(unittest.TestCase):
         if act.type is float or act.type is cost_rate:   # --cost-*: a price per million tokens
             return 0.25
         if act.dest in SAMPLING_KEYS:                      # the model file's checks apply
+            if SAMPLING_KEYS[act.dest][0] is bool:         # on/off: a word, not a number
+                return "off"
             return 0.5 if SAMPLING_KEYS[act.dest][0] is float else 7
         # a path the config file resolves against its own directory: absolute in this platform's own form, so the
         # resolution leaves it as it is

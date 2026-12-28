@@ -188,6 +188,8 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
         raise ValueError(f"{where}.{key}: one value, not a list")
     words: list[str] = []
     for item in items:
+        if isinstance(item, bool) and getattr(act.type, "sampling_bool", False):
+            item = "on" if item else "off"          # a sampling switch: the file writes true/false, the parser reads on/off
         if isinstance(item, bool) or not isinstance(item, (str, int, float)):
             raise ValueError(f"{where}.{key}: expected a string or number, not {item!r}")
         item = str(item)
@@ -584,6 +586,10 @@ SAMPLING_KEYS = {
     "penalty_last_n": (int, lambda v: _whole(v) and 0 <= v <= PENALTY_WINDOW_MAX,
                        f"an integer 0..{PENALTY_WINDOW_MAX} (the engine's penalty window)"),
     "seed": (int, lambda v: _whole(v) and -2 ** 63 <= v < 2 ** 64, "an integer"),
+    # the control vector the engine loaded (--control-vector*): the default for requests that leave it out,
+    # sent as the engine's `cvec=0|1`; off runs the stock model, bit for bit
+    "experimental_speed_projection": (bool, lambda v: isinstance(v, bool),
+                                      "true or false (`on` or `off` on the command line)"),
     # the horde/koboldcpp samplers (koboldcpp's semantics, on the engine's narrow path: top_k 1..64)
     "tfs": (float, lambda v: _num(v) and 0 <= v <= 1, "a number 0..1 (0 or 1 = off)"),
     "typical": (float, lambda v: _num(v) and 0 <= v <= 1, "a number 0..1 (0 or 1 = off)"),
@@ -676,11 +682,6 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not ok(value):
                 raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected {expected}")
             out[key] = convert(value)
-        elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected true or "
-                                 "false (the default for requests that leave it out, when the engine has the vector)")
-            out[key] = value
         else:
             print(f"[server] warning: sampling.{key} is not a known key, ignored", flush=True)
     return out
@@ -691,6 +692,11 @@ def sampling_option(key: str):
     convert, ok, expected = SAMPLING_KEYS[key]
 
     def parse(text: str):
+        if convert is bool:                       # on/off, true/false, 1/0: the engine flag's words
+            word = text.strip().lower()
+            if word not in ("on", "true", "1", "off", "false", "0"):
+                raise argparse.ArgumentTypeError(f"expected {expected}, not {text!r}")
+            return word in ("on", "true", "1")
         try:
             value = int(text) if convert is int else float(text)
         except ValueError:
@@ -698,6 +704,8 @@ def sampling_option(key: str):
         if not ok(value):
             raise argparse.ArgumentTypeError(f"expected {expected}, not {text!r}")
         return convert(value)
+    if convert is bool:
+        parse.sampling_bool = True                  # its config value may be true/false (option_words)
     return parse
 
 
