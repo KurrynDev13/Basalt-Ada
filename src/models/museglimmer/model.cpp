@@ -713,8 +713,9 @@ uint64_t mapped_budget(uint64_t available, uint64_t limit) {
 }  // namespace
 
 // Test hook: plan()'s placement arithmetic for `req` on a card with `free` bytes free and `host_available` bytes of RAM,
-// with no side effects, so a test can check whether the fixture it is about to start reaches a qualifying spill.
-NativePlacement place_native_for_test(const Pack& pack, const model::LoadRequest& req, uint64_t free, uint64_t host_available) {
+// with no side effects, so a test can check whether the fixture it is about to start reaches a qualifying spill and
+// whether the start fits the card at all.
+PlacementPreview placement_for_test(const Pack& pack, const model::LoadRequest& req, uint64_t free, uint64_t host_available) {
     const Geometry& g = pack.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     const bool draft = req.draft && g.draft.layers > 0;
@@ -723,8 +724,12 @@ NativePlacement place_native_for_test(const Pack& pack, const model::LoadRequest
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     PlaceFit f = native_fit(pack, want, kv_type_of(req.kv), slots, draft, req.vision, (uint64_t) reserve.mib * kMiB, gran);
-    return place_native(pack, free, f.need, mapped_budget(host_available, req.resident_budget), f.weights, nullptr,
-                        f.vision_extra, exact_slot(g, slots, draft));
+    uint64_t weights = f.weights;
+    PlacementPreview out;
+    out.plan = place_native(pack, free, f.need, mapped_budget(host_available, req.resident_budget), weights, nullptr,
+                            f.vision_extra, exact_slot(g, slots, draft));
+    out.fits = g.native && req.ablate_file.empty() && !(weights > free || f.need > free - weights);
+    return out;
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -1015,7 +1020,8 @@ uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, u
         const int l = layer_of(c.mat);
         if (l < 0) {
             uint64_t off = 0;
-            if (!fits_next(end, c, off)) break;   // the workspace is full: the rest stays mapped
+            // A matrix that does not fit leaves `end` where it was and the next, smaller one is still tried.
+            if (!fits_next(end, c, off)) continue;
             VisionCopy copy = c;
             copy.offset = off;
             end = off + copy.bytes;
@@ -1069,7 +1075,6 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         vision_copies_ = mapped_copies_;
         const uint64_t region = vis_.region_bytes();
         const int64_t stage_cells = kv_ != KvType::F16 ? ctx_ : 0;
-        const uint64_t cached = place_vision_copies(
         const uint64_t cached = place_vision_copies(
             vision_copies_, PromptPath::bytes(geo(), has_drafter(), pack_.has_stq, stage_cells, pack_.mx8), region, layers_,
             ffn_stage_total_ != 0);
@@ -1288,6 +1293,12 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                 if (c.mat == m) return c.host;
             return nullptr;
         };
+        // A mat is mapped-backing only: the vision workspace and the leftover cache repoint w at their device copies while
+        // mapped_copies_ still lists it, and such an FFN is resident already (not read per token over the bus).
+        const auto is_mapped = [&](const Mat* m) {
+            const void* h = host_of(m);
+            return h != nullptr && m->w == h;
+        };
         std::vector<StreamedFfn> stream;
         for (const int l : ffn_stream_layers_) {
             StreamedFfn f;
@@ -1306,7 +1317,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                 f.off[k] = off;
                 f.bytes[k] = t[k]->bytes;
                 f.host[k] = host_of(f.mat[k]);
-                if (!f.host[k]) mapped_all = false;
+                if (!is_mapped(f.mat[k])) mapped_all = false;
                 off += f.bytes[k];
             }
             if (!mapped_all) continue;
@@ -1334,6 +1345,29 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                                   (unsigned long long) (ffn_stage_total_ >> 20), ffn_stream_.size(), list.c_str(), n);
             } else {
                 cudaGetLastError();
+                // Release what the failed setup made: the staging buffer and the events and stream created so far, so
+                // the mapped-RAM fallback starts with the workspace exactly as it was.
+                for (cudaEvent_t& e : ffn_copy_done_) {
+                    if (e) cudaEventDestroy(e);
+                    e = nullptr;
+                }
+                for (cudaEvent_t& e : ffn_compute_done_) {
+                    if (e) cudaEventDestroy(e);
+                    e = nullptr;
+                }
+                for (cudaEvent_t& e : ffn_fork_) {
+                    if (e) cudaEventDestroy(e);
+                    e = nullptr;
+                }
+                if (ffn_copy_stream_) {
+                    cudaStreamDestroy(ffn_copy_stream_);
+                    ffn_copy_stream_ = nullptr;
+                }
+                if (stage) {
+                    cudaFree(stage);
+                    if (!dev_.empty() && dev_.back().second == stage) dev_.pop_back();
+                }
+                ffn_stage_total_ = 0;
                 basalt::log::warn("basalt museglimmer", "cannot set up the FFN staging buffer: streamed FFNs read mapped RAM");
             }
         }
