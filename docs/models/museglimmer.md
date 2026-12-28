@@ -53,52 +53,18 @@ against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-pa
 ### Ternary packs (Loyal Puli 1.5)
 
 `tools/convert/convert.py --checkpoint LOYAL_PULI_DIR` builds a pack from LoyalAI/Loyal-Puli-1.5-30B, a
-`glimmer-ternary-v1` release of Muse Glimmer 1.5 30B whose text projections are ternary: 6.98 GB total, no vision tower
-and no drafter. All six projection matrices of every layer (query, attention gate, output, the three MLP projections) stay
-ternary as ggml type 144 (`TQ1_G`: 256 values in 58 bytes, 1.81 bpw — base-3 trits five to a byte in TQ1_0's digit order,
-a 2-bit gain index per 16 weights from {0.62, 0.86, 1.12, 1.48} and an 8-bit log scale per 128 weights,
-`2^((s - 128) / 24)`). Each ternary matrix is stored as
-`diag(out_scale) · M · H512 · diag(in_scale)`: the graph scales the activation by the release's per-input-channel factor
-(`<name>.in_scale`), rotates it by the normalized 512-point Sylvester-Hadamard transform, multiplies the blocks and
-scales the rows by the release's per-row factor (`<name>.out_scale`). The key and value projections are Q8_0, and the
-embedding and output head Q4_0, their rotation and per-input-channel factor baked into the weights at conversion (so
-the graph runs them plain: no rotation, no scale). The release is text only: no `v.*`
-tower of its own, so a tower needs `--vision-from FILE` (a Muse Glimmer 1.5 clip mmproj GGUF). The pack is `native_gguf`,
-so it starts at `--spec 0` even with `--drafter DIR`: an explicit `--spec N` turns drafting on.
+`glimmer-ternary-v1` release of Muse Glimmer 1.5 30B whose text projections are ternary (6.98 GB total, no vision tower
+and no drafter). All six projection matrices of every layer stay ternary as ggml type 144 (`TQ1_G`), stored in a rotated
+basis with per-input-channel and per-row scales; the key/value projections are Q8_0 and the embedding and head Q4_0 with
+their rotation baked in. `--vision-from FILE` adds the vision tower from a clip mmproj GGUF, and `--drafter DIR` adds
+the matching DFlash 2 drafter; the pack is `native_gguf`, so it starts at `--spec 0` even with the drafter: an explicit
+`--spec N` turns drafting on.
 
 ```sh
 bin/basalt serve Loyal-Puli-1.5-30B.basalt --kv nvfp4 --max-context 450000 --vram-reserve-mib 128
 ```
 
-The pack's `museglimmer.context_length` is the config's `max_position_embeddings` (1,048,576); the author tested 131,072.
-At 6.88 GiB of weights it leaves room for the nvfp4 KV pool to 450K on a 12 GB card.
-
-On one 12 GB RTX 4070 (sm_89, 200 W), `--kv nvfp4 --vram-reserve-mib 128 --ram-reserve-mib 0`, a 167-token prompt and
-128 greedy tokens at `--spec 0`: prefill 166 tokens in 0.87 s and decode 3.6 s (35 tok/s) at a 131K context. A decode
-token reads 6.42 GB of weights: the 312 ternary matrices (5.66 GB, 5.97 GB a token counting the 52 reads) through the
-TQ1_G mat-vec, and the Q4_0 head (721 MiB) through the plain Q4_0 mat-vec. The TQ1_G mat-vec is 25.2 ms of the step
-(229 GB/s against the card's 478 GB/s read floor), the Q4_0 head 1.6 ms (475 GB/s, the card's bandwidth: Q4_0 decodes
-cheaply), the 312 rotations 0.56 ms, the q8_1 quantize 0.27 ms and the row scales 0.26 ms (`museglimmer_tq1g_bench`, whose
-head is the converter's Q4_0 one). On cards with the int8 tensor cores (compute capability 8.x) the prompt products run
-W8A8 instead, and that 167-token prompt measured 0.87 s -> 0.26 s (197 -> 647 tok/s) with decode and the greedy tokens
-unchanged; the same run over 120 paired conversations moved KLD -0.00003 ± 0.00007 and top-1 agreement +0.05 ± 0.02
-points.
-
-`--drafter DIR` adds the matching DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant): its NVFP4
-projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector BF16, 1.74 GiB. On a 239-token prompt,
-400 tokens and 131K/32K context, 400 tokens decoded at 35.6 tok/s with `--spec 0`, 48.0 tok/s at `--spec 8`
-(acc 30%, dl 3.1), 42.5 at 4, 38.1 at 12 and 34.1 at 16; the sampled output is the same at every width and the greedy
-128 tokens at `--spec 8` are the ones `--spec 0` writes.
-
-`--vision-from FILE` (with `--vision-quant mxfp8|i8|bf16`, `mxfp8` by default on this route) adds the Muse Glimmer 1.5
-vision tower from a clip mmproj GGUF (`clip.vision.projector_type muse-glimmer-1.5`): 50 layers of a 1,536-wide ViT (16 heads
-of 96, 8,960-wide MLP, 14-pixel patches merged 2 × 2 over two frames, a 32 × 32 position table), its 4,096-wide adapter
-and the projection to 6,656. `mxfp8` stores the attention projections and `ffn_down` as MXFP8 (type 46: an E8M0 scale per
-32 values, E4M3 codes), `ffn_up` as the release's NVFP4_PLANES (type 45) with its tensor scale, and the small tensors
-BF16: 1.61 GiB, staged in page-locked RAM and read over the bus while an image is encoded. `i8` stores every layer matrix as
-int8 rows with one FP32 scale a row (type 47): 1.86 GiB. `bf16` stores every tower matrix as BF16 (3.58 GiB) and is the pack
-the parity tool holds the other towers' rows against. The projector's interleaved rotary pairs are put back in the
-release's order for the query and key rows of `attn_qkv` (the value half of its bias stays as stored).
+Details (format, kernel path, drafter and vision options): [ternary packs](museglimmer-ternary.md).
 
 ## Architecture
 
@@ -142,16 +108,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
   accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
   Below `sm_120`, which lacks that instruction, they run on FP16 activations with FP16 sums per 128 inputs.
-- **Ternary packs (`TQ1_G`, type 144):** decode runs the blocks on q8_1 activations through the decode-once Split: a
-  pass decodes its ternary block once and applies it to every column it takes (8, 16 or 32), and a warp
-  holds two or three rows so one activation read serves them all (one column and under 1,024 rows take the plain multi
-  kernels). A column's bits do not depend on the pass width or the row group. The rotation and the two scales are three
-  kernels beside the product: `tq1g_rot` (bf16 or fp32 rows, 512-point Sylvester-Hadamard in shared memory, one block a
-  row block), `quantize_q8_1_rows`, then the product, then `tq1g_row_scale`. Prompt products run W8A8 on the int8 tensor
-  cores where the card has them (compute capability 8.x, widths multiples of 128): `tq1g_to_i8` decodes a chunk's ternary
-  matrix to int8 rows (each row's scale is its largest magnitude / 127 with `out_scale` folded in, so no `tq1g_row_scale`
-  pass follows, and a trit's code is its factor's rounded code times -1, 0 or +1) and the rotated activation is rounded to
-  int8 rows for one int8 GEMM.
+- **Ternary packs (`TQ1_G`, type 144):** the decode-once Split on q8_1 activations, the rotation and row-scale kernels
+  beside the product, and the int8 W8A8 prompt path are described in [ternary packs](museglimmer-ternary.md#arithmetic).
 
 ## Memory
 
@@ -192,13 +150,13 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
-pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly), except a native GGUF pack (the ternary pack
-above), which starts at `--spec 0` even with the drafter: `--spec N` turns drafting on. A window checks the drafts against
-the target, so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy
-request at `--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies
-stay within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
-another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
-grammars keep the regular window.
+pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly), except a native GGUF pack
+([the ternary pack](museglimmer-ternary.md#drafter)), which starts at `--spec 0` even with the drafter: `--spec N` turns
+drafting on. A window checks the drafts against the target, so greedy output is the target's token for token. On one card
+with one slot and the NVFP4 pack, a greedy request at `--spec 16` can check up to 32 rows of repeated text or up to 64 rows
+of a series in one pass. These copies stay within the KV pages a regular 16-row block would need. When a whole series
+window matches and the series fills another window, the engine skips the intervening DFlash pass. The target checks every
+proposal. Sampling and grammars keep the regular window.
 
 ## Images and video
 
