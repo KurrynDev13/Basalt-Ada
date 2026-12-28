@@ -29,7 +29,8 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
-inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
+constexpr int kChunkWide = 4096;   // a prompt chunk on a card with room for it (Geometry::chunk)
+inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : g.chunk; }
 
 /// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
 /// The neural block and the attention scratch keep their own widths.
@@ -231,7 +232,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
                       bool mx8 = false, int rows = kRows);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + g.chunk + 95) / 96 * 96; }
 /// A session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's bytes a position:
 /// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions,
 /// ring_cells). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.

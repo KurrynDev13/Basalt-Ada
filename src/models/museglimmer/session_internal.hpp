@@ -182,7 +182,7 @@ public:
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
-    // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
+    // row at `pos` or later reads; the ring holds them while the session has not run more than a prompt chunk past `pos`.
     // session_state.cpp
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
@@ -203,10 +203,10 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
+    int prefill_window_rows() const override { return m_.cut().split() ? 0 : g_.chunk; }
     int prefill_beside_rows() const override { return 1; }
-    // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
-    int64_t checkpoint_lag_rows() const override { return kChunk; }
+    // the rings hold a checkpoint's cells while the session runs no more than a prompt chunk past it (running_state)
+    int64_t checkpoint_lag_rows() const override { return g_.chunk; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 

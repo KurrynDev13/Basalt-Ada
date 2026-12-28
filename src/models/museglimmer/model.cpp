@@ -499,6 +499,24 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!load_ablation_file(req.ablate_file, g.n_layers, g.n_embd, ablation, err)) return fail(err);
         ablation_bytes = (uint64_t) (ablation.attn_active + ablation.mlp_active) * (uint64_t) E * sizeof(float);
     }
+    // [chunk] 4,096-row prompt chunks read 3.5-4 % sooner and hold ~0.5 GiB more: only where every weight is on the card
+    // and that still fits (a native GGUF pack reads in 256 rows and only pays the memory)
+    if (!g.native && !g.hierarchical && !cut_.split() && req.kv_floor == 0) {   // a --kv-pool floor is priced from what one conversation leaves
+        const bool draft = req.draft && g.draft.layers > 0;
+        size_t free = 0, total = 0;
+        core::gpu_mem_info(&free, &total);
+        const auto reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                                           models::kMuseglimmerReserve.mib, 0);
+        const int slots = std::max(req.sessions, 1);
+        const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+        pack_.geo.chunk = kChunkWide;
+        const uint64_t all = card_weights(pack_, want, draft) + ablation_bytes +
+                             shared_bytes(g, want, kv_, slots, draft, pack_.has_stq, pack_.mx8, verify_rows()) +
+                             (uint64_t) reserve.mib * kMiB + vision_room(pack_, req.vision, draft) +
+                             conversation_budget(pack_, want, kv_, slots, draft, gran) + slot_room(g, req.sessions, kv_, draft);
+        if (all > free) pack_.geo.chunk = kChunk;
+        basalt::log::info("basalt museglimmer", "prompt chunks of %d rows", g.chunk);
+    }
     if (g.native) {
         const bool draft = req.draft && g.draft.layers > 0;
         size_t free = 0, total = 0;

@@ -22,6 +22,7 @@ struct DraftGeometry {
 };
 
 struct Geometry {
+    int chunk = 2048;   ///< the rows of a prompt chunk: kChunk, or kChunkWide, chosen at load (MuseGlimmerModel::plan)
     bool native = false;   // native GGUF blocks with folded norms and separate attention projections
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;

@@ -5,7 +5,7 @@
 
 namespace basalt::models::museglimmer {
 
-// A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
+// A prompt read in pieces of the canonical grid (each ends at the next multiple of prompt_chunk of the absolute position): a
 // piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
 // so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
 // (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)

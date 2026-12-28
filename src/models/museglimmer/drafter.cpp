@@ -93,8 +93,12 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     };
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
     Ops ops{*this, w, kd, st};
+    // A chunk may hold more rows than the ring has cells: two of them would write one cell in one launch, in no order.
+    const int64_t skip = std::max<int64_t>(0, rows - ds.cells);
+    rows -= (int) skip;
+    pos0 += skip;
     upload_positions(cpos_h_, cpos_, rows, pos0, st);
-    wg::norm_pack(dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
+    wg::norm_pack(dacc_ + skip * g.n_embd, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
                                   ds.dv.data(), pos0, ds.cells, st);
     note_commit(ds, pos0, rows);

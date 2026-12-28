@@ -1,4 +1,4 @@
-// src/models/museglimmer/kernels/stq_prompt.cu - dense STQ-Trellis (PAIR1) prompt path for Muse Glimmer (M = 1..kChunk):
+// src/models/museglimmer/kernels/stq_prompt.cu - dense STQ-Trellis (PAIR1) prompt path for Muse Glimmer (M = 1..prompt_chunk):
 //   - Default prompt mode Mxfp8All: block-scaled MXFP8 (mxf8f6f4) for both Attention and MLP;
 //     Fp16Block (FP16 sums per 128 inputs, folded into FP32) is the default below sm_120; Hybrid (FP16 Attention
 //     + MXFP8 MLP) and Fp16 (FP16->FP32 reference) are retained for parity tests.
