@@ -202,6 +202,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     }
     sk.fixed = {(uint64_t) n * pool_fixed_bytes(g, ask.req.draft && g.draft.layers > 0)};
     p.host.pinned += kv_remote_bytes(g, want, kv, n, ask.req.kv_resident);   // --kv-resident's streamed cells
+    p.host.pinned += vision_host_bytes(pack, ask.req.vision);   // --vision stages the encoder's weights in page-locked RAM
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
         return;
@@ -215,10 +216,13 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
     }
-    // the streamed cells (--kv-resident) are page-locked host memory: they must fit the host's
-    if (p.why.empty() && ask.host_available && p.host.pinned > ask.host_available)
+    // the streamed cells (--kv-resident), the encoder's weights and the mapped weights are page-locked host memory: they
+    // must fit the host's RAM past --ram-reserve-mib. An unknown reading is not treated as exhaustion.
+    const bool host_known = ask.host_known || ask.host_available != 0;
+    const uint64_t host_room = host_budget(ask.host_available, platform::ram_reserve());
+    if (p.why.empty() && host_known && p.host.pinned > host_room)
         p.why = "museglimmer: the page-locked host memory (" + std::to_string(p.host.pinned >> 20) +
-                " MiB, the streamed KV cells) is past the " + std::to_string(ask.host_available >> 20) +
+                " MiB, the streamed KV cells) is past the " + std::to_string(host_room >> 20) +
                 " MiB of host RAM available; raise --kv-resident or lower --max-context";
     p.host.available = ask.host_available;
 }

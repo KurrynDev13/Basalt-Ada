@@ -65,6 +65,7 @@ struct MemoryAsk {
     const core::ModelFile* file = nullptr;
     std::vector<CardRoom> cards;
     uint64_t host_available = 0;   ///< RAM available now (platform::available_memory)
+    bool host_known = false;       ///< host_available is a reading: 0 there is exhaustion, not an unknown reading
     std::string kv;
     int64_t context = 0;
     /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).

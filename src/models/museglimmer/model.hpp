@@ -221,6 +221,9 @@ inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int r
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
 uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0);
+/// [vision] The page-locked host bytes the image encoder's weights take when staged (0 without --vision or with a pack
+/// without the tower).
+uint64_t vision_host_bytes(const Pack& pack, bool vision);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
@@ -237,6 +240,8 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 /// The page-locked (device-mapped) host memory the global layers' cells from `resident_cells` on take for `sessions` slots:
 /// what the start asks for beside the card's, and what a session's own block of it holds.
 uint64_t kv_remote_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, int64_t kv_resident);
+/// A dry run's host budget: the available bytes less the RAM the start keeps free (--ram-reserve-mib), saturating at 0.
+inline uint64_t host_budget(uint64_t available, uint64_t reserve) { return available > reserve ? available - reserve : 0; }
 /// The cells of each global layer a session keeps on the card under --kv-resident `kv_resident`: that many, the rest of the
 /// context in page-locked host memory (0, or a context of `kv_resident` cells or fewer: every cell on the card).
 inline int64_t resident_cells(int64_t context, int64_t kv_resident) {

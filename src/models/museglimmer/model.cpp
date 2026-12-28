@@ -527,15 +527,23 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (g.hierarchical && res < want)   // --kv zha keeps the global layers' histories itself; --kv-resident is not for it
         return fail("--kv zha cannot be streamed with --kv-resident");
     // --kv-resident: the streamed cells are one page-locked host block a session, made when the session starts; the
-    // total for the requested slots must fit the host's RAM budget before any weight is placed or a session made.
-    // Without streaming (0, or a context of that many cells or fewer) remote is 0 and nothing here runs.
+    // total for the requested slots, and the image encoder's staged weights with --vision, must fit the host's RAM
+    // budget before any weight is placed or a session made. Without streaming (0, or a context of that many cells or
+    // fewer) remote is 0, and without --vision encoder is 0: neither checks anything here.
     const uint64_t remote = kv_remote_bytes(g, want, kv_, std::max(req.sessions, 1), req.kv_resident);
-    if (remote) {
+    const uint64_t encoder = vision_host_bytes(pack_, req.vision);
+    const uint64_t host_pinned = remote + encoder;
+    if (host_pinned) {
         bool known = false;
         const uint64_t budget = platform::ram_budget(&known);
-        if (known && remote > budget)
-            return fail("the streamed KV cells need " + std::to_string(remote >> 20) + " MiB of page-locked host memory, past the " +
-                        std::to_string(budget >> 20) + " MiB of host RAM available; raise --kv-resident or lower --max-context");
+        if (known && host_pinned > budget) {
+            std::string what;
+            if (remote) what = std::to_string(remote >> 20) + " MiB of streamed KV cells";
+            if (encoder) what += std::string(what.empty() ? "" : " and ") + std::to_string(encoder >> 20) + " MiB of the image encoder's weights";
+            return fail("the page-locked host memory (" + what + ") is past the " + std::to_string(budget >> 20) +
+                        " MiB of host RAM available; " + (remote ? "raise --kv-resident, " : "") + (encoder ? "drop --vision, " : "") +
+                        "or lower --max-context");
+        }
     }
     AblationBank ablation;
     uint64_t ablation_bytes = 0;
@@ -944,6 +952,15 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
     return region > lent ? region - lent : 0;
 }
 
+uint64_t vision_host_bytes(const Pack& pack, bool vision) {
+    if (!vision) return 0;
+    vision::Geometry vg;
+    std::string err;
+    const core::Json* kv = pack.file.meta().get("gguf_kv");
+    if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
+    return vision::host_bytes(vg);
+}
+
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     const bool split = req.gpus.mode == program::GpuMode::Split && ask.cards.size() > 1;
@@ -1014,6 +1031,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned = place_native(pack, c.free, need + slot_room(g, req.sessions, kv, drafter, req.kv_resident),
                                      weight_budget(ask.host_available, req.resident_budget, remote), c.weights, nullptr);
     p.host.pinned += remote;
+    p.host.pinned += vision_host_bytes(pack, req.vision);   // --vision stages the encoder's weights in page-locked RAM
     if (g.hierarchical) p.host.pinned += 2ull * want * std::count(g.swa.begin(), g.swa.end(), false) * zha::row_bytes(false, g.n_kv);
     c.workspace = shared;
     c.kv_full = conv;
@@ -1046,10 +1064,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.why = model::plan_kv_floor(req.kv_floor, {{shape, budget, budget, (uint64_t) shape.plan.slots * kSessionGraphs, 0}}, laid);
         }
     }
-    // the streamed cells (--kv-resident) and the mapped weights are page-locked host memory: they must fit the host's
-    if (p.why.empty() && ask.host_available && p.host.pinned > ask.host_available)
+    // the streamed cells (--kv-resident), the encoder's staged weights and the mapped weights are page-locked host
+    // memory: they must fit the host's RAM past --ram-reserve-mib. An unknown reading is not treated as exhaustion.
+    const bool host_known = ask.host_known || ask.host_available != 0;
+    const uint64_t host_room = host_budget(ask.host_available, platform::ram_reserve());
+    if (p.why.empty() && host_known && p.host.pinned > host_room)
         p.why = "museglimmer: the page-locked host memory (" + std::to_string(p.host.pinned >> 20) +
-                " MiB, the streamed KV cells and the mapped weights) is past the " + std::to_string(ask.host_available >> 20) +
+                " MiB, the streamed KV cells and the mapped weights) is past the " + std::to_string(host_room >> 20) +
                 " MiB of host RAM available; raise --kv-resident or lower --max-context";
     p.cards.push_back(c);
     p.host.available = ask.host_available;

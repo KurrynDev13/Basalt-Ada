@@ -258,6 +258,13 @@ uint64_t region_bytes(const Geometry& g, int cells) {
     return m.carve(nullptr, cells > 0 ? 4 * cells : g.max_patches()).bytes;
 }
 
+uint64_t host_bytes(const Geometry& g) {
+    ImageEncoder::Impl m;
+    m.g = g;
+    lay_out(m);
+    return m.g_bytes + (uint64_t) g.layers * m.ls.bytes;
+}
+
 static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
                          const std::vector<Want>& globals, std::string& err) {
     const Geometry& g = m->g;
