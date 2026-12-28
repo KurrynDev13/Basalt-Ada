@@ -73,6 +73,7 @@
     X(1, cublasLtMatmulDescSetAttribute,                                                                                  \
       (cublasLtMatmulDesc_t matmulDesc, cublasLtMatmulDescAttributes_t attr, const void* buf, size_t sizeInBytes),        \
       (matmulDesc, attr, buf, sizeInBytes))                                                                               \
+    X(1, cublasLtMatmulDescDestroy, (cublasLtMatmulDesc_t matmulDesc), (matmulDesc))                                     \
     X(1, cublasLtMatmulPreferenceCreate, (cublasLtMatmulPreference_t * pref), (pref))                                     \
     X(1, cublasLtMatmulPreferenceDestroy, (cublasLtMatmulPreference_t pref), (pref))                                      \
     X(1, cublasLtMatmulPreferenceSetAttribute,                                                                            \

@@ -96,6 +96,27 @@ public:
             basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;
         }
+        if (o.kv_pager != "off") {
+            if (o.gpus.mode == program::GpuMode::Split && o.gpus.cards.size() > 1) {
+                basalt::log::error("basalt museglimmer", "--kv-pager %s requires a single GPU (not --gpu-mode split)", o.kv_pager.c_str());
+                return 2;
+            }
+            if (o.max_running > 1) {
+                basalt::log::error("basalt museglimmer", "--kv-pager %s requires a single concurrent session (--max-running <= 1)", o.kv_pager.c_str());
+                return 2;
+            }
+            if (o.kv_resident < 2048) {
+                basalt::log::error("basalt museglimmer", "--kv-pager %s requires --kv-resident >= 2048 (got %lld)", o.kv_pager.c_str(), (long long) o.kv_resident);
+                return 2;
+            }
+            o.kv_resident = ((o.kv_resident + 63) / 64) * 64;
+            if (o.kv_far_budget < 64) o.kv_far_budget = 64;
+            o.kv_far_budget = std::min<int64_t>((int64_t) kMaxStickyPages * kKvPageCells, ((o.kv_far_budget + 63) / 64) * 64);
+            if (o.kv_sink < 0) o.kv_sink = 0;
+            o.kv_sink = (o.kv_sink / 64) * 64;
+            if (o.kv_recent < 64) o.kv_recent = 64;
+            o.kv_recent = (o.kv_recent / 64) * 64;
+        }
         return std::nullopt;
     }
     // <|eot|> ends a reply and <|end_of_text|> the text; <|eom|> only ends one message of a reply (its reasoning to

@@ -27,6 +27,45 @@ inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
     return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
 }
 
+/// Where the prompt's pictures (`prompt_imgs`, positions in `prompt`) land when `held` (its pictures `held_imgs`)
+/// stands for the prompt's tokens 0..m.resume and is spliced with the prompt's tail.  A picture the held prefix covers
+/// keeps the held conversation's position and must be the same picture on both sides (same row hash, same run of
+/// `is_pad` tokens); a picture after the span moves by the growth `m.held - m.resume`.  False when the two sides
+/// disagree: the held cells cannot stand for these rows.
+template <class PromptKey, class HeldKey, class IsPad>
+bool respell_media_starts(const std::vector<int32_t>& prompt, int64_t n, const std::vector<int32_t>& held,
+                          const std::vector<PromptKey>& prompt_imgs, const std::vector<HeldKey>& held_imgs,
+                          const HeldMeet& m, IsPad is_pad, std::vector<int64_t>& starts) {
+    starts.clear();
+    starts.reserve(prompt_imgs.size());
+    if (prompt_imgs.empty() && held_imgs.empty()) return true;
+    if (m.resume > 0 && m.resume < n && is_pad(prompt[(size_t) m.resume - 1]) && is_pad(prompt[(size_t) m.resume]))
+        return false;   // the splice boundary would cut a picture's rows
+    if (m.held > 0 && m.held < (int64_t) held.size() && is_pad(held[(size_t) m.held - 1]) &&
+        is_pad(held[(size_t) m.held]))
+        return false;
+    const auto run_len = [&](const std::vector<int32_t>& seq, int64_t start) {
+        int64_t e = start;
+        while (e < (int64_t) seq.size() && is_pad(seq[(size_t) e])) ++e;
+        return e - start;
+    };
+    const int64_t delta = m.held - m.resume;
+    size_t k = 0;
+    for (const auto& p : prompt_imgs) {
+        if (p.start >= m.resume) {   // after the span: kept in the tail, moved by the prefix's growth
+            starts.push_back(p.start + delta);
+            continue;
+        }
+        if (k >= held_imgs.size()) return false;
+        const auto& h = held_imgs[k++];
+        if (p.hash != h.hash) return false;
+        const int64_t plen = run_len(prompt, p.start), hlen = run_len(held, h.start);
+        if (plen != hlen || p.start + plen > m.resume || h.start + hlen > m.held) return false;
+        starts.push_back(h.start);
+    }
+    return k == held_imgs.size();   // a held picture with no place in the prompt: not the same prompt
+}
+
 /// `bytes(id)` is the raw bytes a token stands for (empty when it has none). An exact prefix meets a prompt only when it is
 /// shorter than it: the prompt's last token always starts the first window. With `respell` false only an exact
 /// prefix meets the prompt. The held ids past the common prefix are walked as a byte stream against the prompt's,

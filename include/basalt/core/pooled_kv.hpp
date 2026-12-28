@@ -81,6 +81,11 @@ public:
     /// The first `positions` positions of every cache backed from `shared` (new pages zeroed on `stream`), each map leaving
     /// `keep_free` device bytes free. False with nothing counted when the pool is short (`refused`) or a map failed (`err`).
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
+    /// Vision-time spill: copy the per-position cells (the full-attention KV, not the fixed/ring regions) to host memory
+    /// and give their device pages back to the pool so the image encoder can use the VRAM; reattach maps and copies them back.
+    bool detach_cells(SharedKvPool& shared, std::vector<uint8_t>& host, std::string& err);
+    bool reattach_cells(SharedKvPool& shared, const std::vector<uint8_t>& host, void* stream, bool& refused, std::string& err);
+    bool cells_detached() const { return detached_; }
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
     bool empty() const { return arrays_.empty(); }
@@ -118,6 +123,9 @@ private:
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;
+    int cells_index_ = -1;                 // first add_cells range = the full-attention per-position KV
+    bool detached_ = false;
+    int64_t detached_positions_ = 0;
     uint64_t unmapped_ = 0;
 };
 

@@ -10,10 +10,13 @@
 namespace basalt::vision {
 
 /// Where a region's room comes from: `room(bytes, err)` leaves at least `bytes` free on the card (false: it cannot, with
-/// nothing lent); `give_back()` runs once the region is gone, after the last picture of a request.
+/// nothing lent); `give_back()` runs once the region is gone, after the last picture of a request. `avail(want)` (optional):
+/// the bytes the lender can give a region for a picture whose full-size region would be `want` bytes, after parking what it
+/// can for one of that size (0: unknown or nothing) — lets an encoder pick a smaller picture that fits rather than fail.
 struct RegionLender {
     std::function<bool(uint64_t, std::string&)> room;
     std::function<void()> give_back;
+    std::function<uint64_t(uint64_t)> avail;
 };
 
 /// A staged CudaEncoder's region: none at rest. `open` sizes one for `tokens` merged tokens, from the lender's room when a

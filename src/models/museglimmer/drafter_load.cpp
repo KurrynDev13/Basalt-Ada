@@ -40,15 +40,31 @@ float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::st
 }
 
 const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
-                                                 std::string& err) {
+                                                 std::string& err, bool mapped_host) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * cols * 2 || t->shape.size() != 2 || (int64_t) t->shape[0] != cols ||
         (int64_t) t->shape[1] != rows) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
         return nullptr;
     }
-    void* p = device_buf(t->bytes);
-    if (!p) {
+    void *p = nullptr, *host = nullptr;
+    if (mapped_.count(name)) {
+        // dense STQ on a tight card: selector tables (a few rows per draft) stay in pinned host memory
+        if (cudaHostAlloc(&host, t->bytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&p, host, 0) != cudaSuccess) {
+            if (host) cudaFreeHost(host);
+            cudaGetLastError();
+            err = "cannot map host memory for " + name;
+            return nullptr;
+        }
+        pinned_.push_back(host);
+    } else if (mapped_host) {
+        host = pinned_mapped_buf(t->bytes, p);
+        if (!host) {
+            err = "out of pinned host memory loading " + name;
+            return nullptr;
+        }
+    } else if (!(p = device_buf(t->bytes))) {
         err = "out of device memory loading " + name;
         return nullptr;
     }
@@ -56,10 +72,11 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
-    it.dev = p;
+    if (host) it.host = static_cast<uint8_t*>(host);
+    else it.dev = p;
     it.device = device_;
     reads.add(it);
-    weight_bytes_ += t->bytes;
+    if (!host) weight_bytes_ += t->bytes;
     return static_cast<const uint16_t*>(p);
 }
 

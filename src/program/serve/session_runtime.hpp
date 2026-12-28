@@ -383,6 +383,9 @@ private:
     bool disk_kv_in_files(bool whole) const override { return !whole && rt_.session().streams_cells(); }
     Flow restore_image() override;
     void retain_image() override;
+    void respell_images_moved(const std::vector<int64_t>& starts) override {
+        for (size_t i = 0; i < blocks_.size() && i < starts.size(); ++i) blocks_[i].at = starts[i];
+    }
     void drop_stale_reuse() override { rt_.conversations->drop_reuse_unless(&rt_.session()); }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }

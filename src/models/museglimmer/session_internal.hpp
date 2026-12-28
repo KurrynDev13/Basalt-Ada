@@ -75,6 +75,21 @@ struct Shared {
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
+    // [Stage C / KVMem v3] Unified VRAM far-KV slab:
+    //   - Off mode: 2-slot ping-pong staging (far_stage_k/v[0..1])
+    //   - Hot mode: 67 MiB Prefill giant double-buffer slab (far_stage_slots = 0)
+    //   - KvMem mode: 13-layer sticky pool in Decode; reused as 2 x 64512-cell giant double-buffer in Prefill
+    uint8_t* far_stage_slab = nullptr;
+    size_t far_stage_slab_bytes = 0;
+    uint8_t* far_stage_k[kMaxGlobalLayers] = {};
+    uint8_t* far_stage_v[kMaxGlobalLayers] = {};
+    int far_stage_slots = 0;
+    int64_t far_stage_cells = 0;
+    int64_t far_stage_cb = 0;
+    cudaStream_t far_stream = nullptr;
+    cudaEvent_t far_start = nullptr;
+    cudaEvent_t far_ready[2] = {nullptr, nullptr};
+    cudaEvent_t far_done[2] = {nullptr, nullptr};
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
@@ -82,6 +97,104 @@ struct Shared {
     // session.cpp; `head`: the head's rows (not on a split's later card)
     ~Shared();
     bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
+    void park_far_stage();
+    bool unpark_far_stage(std::string& err);
+};
+
+struct KvPager {
+    int32_t max_pages = 0;
+    int32_t near_pages = 0;
+    int32_t far_pages = 0;
+    int32_t sink_pages = 0;
+    int32_t recent_pages = 0;
+    bool kvmem = false;
+    KvType kv_type = KvType::I8;
+    int n_kv = 0;
+    int32_t far_budget_pages = 0;
+    std::vector<uint32_t> h_page_table;
+    uint32_t* d_page_table = nullptr;
+    std::vector<int32_t> near_to_logical;
+    std::vector<int32_t> far_to_logical;
+    std::vector<float> lrfu_score;
+    std::vector<uint64_t> last_touch;
+    uint64_t touch_clock = 0;
+    int32_t sealed_pages = 0;
+    bool dirty = false;
+    PagerLayers pl{};
+
+    // Stage 2 / v2 KVMem device buffers (allocated only when kvmem == true)
+    void* d_bbox_k = nullptr;             // __half [pl.n_layers][max_pages][n_kv][2][kHeadDim]
+    KvMemStepHdr* d_hdr = nullptr;
+    KvMemLayerHdr* d_layer_hdr = nullptr; // [pl.n_layers]
+    int32_t* d_near_sealed_pp = nullptr;
+    int32_t* d_far_valid_fp = nullptr;
+    int32_t* d_far_valid_lp = nullptr;
+    float* d_lrfu_score = nullptr;
+    uint32_t* d_hit_counts = nullptr;
+    uint32_t* d_head_max_ord = nullptr;   // [kRows * kMaxHeads] per-(row, head) max score scratch
+    uint8_t* d_route_subbox = nullptr;    // [max_pages] winning subbox (0 or 1) per far candidate
+    float* d_route_scores = nullptr;
+    float* d_lp_scores = nullptr;
+    int32_t* d_cached_fp = nullptr;       // [pl.n_layers * far_budget_pages] persistent sticky fp (-1 = empty)
+    uint32_t* d_cached_age = nullptr;     // [pl.n_layers * far_budget_pages] last-used step_seq per sticky slot
+    int32_t* d_active_slots = nullptr;    // [pl.n_layers * far_budget_pages]
+    int32_t* d_gather_src_fp = nullptr;   // [pl.n_layers * far_budget_pages]
+    int32_t* d_gather_dst_slot = nullptr; // [pl.n_layers * far_budget_pages]
+    std::vector<int32_t> h_near_sealed_pp, h_far_valid_fp, h_far_valid_lp;
+    std::vector<uint32_t> h_hit_counts;
+    // Pinned host staging for zero-sync WDDM H2D/D2H transfers in decode
+    KvMemStepHdr* h_hdr_ring = nullptr;
+    int32_t* h_near_sealed_pin = nullptr;
+    int32_t* h_far_valid_fp_pin = nullptr;
+    int32_t* h_far_valid_lp_pin = nullptr;
+    uint32_t* h_hit_counts_pin = nullptr;
+    float* h_lrfu_pin = nullptr;
+    cudaEvent_t stage_meta_ev[kStage] = {};
+    cudaEvent_t meta_list_ev = nullptr;
+    cudaEvent_t hit_readback_ev = nullptr;
+    uint64_t stage_meta_n = 0;
+    bool hit_readback_pending = false;
+    int32_t last_meta_w0_page = -1;
+    uint64_t meta_version = 1;
+    uint64_t uploaded_meta_version = 0;
+    uint64_t decode_windows = 0;
+    bool stats_enabled = false;
+    uint64_t stat_steps = 0, stat_sel_sum = 0, stat_miss_sum = 0;
+
+    // Lazy 64K-cell pinned far-KV chunks (allocated on demand, reclaimed on reset/trim)
+    struct FarChunk {
+        void* host = nullptr;
+        uint8_t* dev = nullptr;
+        int64_t cells = 0;
+    };
+    FarChunk far_chunks[kMaxFarChunks]{};
+    std::vector<uint8_t*> h_host_chunk_ptrs;  // [pl.n_layers * 2 * kMaxFarChunks]
+    std::vector<uint8_t*> h_dev_chunk_ptrs;   // [pl.n_layers * 2 * kMaxFarChunks]
+    uint8_t** d_far_chunk_ptrs = nullptr;     // fixed-address device table [pl.n_layers * 2 * kMaxFarChunks]
+
+    size_t chunk_tab_off(int gi, int is_v) const { return ((size_t) gi * 2 + (size_t) is_v) * (size_t) kMaxFarChunks; }
+    void ensure_far_chunk(int cid, cudaStream_t st);
+    void free_all_far_chunks(cudaStream_t st);
+    void reclaim_unused_far_chunks(cudaStream_t st);
+
+    bool init(int64_t context, int64_t kv_near, int64_t far_cells_alloc, int64_t sink, int64_t recent,
+              bool enable_kvmem, KvType kvt, int n_kv_heads, int64_t far_budget,
+              const PagerLayers& layers, std::string& err);
+    ~KvPager();
+    void reset(cudaStream_t st);
+    void trim(int64_t positions, cudaStream_t st);
+    void prepare_write(int64_t pos_begin, int64_t pos_end, cudaStream_t st, bool skip_sticky_inv = false);
+    void seal_committed(int64_t committed_pos, cudaStream_t st);
+    void stage_step_meta(int64_t w0, int64_t max_pos, cudaStream_t st);
+    void maybe_promote(int64_t cur_pos, cudaStream_t st);
+    void invalidate_sticky_all(cudaStream_t st);
+    void invalidate_sticky_layers(int n_layers, cudaStream_t st);
+    void invalidate_sticky_fp(int32_t fp0, int32_t fp1, cudaStream_t st);
+    void record_stats_if_enabled(int64_t pos);
+    void reset_linear(int64_t positions, cudaStream_t st);
+    void sync_table(cudaStream_t st);
+    int32_t alloc_free_far() const;
+    int32_t pick_near_victim(int32_t protect_lo, int32_t protect_hi, int32_t w_lo, int32_t w_hi) const;
 };
 
 class Session final : public model::BatchSession {
@@ -121,7 +234,7 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
-    // A split submits the per-card graphs and optional head in split_window.
+    // a split runs its windows' graphs itself, one a card (split_window)
     bool batch_captured() const override { return !m_.cut().split(); }
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
@@ -143,6 +256,12 @@ public:
     bool reads_video() const override { return m_.encoder().staged(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
+    bool prefill_mixed_images() const override { return !m_.cut().split(); }
+    int prefill_mixed_chunk_rows() const override { return prompt_chunk(g_); }
+    model::Result prefill_embeddings_now(const float* rows, int n_rows, int64_t pos);
+    model::Result flush_pending_images(bool force);
+    std::vector<float> img_pending_;
+    int64_t img_pending_pos_ = 0;
     // session_decode.cpp
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
@@ -207,11 +326,18 @@ public:
     int prefill_beside_rows() const override { return 1; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }
+    // A long prompt read also stops at periodic checkpoints (the deepest kStrides ones, --prompt-cache's chain): if
+    // the client drops the request part-way (an HTTP timeout shorter than the 200K+ read), the next request resumes
+    // from the deepest one it reached instead of reading the message again from the root. A split card pair keeps
+    // the plain chain: its prompt path runs across the cards.
+    int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : kPromptCheckpointRows; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    model::Result spill_kv_for_vision();    // move the full-attention KV to host RAM while the image encoder runs
+    model::Result restore_kv_after_vision();
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
@@ -266,12 +392,14 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
+    std::vector<uint8_t*> far_host_k_;       // [layer] pinned host ptr for async H2D prefetch (Stage C)
+    std::vector<uint8_t*> far_host_v_;       // [layer] pinned host ptr for async H2D prefetch (Stage C)
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
-    std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, including the optional head
+    std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, one a card
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
@@ -289,6 +417,9 @@ private:
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
+    std::unique_ptr<KvPager> pager_;         // with --kv-pager hot|kvmem: 64-token page table & LRFU hot pool
+    bool vision_spilled_ = false;            // full-attention KV is in vision_spill_ (host RAM) during image encoding
+    std::vector<uint8_t> vision_spill_;
 };
 
 }  // namespace basalt::models::museglimmer

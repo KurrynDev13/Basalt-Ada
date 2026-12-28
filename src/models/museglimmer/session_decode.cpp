@@ -6,14 +6,24 @@ namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
+    if (!img_pending_.empty()) {
+        if (r.pos <= img_pending_pos_) img_pending_.clear();
+        else if (model::Result f = flush_pending_images(true); !f.ok()) return f;
+    }
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    if (pager_) {
+        if (r.pos < (int64_t) hist_.size()) pager_->trim(r.pos, stream_);
+        pager_->seal_committed(r.pos, stream_);
+        pager_->prepare_write(r.pos, r.pos + r.n_tokens, stream_);
+    }
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
     for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
+        if (t0 > 0 && pager_) pager_->seal_committed(r.pos + t0, stream_);
         const int n = std::min(cap, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
@@ -30,6 +40,10 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (last && r.logits &&
             core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "museglimmer: copying the logits failed"};
+        if (pager_ && last) {
+            pager_->record_stats_if_enabled(r.pos + r.n_tokens);
+            pager_->maybe_promote(r.pos + r.n_tokens, stream_);
+        }
     }
     if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
     return {};
@@ -121,6 +135,10 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (r.logits && core::device_copy(r.logits, logits_ + (size_t) (L - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: copying the logits failed"};
         return true;
+    }
+    if (pager_) {
+        pager_->record_stats_if_enabled(r.pos + L);
+        pager_->maybe_promote(r.pos + L, stream_);
     }
     if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) res = {model::Status::Error, "museglimmer: the window failed"};
     else res = {};

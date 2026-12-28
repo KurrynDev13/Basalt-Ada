@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 da95b04615e15cc16613135d72e664964db4f5f06fe691127218120a6fe7d631
+// table sha256 8d72d6f43c7d4e4e774bb15b905ed477f58d00cf223eb3946a04f1b79f81fbd4
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -80,13 +80,19 @@ BASALT_FLAG(grammar, "--grammar", Choice, true, false, 0x0, 0x0, 0, "on|off", "-
 BASALT_FLAG(graph_only, "--graph-only", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(greedy, "--greedy", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(help, "--help", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(host_head, "--host-head", Switch, false, false, 0x400, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(host_tables, "--host-tables", Switch, false, false, 0x400, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(image, "--image", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(image_at, "--image-at", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(image_pad_id, "--image-pad-id", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv, "--kv", String, false, false, 0x6ff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_disk, "--kv-disk", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_far_budget, "--kv-far-budget", I64, false, false, 0x400, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_pager, "--kv-pager", Choice, false, false, 0x400, 0x0, 0, "off|hot|kvmem", "--kv-pager: off, hot or kvmem", "basalt")
 BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_recent, "--kv-recent", I64, false, false, 0x400, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0x40d, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_sink, "--kv-sink", I64, false, false, 0x400, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
 BASALT_FLAG(loop, "--loop", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(loop_depth, "--loop-depth", I64, false, false, 0x1, 0x7ff, 0, "", "", "basalt")

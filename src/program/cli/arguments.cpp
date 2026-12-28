@@ -284,6 +284,12 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     // the flags of several models that the common options hold: the table names the models that take each
     case Flag::kv: o.kv = text; break;
     case Flag::kv_resident: o.kv_resident = v.number; break;
+    case Flag::kv_pager: o.kv_pager = text; break;
+    case Flag::kv_far_budget: o.kv_far_budget = v.number; break;
+    case Flag::kv_sink: o.kv_sink = v.number; break;
+    case Flag::kv_recent: o.kv_recent = v.number; break;
+    case Flag::host_tables: o.host_tables = true; break;
+    case Flag::host_head: o.host_head = true; break;
     case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;

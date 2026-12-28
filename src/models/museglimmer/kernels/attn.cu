@@ -65,6 +65,7 @@ __device__ __forceinline__ void rotate(float (&x)[D], int lane, int rot, int pos
 // The cells of the keys before row blockIdx.y's position that its attention reads (the latest p.warm_keys of them) into L2,
 // when the row is the last of its segment: the blocks of the row split the cells' 128-byte lines. The keys are older than
 // the window's, written by earlier calls, so this runs before the wait.
+template <bool PAGED>
 __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     const int r = blockIdx.y;
     if (r >= rows) return;
@@ -83,15 +84,25 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const int64_t key = lo + i / (2 * L);
         const int kind = (int) (i / L) & 1, j = (int) (i % L);
-        const int64_t cell = key % c.cap;
+        int64_t cell = key % c.cap;
+        if constexpr (PAGED) {
+            if (c.page_table) {
+                const uint32_t entry = c.page_table[cell >> kKvPageShift];
+                if (entry & kPageInFar) continue;
+                cell = ((int64_t) (entry & 0x7fffffffu) << kKvPageShift) | (cell & kKvPageMask);
+            }
+        } else {
+            if (c.kv_near > 0 && cell >= c.kv_near) continue;
+        }
         const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
         const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
     }
 }
 
+template <bool STREAM, bool PAGED = false>
 __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
-    if (p.warm_keys > 0) warm_keys(p, rows);
+    if (p.warm_keys > 0) warm_keys<PAGED>(p, rows);
     bk::pdl_launch_dependents();   // the attention after it reads nothing before its own wait
     bk::pdl_wait();
     const int lane = threadIdx.x & 31;
@@ -129,12 +140,43 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         *reinterpret_cast<float4*>(o) = make_float4(x[0], x[1], x[2], x[3]);
         return;
     }
-    const int64_t cs = kind == 2 ? c.vcs : c.cs;
-    uint8_t* base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
+    bool in_far = false;
+    int64_t eff_cell = cell;
+    uint8_t* base = nullptr;
+    if constexpr (PAGED) {
+        if (c.page_table) {
+            const uint32_t entry = c.page_table[cell >> kKvPageShift];
+            in_far = (entry & kPageInFar) != 0;
+            eff_cell = ((int64_t) (entry & 0x7fffffffu) << kKvPageShift) | (cell & kKvPageMask);
+            if (in_far) {
+                base = far_cell_ptr(c, kind == 2, eff_cell);
+                eff_cell = 0;
+            } else {
+                base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
+            }
+        } else {
+            base = static_cast<uint8_t*>(kind == 2 ? c.v : c.k);
+        }
+    } else {
+        in_far = STREAM && c.kv_near > 0 && cell >= c.kv_near;
+        eff_cell = in_far ? (cell - c.kv_near) : cell;
+        base = static_cast<uint8_t*>(in_far ? (kind == 2 ? c.far_v : c.far_k) : (kind == 2 ? c.v : c.k));
+    }
+    const int64_t cs = in_far ? c.far_cs : (kind == 2 ? c.vcs : c.cs);
+    uint8_t* mirror = in_far ? static_cast<uint8_t*>(kind == 2 ? c.far_mirror_v : c.far_mirror_k) : nullptr;
     if (p.kv_type == KvType::F16) {
-        __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 2) + lane * D);
-        o[0] = __floats2half2_rn(x[0], x[1]);
-        o[1] = __floats2half2_rn(x[2], x[3]);
+        const int64_t off = kv_elem(cs, eff_cell, sh.n_kv, head, kHeadDim, 2) + lane * D;
+        const __half2 h0 = __floats2half2_rn(x[0], x[1]);
+        const __half2 h1 = __floats2half2_rn(x[2], x[3]);
+        __half2* o = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(base) + off);
+        o[0] = h0;
+        o[1] = h1;
+        if (mirror) {
+            __half2* mo = reinterpret_cast<__half2*>(reinterpret_cast<__half*>(mirror) + off);
+            mo[0] = h0;
+            mo[1] = h1;
+        }
+        if (in_far) __threadfence_system();
         return;
     }
     if (p.kv_type == KvType::N4) {   // the group of 16 (4 lanes): its E4M3 scale and the codes against it, two bytes a lane
@@ -149,17 +191,28 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         uint32_t q[D];
 #pragma unroll
         for (int i = 0; i < D; ++i) q[i] = kv4_code(fminf(fmaxf(__fdiv_rn(x[i], sd), -6.0f), 6.0f));
-        uint8_t* cell0 = base + (cs ? cell * cs : cell * kv_cell_bytes(KvType::N4, sh.n_kv, kHeadDim));
-        *reinterpret_cast<uint16_t*>(cell0 + head * rb + lane * 2) = (uint16_t) (q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
+        const int64_t cell_off = cs ? eff_cell * cs : eff_cell * kv_cell_bytes(KvType::N4, sh.n_kv, kHeadDim);
+        const uint16_t packed = (uint16_t) (q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
+        uint8_t* cell0 = base + cell_off;
+        *reinterpret_cast<uint16_t*>(cell0 + head * rb + lane * 2) = packed;
         if ((lane & 3) == 0) cell0[sh.n_kv * rb + head * (kHeadDim / kKvGroup4) + (lane >> 2)] = (uint8_t) sb;
+        if (mirror) {
+            uint8_t* mcell0 = mirror + cell_off;
+            *reinterpret_cast<uint16_t*>(mcell0 + head * rb + lane * 2) = packed;
+            if ((lane & 3) == 0) mcell0[sh.n_kv * rb + head * (kHeadDim / kKvGroup4) + (lane >> 2)] = (uint8_t) sb;
+        }
+        if (in_far) __threadfence_system();
         return;
     }
-    uint8_t* codes = base + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 1) + lane * D;
+    const int64_t code_off = kv_elem(cs, eff_cell, sh.n_kv, head, kHeadDim, 1) + lane * D;
+    uint8_t* codes = base + code_off;
     if (p.kv_type == KvType::F8) {   // unit scale, saturating
         uint32_t w = 0;
 #pragma unroll
         for (int i = 0; i < D; ++i) w |= (uint32_t) __nv_cvt_float_to_fp8(x[i], __NV_SATFINITE, __NV_E4M3) << (8 * i);
         *reinterpret_cast<uint32_t*>(codes) = w;
+        if (mirror) *reinterpret_cast<uint32_t*>(mirror + code_off) = w;
+        if (in_far) __threadfence_system();
         return;
     }
     // I8: the 64-channel group's scale (lanes 0..15, 16..31) rounded to fp16, the codes against it
@@ -177,10 +230,14 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         w |= (uint32_t) (uint8_t) (int8_t) q << (8 * i);
     }
     *reinterpret_cast<uint32_t*>(codes) = w;
+    if (mirror) *reinterpret_cast<uint32_t*>(mirror + code_off) = w;
     if ((lane & 15) == 0) {
-        __half* sc = reinterpret_cast<__half*>(base + kv_elem(cs, cell, sh.n_kv, 0, kHeadDim, 1) + (int64_t) sh.n_kv * kHeadDim);
-        sc[head * (kHeadDim / kKvGroup) + (lane >> 4)] = sh16;
+        const int64_t sc_off = kv_elem(cs, eff_cell, sh.n_kv, 0, kHeadDim, 1) + (int64_t) sh.n_kv * kHeadDim;
+        const int sc_idx = head * (kHeadDim / kKvGroup) + (lane >> 4);
+        reinterpret_cast<__half*>(base + sc_off)[sc_idx] = sh16;
+        if (mirror) reinterpret_cast<__half*>(mirror + sc_off)[sc_idx] = sh16;
     }
+    if (in_far) __threadfence_system();
 }
 
 // ---- decode attention: the chunks on the tensor cores (attn_mma.cu), then their merge
@@ -246,17 +303,17 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
 // grid (layer, k / v): a block copies its cache's cells of the path in order
 __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const SegKv& c = t.c[blockIdx.x];
-    uint8_t* base = static_cast<uint8_t*>(blockIdx.y ? c.v : c.k);
+    const bool is_v = blockIdx.y != 0;
     const int cb = t.cell_bytes[blockIdx.x];
-    const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : cb;
     const int n4 = cb / 4;
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((t.w0 + k) % c.cap) * stride);
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(kv_cell_ptr(c, is_v, (t.w0 + t.path[k]) % c.cap, cb));
+        uint32_t* dst = reinterpret_cast<uint32_t*>(kv_cell_mut(c, is_v, (t.w0 + k) % c.cap, cb));
         for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
         __syncthreads();
     }
+    if (c.kv_near > 0) __threadfence_system();
 }
 
 void check_shape(const LayerShape& sh) {
@@ -271,7 +328,16 @@ void attn_prep(const Prep& p, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(p.sh);
     const int items = p.sh.n_head + 2 * p.sh.n_kv;
-    bk::launch_pdl(prep_kernel, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
+    bool streaming = false;
+    bool paged = false;
+    const int n_seg = p.kv.at.n > 0 ? p.kv.at.n : 1;
+    for (int i = 0; i < n_seg; ++i) {
+        streaming |= (p.kv.c[i].kv_near > 0);
+        paged |= (p.kv.c[i].page_table != nullptr);
+    }
+    if (paged) bk::launch_pdl(prep_kernel<true, true>, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
+    else if (streaming) bk::launch_pdl(prep_kernel<true, false>, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
+    else bk::launch_pdl(prep_kernel<false, false>, dim3((unsigned) ((items + 3) / 4), (unsigned) rows), dim3(128), 0, (cudaStream_t) stream, p, rows);
     check("attn_prep");
 }
 

@@ -4,13 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
-import queue
 from pathlib import Path
 
 from serve.engine import lifeline, vision_debug as debug
@@ -23,7 +24,7 @@ from serve.util.console import tagged
 # starts a fresh one.
 VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
-VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
+VISION_CACHE_BYTES = 2 << 30                    # retain a whole large multi-image request without LRU thrash
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
@@ -83,10 +84,47 @@ def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
     return f"unknown argument: {group[0]}" in run.stderr
 
 
-def _labeled_dir() -> Path | None:
-    """A temp directory a Low-integrity process may write, or None if the call is refused: a process started from
-    an image labeled Low runs at Low and cannot write the Medium dir this server creates (No-Write-Up), failing
-    every embedding write. The DACL is tempfile's own private one (owner, SYSTEM, administrators), inherited here."""
+def _probe_writable(directory: Path) -> bool:
+    """True when a new file can be created and deleted in `directory`; the probe leaves nothing behind."""
+    try:
+        probe = directory / f".write-probe-{uuid.uuid4().hex[:8]}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _scratch_root() -> Path | None:
+    """Fixed root for the vision scratch dirs, kept off the shared %TEMP% that system cleaners and sandbox tools
+    sweep mid-session. `BASALT_VISION_DIR` wins when set; otherwise the per-user app-data cache on Windows and
+    ~/.cache/basalt/vision on POSIX. None when no candidate can be made writable, so the caller keeps tempfile's
+    own private dir as the last resort."""
+    env = os.environ.get("BASALT_VISION_DIR")
+    candidates = []
+    if env:
+        candidates.append(Path(env))
+    elif os.name == "nt":
+        appdata = os.environ.get("LOCALAPPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "basalt" / "vision")
+    else:
+        candidates.append(Path.home() / ".cache" / "basalt" / "vision")
+    for root in candidates:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            if _probe_writable(root):
+                return root
+        except OSError:
+            continue
+    return None
+
+
+def _labeled_dir(root: Path | None = None) -> Path | None:
+    """A Low-integrity writable directory under `root` (the fixed scratch root, or the system temp when it is
+    absent), or None if the call is refused: a process started from an image labeled Low runs at Low and cannot
+    write the Medium dir this server creates (No-Write-Up), failing every embedding write. The DACL is tempfile's
+    own private one (owner, SYSTEM, administrators), inherited here."""
     try:
         import ctypes
         from ctypes import wintypes
@@ -104,8 +142,10 @@ def _labeled_dir() -> Path | None:
         if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(psd), None):
             return None
         try:
+            base = root if root is not None else Path(tempfile.gettempdir())
+            base.mkdir(parents=True, exist_ok=True)
             for _ in range(10):
-                directory = Path(tempfile.gettempdir()) / f"basalt-vision-{uuid.uuid4().hex[:8]}"
+                directory = base / f"basalt-vision-{uuid.uuid4().hex[:8]}"
                 if kernel32.CreateDirectoryW(str(directory),
                                              ctypes.byref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), psd,
                                                                             False))):
@@ -157,14 +197,43 @@ def _runs_low(exe) -> bool:
         return False
 
 
+def _prune_stale_workdirs(keep: Path, max_age_s: float = 86400.0) -> None:
+    """Remove old vision scratch directories left by crashed or killed servers (they accumulate millions of .sve bytes)."""
+    try:
+        root = keep.parent
+        now = time.time()
+        for d in root.glob("basalt-vision-*"):
+            if d == keep or not d.is_dir():
+                continue
+            try:
+                if now - d.stat().st_mtime >= max_age_s:
+                    shutil.rmtree(d, ignore_errors=True)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 def _vision_dir(exe=None) -> Path:
-    """The encoder's scratch directory: images in, embeddings out, shared with the encoder process by path. Labeled Low
-    only when `exe`, the process that writes it, is a Low image; an ordinary Medium encoder gets tempfile's own private
-    dir, so the Low write is not opened to every Low process on the machine."""
+    """The encoder's scratch directory: images in, embeddings out, shared with the encoder process by path. Labeled
+    Low only when `exe`, the process that writes it, is a Low image; an ordinary Medium encoder gets a private dir
+    under the fixed scratch root, falling back to tempfile's own private dir when that root cannot be used."""
+    root = _scratch_root()
     if os.name == "nt" and _runs_low(exe):
-        directory = _labeled_dir()
-        if directory is not None:
-            return directory
+        try:
+            labeled = _labeled_dir(root)
+        except TypeError:
+            labeled = _labeled_dir()
+        if labeled is not None:
+            return labeled
+    if root is not None:
+        directory = root / f"basalt-vision-{uuid.uuid4().hex[:8]}"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            if _probe_writable(directory):
+                return directory
+        except OSError:
+            pass
     return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
 
 
@@ -212,13 +281,18 @@ class Vision:
         self._workdir_exe = exe
         self._workdir_closed = False
         self.dir = _vision_dir(exe)
+        _prune_stale_workdirs(self.dir)
 
-    def _ensure_workdir(self) -> Path:
+    def _ensure_workdir(self, force: bool = False) -> Path:
         with self._workdir_lock:
             if self._workdir_closed:
                 raise ValueError("the vision encoder has shut down")
-            if not self.dir.is_dir():
-                self.dir = _vision_dir(self._workdir_exe)   # keep the encoder's Windows integrity label
+            if force or not self.dir.is_dir() or not _probe_writable(self.dir):
+                # keep the encoder's Windows integrity label when rebuilding
+                missing = not self.dir.is_dir()
+                self.dir = _vision_dir(self._workdir_exe)
+                print(f"[server] warning: vision scratch dir was {'missing' if missing else 'unwritable'}; "
+                      f"rebuilt at {self.dir}", flush=True)
             return self.dir
 
     def _close_workdir(self) -> None:
@@ -450,6 +524,13 @@ class Vision:
                 self.pinned[k] -= 1
                 if not self.pinned[k]:
                     del self.pinned[k]
+            # Keep the whole batch that was just encoded.  With a fixed 1 GiB budget a 49-image turn (~1.5 GiB)
+            # evicted its oldest pictures on unpin, so the next turn re-encoded them and evicted the next oldest:
+            # a permanent LRU thrash that showed up as 30-45 s "image reads".  Grow the budget up to what one
+            # request needs (capped at 4 GiB); normal small requests stay at the default.
+            grow = min(self.cache_bytes, 4 << 30)
+            if grow > getattr(self, "cache_limit", VISION_CACHE_BYTES):
+                self.cache_limit = grow
             self._evict()
 
     def _named(self, key: str, needed: bool = False) -> Media | None:
@@ -821,29 +902,40 @@ class EngineVision(Vision):
                 debug.record_batch(keys, named, results, parsed)
                 return answer()
             # per attempt, as on the sidecar path: the engine holds an image while it reads it
-            tag = uuid.uuid4().hex[:8]
-            directory = self._ensure_workdir()
-            jobs = [(directory / f"{k}-{tag}.img", directory / f"{k}-{tag}.part") for k in todo]
-            try:
-                for (img, _), k in zip(jobs, todo):
-                    img.write_bytes(datas[k])
-                register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
-                lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
-                for k, (_, part), line in zip(todo, jobs, lines):
-                    info = debug.encoded(line)
-                    out = directory / f"{k}.sve"
-                    os.replace(part, out)                 # published whole: a reader never sees half of it
-                    blob, _ = self._remember(k, out, info.tokens, info.fit)
-                    results[k] = self._carried(k, blob)
-                    parsed[k] = info
-                    handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
-                    if register and handle:
-                        self._media_handles[k] = handle
-            finally:
-                for img, part in jobs:
-                    _unlink_quietly(img)
-                    _unlink_quietly(part)
-                debug.record_batch(keys, named, results, parsed)
+            register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
+            write_failure = re.compile(r"cannot write|short write|cannot create|no space|left on device|ENOSPC")
+            for attempt in (1, 2):
+                tag = uuid.uuid4().hex[:8]
+                directory = self._ensure_workdir()
+                jobs = [(directory / f"{k}-{tag}.img", directory / f"{k}-{tag}.part") for k in todo]
+                try:
+                    for (img, _), k in zip(jobs, todo):
+                        img.write_bytes(datas[k])
+                    lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                    for k, (_, part), line in zip(todo, jobs, lines):
+                        info = debug.encoded(line)
+                        out = directory / f"{k}.sve"
+                        os.replace(part, out)             # published whole: a reader never sees half of it
+                        blob, _ = self._remember(k, out, info.tokens, info.fit)
+                        results[k] = self._carried(k, blob)
+                        parsed[k] = info
+                        handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
+                        if register and handle:
+                            self._media_handles[k] = handle
+                    break
+                except ValueError as e:
+                    # a write to the scratch dir failed: the dir was swept or revoked under us; rebuild it once and
+                    # retry the batch before the user sees a read failure
+                    if attempt == 2 or not write_failure.search(str(e)):
+                        raise
+                    print(f"[server] warning: vision encode failed to write ({e}); rebuilding the scratch dir "
+                          f"and retrying once", flush=True)
+                    self._ensure_workdir(force=True)
+                finally:
+                    for img, part in jobs:
+                        _unlink_quietly(img)
+                        _unlink_quietly(part)
+                    debug.record_batch(keys, named, results, parsed)
             return answer()
 
 

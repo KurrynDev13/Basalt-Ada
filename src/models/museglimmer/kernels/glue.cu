@@ -139,28 +139,25 @@ constexpr int kPackHeld = 16;
 __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ x, const float* __restrict__ y,
                                                              const float* __restrict__ w, float eps, int width) {
     const int tid = threadIdx.x, n = (width - tid + kThreads - 1) / kThreads;
-    float wv[kHeld];
-#pragma unroll
-    for (int j = 0; j < kHeld; ++j) wv[j] = j < n ? w[tid + j * kThreads] : 0.f;
     bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
     bk::pdl_wait();
     const int r = blockIdx.x;
     const float* yr = y + (size_t) r * width;
     float* xr = x + (size_t) r * width;
-    float yv[kHeld], xv[kHeld];
-#pragma unroll
-    for (int j = 0; j < kHeld; ++j) {
-        yv[j] = j < n ? yr[tid + j * kThreads] : 0.f;
-        xv[j] = j < n ? xr[tid + j * kThreads] : 0.f;
-    }
+    // Two passes over y keep the register footprint tiny (the held 32-float x/y/w arrays spilled to local memory).
+    // The fmaf order matches add_norm_pack bit for bit.
     float ss = 0.f;
-#pragma unroll
-    for (int j = 0; j < kHeld; ++j)
-        if (j < n) ss = __fmaf_rn(yv[j], yv[j], ss);   // the ops spelled out: add_norm_pack repeats them bit for bit
+#pragma unroll 4
+    for (int j = 0; j < n; ++j) {
+        const float yv = yr[tid + j * kThreads];
+        ss = __fmaf_rn(yv, yv, ss);
+    }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-#pragma unroll
-    for (int j = 0; j < kHeld; ++j)
-        if (j < n) xr[tid + j * kThreads] = __fmaf_rn(__fmul_rn(yv[j], inv), wv[j], xv[j]);
+#pragma unroll 4
+    for (int j = 0; j < n; ++j) {
+        const int c = tid + j * kThreads;
+        xr[c] = __fmaf_rn(__fmul_rn(yr[c], inv), w[c], xr[c]);
+    }
 }
 
 // add_norm, then the next product's input rms(x) * w_next as bf16 rows, in norm_pack's order (window_gemm.cu: 512 threads,

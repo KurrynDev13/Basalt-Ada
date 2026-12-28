@@ -484,6 +484,8 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
         }
+        basalt::log::info("basalt serve", "checkpoint chain drops %s at %lld (%zu held)",
+                          is_stride<ConvCheckpoint>(checks[victim]) ? "a stride" : "a checkpoint", (long long) checks[victim].ids.size(), checks.size());
         checks.erase(checks.begin() + (std::ptrdiff_t) victim);
     }
     trim_check_pool();
@@ -647,6 +649,8 @@ void Runtime::trim_check_pool(bool strides_only) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
         }
+        basalt::log::info("basalt serve", "checkpoint pool drops %s at %lld (held %zu, most %zu)",
+                          is_stride<ConvCheckpoint>(ch[at]) ? "a stride" : "a checkpoint", (long long) ch[at].ids.size(), held, most);
         ch.erase(ch.begin() + (std::ptrdiff_t) at);
     }
 }

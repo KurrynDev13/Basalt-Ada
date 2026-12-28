@@ -70,6 +70,36 @@ int run_prefix_anchor_test() {
         splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
         check(out == Ids({10, 11, 1, 2, 4, 5, 12, 6}), "respelling preserves the later image and the text after it");
     }
+    {   // a picture inside the respelled span stays in place: the held picture's position, its hash and pad run agree
+        struct Key { int64_t start; uint64_t hash; };
+        const auto picture = [](int32_t id) { return id == 12; };
+        const Ids held = {10, 11, 1, 2, 12, 12, 6, 4}, prompt = {10, 11, 3, 12, 12, 6, 4, 5};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 8 && m.resume == 7 && m.respelled(), "a respelled reply followed by a picture still meets");
+        std::vector<int64_t> starts;
+        check(basalt::program::serve::respell_media_starts(prompt, 8, held, std::vector<Key>{{3, 77}},
+                                                           std::vector<Key>{{4, 77}}, m, picture, starts) &&
+                  starts == std::vector<int64_t>({4}),
+              "a picture the held prefix covers keeps the held position");
+        check(!basalt::program::serve::respell_media_starts(prompt, 8, held, std::vector<Key>{{3, 77}},
+                                                            std::vector<Key>{{4, 78}}, m, picture, starts),
+              "a picture with another row hash refuses the held cells");
+        check(!basalt::program::serve::respell_media_starts(prompt, 8, held, std::vector<Key>{{3, 77}},
+                                                            std::vector<Key>{{4, 77}, {6, 77}}, m, picture, starts),
+              "a held picture the prompt does not have refuses the held cells");
+        // the picture is after the span: it moves by the held prefix's growth
+        const Ids tail_held = {10, 11, 1, 2, 4}, tail_prompt = {10, 11, 3, 4, 5, 12, 12, 6};
+        const HeldMeet tm = meet(tail_prompt, tail_held);
+        check(tm.held == 5 && tm.resume == 4 && tm.respelled(), "the reply meets before a picture later in the prompt");
+        check(basalt::program::serve::respell_media_starts(tail_prompt, 8, tail_held, std::vector<Key>{{5, 77}},
+                                                           std::vector<Key>{}, tm, picture, starts) &&
+                  starts == std::vector<int64_t>({6}),
+              "a picture after the span moves by the prefix's growth");
+        Ids out;
+        splice_held(tail_held.data(), tm, tail_prompt.data(), 8, out);
+        check(out == Ids({10, 11, 1, 2, 4, 5, 12, 12, 6}) && picture(out[(size_t) starts[0]]),
+              "the spliced prompt holds the picture where respell_media_starts puts it");
+    }
     {   // two tokens of the model's one newline pair against the tokenizer's one token
         const Ids held = {10, 5, 5}, prompt = {10, 7, 6};
         const HeldMeet m = meet(prompt, held);
@@ -201,8 +231,9 @@ int run_prefix_anchor_test() {
         int offered = 0;
         HeldMeet m;
         Ids from;
-        cache.each_live_ids(true, [&](const std::vector<int32_t>& ids) {
+        cache.each_live_ids(true, [&](const std::vector<int32_t>& ids, const auto& imgs) {
             ++offered;
+            check(imgs.empty(), "the first parked conversation has no pictures");
             const HeldMeet k = meet(prompt, ids);
             if (k.held > m.held) { m = k; from = ids; }
         });
@@ -216,8 +247,12 @@ int run_prefix_anchor_test() {
         pictured.live.imgs = {{2, 99}};
         cache.put(std::move(pictured));
         offered = 0;
-        cache.each_live_ids(true, [&](const std::vector<int32_t>&) { ++offered; });
-        check(offered == 1, "a parked conversation with pictures is not offered");
+        int with_picture = 0;
+        cache.each_live_ids(true, [&](const std::vector<int32_t>&, const auto& imgs) {
+            ++offered;
+            if (imgs.size() == 1 && imgs[0].start == 2 && imgs[0].hash == 99) ++with_picture;
+        });
+        check(offered == 2 && with_picture == 1, "a parked conversation with pictures is offered with its pictures");
     }
     constexpr int64_t ctx = 8 + 6 + 16;
     check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");

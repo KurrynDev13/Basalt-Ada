@@ -113,14 +113,34 @@ Flow Request::read_prompt() {
     // a scored prompt, whose parts are its window's.
     stride_at.clear();
     if (runtime_.o.prompt_cache > 0 && ppl == nullptr) {
-        const int64_t last = turn_at > 0 ? turn_at : n - 1;
-        const int64_t pictures = media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id);
-        const int64_t from = std::max(at, pictures);
-        stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
+        // Strides cover the whole prompt, not only its tail past the last picture: a prompt whose final picture sits
+        // near its end (a chat with a screenshot after a long text) had `from` at that picture, leaving no position for
+        // a stride - not one periodic checkpoint, so a client whose timeout ends the 200K+ read repeated it forever.
+        // A stop that would open inside a picture's rows is dropped instead: the media path feeds those as one block.
+        const int64_t last = n - 1;
+        // Every stop, not only the deepest kStrides ones: those sat near the prompt's end, so a
+        // client timeout ending a long read before them left no periodic checkpoint at all and
+        // repeated the read from the root (1M context, a slow dual-road prefill, any prompt far
+        // longer than one timeout reads). The chain still keeps only its kStrides deepest
+        // (chain_stride_victim): each stop reached replaces the shallowest.
+        stride_at = stride_stops(at, last, root_at, prompt_checkpoint_rows(), (size_t) -1);
+        stride_at.erase(std::remove_if(stride_at.begin(), stride_at.end(),
+                                       [&](int64_t p) {
+                                           return p == turn_at || (p >= 0 && p < n && is_pad(ids[(size_t) p]));
+                                       }),
+                        stride_at.end());
     }
+    basalt::log::info("basalt serve", "prompt strides: n=%lld at=%lld root=%lld turn=%lld rows=%lld -> %zu stops",
+                      (long long) n, (long long) at, (long long) root_at, (long long) turn_at,
+                      (long long) prompt_checkpoint_rows(), stride_at.size());
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     std::sort(stops.begin(), stops.end());
+    {
+        std::string ss;
+        for (int64_t s : stops) { ss += std::to_string(s); ss += (stride_checkpoint(s) ? "* " : " "); }
+        basalt::log::info("basalt serve", "prompt stops: %s", ss.c_str());
+    }
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;

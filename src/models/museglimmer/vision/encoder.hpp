@@ -1,6 +1,8 @@
 // src/models/museglimmer/vision/encoder.hpp - the Muse Glimmer image encoder on the model's card, as the session drives it.
 #pragma once
 
+#include <mutex>
+
 #include "basalt/vision/encoder_region.hpp"
 #include "models/museglimmer/vision/vision.hpp"
 
@@ -36,6 +38,9 @@ public:
     void set_lender(basalt::vision::RegionLender lender);
     /// Model-owned allocation of region_bytes() bytes, borrowed exclusively between open and release.
     void set_workspace(uint8_t* workspace);
+    /// A dedicated VRAM pool held by the encoder for low-free-VRAM image reads (allocated after the load plan).
+    bool set_reserve_bytes(size_t bytes);
+    uint64_t reserve_bytes() const;
     uint64_t weights_bytes() const;
     /// The device bytes of the region for a picture of `cells` cells (default the largest picture).
     uint64_t region_bytes(int cells = 0) const;
@@ -60,6 +65,12 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
 };
+
+/// The process's one image encoder is shared by every session of a model: its borrowed region, its lender callbacks and
+/// its workspace are one state. A session holds this lock from before it lends the encoder until the region is
+/// released (dual-road sessions reading a picture at the same moment raced: one sized its picture for the room the
+/// other took, and one session's release gave back the other's buffers).
+std::mutex& encoder_mutex();
 
 /// The device bytes of the region for a picture of `cells` cells (0: the largest picture), from the geometry alone.
 uint64_t region_bytes(const Geometry& g, int cells = 0);

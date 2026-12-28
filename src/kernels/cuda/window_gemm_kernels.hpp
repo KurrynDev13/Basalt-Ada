@@ -3,6 +3,9 @@
 #pragma once
 
 #include "window_gemm.cuh"
+#if BASALT_CUDA_CC < 90
+#include "window_gemm_sm89.cuh"
+#endif
 
 namespace basalt::kernels::wgemm::detail {
 
@@ -17,6 +20,11 @@ const Kernel& nvfp4_swiglu();
 /// NVFP4 windows at every width: more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
 const Kernel& nvfp4_wide(int nt);
 const Kernel& nvfp4_swiglu_wide(int nt);
+
+#if BASALT_CUDA_CC < 90
+/// sm_89's NVFP4 windows of up to kAdaMaxT rows (window_gemm_sm89.cuh); `wide`: a run an SM (ada_runs).
+const Kernel& nvfp4_ada(bool pair, bool wide, int T);
+#endif
 
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;

@@ -10,7 +10,9 @@ namespace basalt::program::serve {
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
-    const int64_t want = std::min<int64_t>(n + cap, runtime_.o.max_context);
+    // 64 spare positions: a respelled prompt may grow a few tokens per reply the client sends back in another
+    // tokenization (Request::respell_prompt), and its pictures' places are checked against the cells this backs.
+    const int64_t want = std::min<int64_t>(n + cap + 64, runtime_.o.max_context);
     const bool batch = runtime_.admit_slot >= 0;
     mark_first_phase(FirstTokenTiming::Other);
     const basalt::model::Result r = batch ? rt_.pool_admit(b, want) : rt_.pool_back(b, want, b != 0);
@@ -198,6 +200,8 @@ Flow SessionRequest::read_to(int64_t to) {
         ck_to = turn_at;
         to = n - 1;
     }
+    basalt::log::info("basalt serve", "read_to %lld (at %lld, ck_to %lld, part %lld..%lld, n %lld)", (long long) to,
+                      (long long) at, (long long) ck_to, (long long) part_from, (long long) part_end, (long long) n);
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
     const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();

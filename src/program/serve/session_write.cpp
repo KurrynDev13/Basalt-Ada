@@ -501,6 +501,8 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
         return true;
     }
     keep_check(std::move(c));
+    basalt::log::info("basalt serve", "checkpoint saved at %lld (%s)", (long long) to,
+                      source == ConvCheckpoint::kRoot ? "root" : source == ConvCheckpoint::kPeriodic ? "stride" : "turn");
     return true;
 }
 

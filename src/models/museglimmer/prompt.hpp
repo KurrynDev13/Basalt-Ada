@@ -4,9 +4,7 @@
 // with per-token scales, the MLP's with the release's static input scales as the release's recipe runs it (decode stays
 // A16); the attention runs flash style over the caches (attn_prompt); the rest are the decode forward's kernels over all
 // the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
-// window and a chunk, so the chunk's keys go straight to their cells. An 8-bit pack's products (Pack::mx8) are W8A8 on
-// the FP8 block-scaled tensor cores (prefill/moe_mxfp8.hpp, a chunk's rows as one dense matrix's): every input rounded to
-// MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
+// window and a chunk, so the chunk's keys go straight to their cells.
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -21,31 +19,55 @@
 #include <string>
 #include <vector>
 
+namespace basalt::model { struct PrefillImageSpan; }
 namespace basalt::models::museglimmer {
 
 class MuseGlimmerModel;
 struct Geometry;
 struct DraftState;
 struct Mat;
+struct KvPager;
+
+/// Per-session DMA context passed to PromptPath for giant double-buffered cross-layer far_host PCIe staging.
+struct PromptDmaCtx {
+    const uint8_t* const* h_host_chunk_ptrs = nullptr; ///< flat [n_global][2 (0=K,1=V)][kMaxFarChunks]
+    int n_global = 0;
+    const uint32_t* h_page_table = nullptr;
+    uint8_t* far_stage_slab = nullptr;
+    size_t far_stage_slab_bytes = 0;
+    int64_t far_stage_cb = 0;
+    cudaStream_t far_stream = nullptr;
+    cudaEvent_t far_ready[2] = {nullptr, nullptr};
+    cudaEvent_t far_done[2] = {nullptr, nullptr};
+    KvPager* pager = nullptr;   ///< when KVMem selection is on, prefill also uses its page recall
+};
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
 public:
+    PromptPath();
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
-    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
-    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones; `paged`: a paged KV cache stays a strip).
+    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+                          bool paged = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
-               int l1 = -1);
+               int l1 = -1, const PromptDmaCtx* dma = nullptr);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
-    void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1);
+    void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1,
+                 const PromptDmaCtx* dma = nullptr);
+    /// Mixed text tokens + picture embedding spans in one prompt piece: embeds tokens, overwrites picture rows, then runs
+    /// forward once over the whole piece (same grid rules as chunk()/picture()).
+    void mixed(const int32_t* tokens, const basalt::model::PrefillImageSpan* images, int n_images, int rows, int64_t pos0,
+               const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false, int l1 = -1,
+               const PromptDmaCtx* dma = nullptr);
     /// The positions pos0 .. pos0 + rows - 1 on the card for forward() (staged before the call returns), queued on `st`.
     const int32_t* positions(int rows, int64_t pos0, cudaStream_t st);
     /// [vision] The buffers go back to the driver while a request's pictures are encoded (park) and come back after
@@ -64,12 +86,11 @@ public:
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
-    /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input
-    /// (an STQ layer's and an 8-bit pack's: xn_rows(), the normed fp32 rows, in place of both).
+    /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                 bool paced);
+                 bool paced, const PromptDmaCtx* dma = nullptr);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
-    float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
+    float* xn_rows() const { return tmp_; }    ///< the next STQ layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
@@ -77,8 +98,10 @@ private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, cudaStream_t st);
     size_t stage_bytes_ = 0;
+    float* ml_acc_ = nullptr;   // [kChunk][n_head][2] cross-strip (m, l) accumulator when paged
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+                bool paged = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
@@ -104,6 +127,9 @@ private:
     int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
     int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
+    uint32_t* picked_bits_ = nullptr;                           // 4 KiB device bitmap for KVMem prefill recall
+    int32_t* active_tiles_ = nullptr;                           // [kMaxActiveTiles] device compact KVMem prefill tile list
+    int32_t* active_count_ = nullptr;                           // device active tile count
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
@@ -119,6 +145,15 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    // Lazy host pinned bounce ring + parallel gather pool for fragmented far-host DMA runs (> 8 runs)
+    struct BouncePool;
+    uint8_t* h_bounce_k_[2] = {nullptr, nullptr};
+    uint8_t* h_bounce_v_[2] = {nullptr, nullptr};
+    bool bounce_in_flight_[2] = {false, false};
+    size_t bounce_plane_bytes_ = 0;
+    std::unique_ptr<BouncePool> bounce_pool_;
+    bool ensure_bounce(size_t plane_bytes);
+    void free_bounce();
 };
 
 }  // namespace basalt::models::museglimmer

@@ -3,18 +3,22 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
-#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
 namespace basalt::models::museglimmer {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
-// The global layers' launch bound: a power of two at least the keys of the call's last position.
+// The global layers' launch bound: power of two up to 32768, then 16384-cell steps so streamed far-KV prefetch
+// transfers only the active prefix rather than doubling at 65K -> 128K.
 int64_t Session::full_keys_of(int64_t last) {
-    int64_t k = 1024;
-    while (k < last + 1) k <<= 1;
-    return k;
+    const int64_t need = last + 1;
+    if (need <= 32768) {
+        int64_t k = 1024;
+        while (k < need) k <<= 1;
+        return k;
+    }
+    return ((need + 16383) / 16384) * 16384;
 }
 
 // A call's tokens and positions to the card (pos0.., or every row's own in `positions`); returns the global layers'
@@ -33,7 +37,13 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
     cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
     staged_h_ = io;
-    return full_keys_of(last);
+    if (pager_ && pager_->kvmem) pager_->stage_step_meta(pos0, last, stream_);
+    int64_t fk = full_keys_of(last);
+    if (!view_ && !m_.cut().split() && pager_ && pager_->kvmem &&
+        x_->far_stage_k[0] != nullptr && fk > m_.kv_resident() && rows <= kRows && !caches_.empty()) {
+        fk = m_.kv_resident() + m_.kv_far_budget() + 128;
+    }
+    return fk;
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
@@ -105,8 +115,6 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
     }
 }
 
-// y [rows][m.rows], its rows `ld_y` apart, = m times the bf16 rows of `act` (window_gemm.hpp's). An 8-bit pack's matrix
-// (`ld_y` is m.rows): the rows widened to fp32 (exact), rounded to Q8_1 and multiplied on the MXFP8 decode kernel, W8A8.
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
     if (m_.pack().mx8) {
         bk::to_f32(static_cast<const uint16_t*>(act), x.mx_in, (int64_t) rows * m.K, st);
@@ -137,19 +145,20 @@ void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStre
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
-// weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
+// weights against bf16 activations (A16).
 void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
-    embed_tokens(m_, tok, rows, x.x, stream_);
+    const Mat& em = m_.embedding();
+    embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    m_.head_gemm(x.act, head, x.hraw, hm.rows, x.ws, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
 }
 
@@ -161,9 +170,42 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
+    const int64_t kv_near = m_.kv_resident();
+    const bool use_far_stage = !view_ && !m_.cut().split() && x.far_stage_k[0] != nullptr &&
+                               m_.kv_streaming() && m_.kv_pager() == KvPagerMode::Off && full_keys > kv_near && !caches_.empty();
+    const bool use_kvmem = !view_ && !m_.cut().split() && pager_ && pager_->kvmem &&
+                           x.far_stage_k[0] != nullptr && full_keys > kv_near && rows <= kRows && !caches_.empty();
+    int gl[64];
+    int n_gl = 0;
+    size_t far_copy_bytes = 0;
+    if (use_far_stage) {
+        const int64_t copy_cells = std::min<int64_t>(std::min<int64_t>(full_keys, m_.context()) - kv_near, x.far_stage_cells);
+        far_copy_bytes = (size_t) std::max<int64_t>(copy_cells, 0) * (size_t) x.far_stage_cb;
+        for (int l = l0; l < l1 && n_gl < 64; ++l)
+            if (!g_.swa[(size_t) l] && far_host_k_[(size_t) l] != nullptr) gl[n_gl++] = l;
+    } else if (use_kvmem) {
+        for (int l = l0; l < l1 && n_gl < 64; ++l)
+            if (!g_.swa[(size_t) l] && caches_[(size_t) l].far_k_chunks != nullptr) gl[n_gl++] = l;
+    }
+    auto prefetch_gl = [&](int gi) {
+        const int slot = gi & 1;
+        const int l = gl[gi];
+        cudaMemcpyAsync(x.far_stage_k[slot], far_host_k_[(size_t) l], far_copy_bytes, cudaMemcpyHostToDevice, x.far_stream);
+        cudaMemcpyAsync(x.far_stage_v[slot], far_host_v_[(size_t) l], far_copy_bytes, cudaMemcpyHostToDevice, x.far_stream);
+        cudaEventRecord(x.far_ready[slot], x.far_stream);
+    };
+    if (use_far_stage && n_gl > 0 && far_copy_bytes > 0) {
+        cudaEventRecord(x.far_start, st);
+        cudaStreamWaitEvent(x.far_stream, x.far_start, 0);
+        prefetch_gl(0);
+    }
+    int gi = 0;
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
+        const bool staged_far = use_far_stage && n_gl > 0 && far_copy_bytes > 0 && gi < n_gl && gl[gi] == l;
+        const bool kvmem_layer = use_kvmem && gi < n_gl && gl[gi] == l;
+        const int fslot = gi & 1;
         Prep p;
         p.q = x.qg;
         float* gate = x.qg + qd;
@@ -189,10 +231,20 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
         p.warm_keys = kWarmKeys;
+        if (staged_far) {
+            cudaStreamWaitEvent(st, x.far_ready[fslot], 0);
+            p.kv.c[0].far_mirror_k = x.far_stage_k[fslot];
+            p.kv.c[0].far_mirror_v = x.far_stage_v[fslot];
+        }
         attn_prep(p, rows, st);
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = gate, a.ld_gate = p.ldq, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
+        if (staged_far) {
+            a.kv.c[0].far_k = x.far_stage_k[fslot];
+            a.kv.c[0].far_v = x.far_stage_v[fslot];
+            a.kv.c[0].far_device = true;
+        }
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
         a.act = x.act;
@@ -209,8 +261,62 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             zha::attend(m_.hierarchy()[l], {a.pos, a.q, s.n_head, 1.f, w.stq_o.blob ? x.attn_scr : nullptr,
                                            nullptr, nullptr, nullptr, a.gate, a.ld_gate,
                                            w.stq_o.blob ? nullptr : a.act}, rows, st);
+        } else if (kvmem_layer) {
+            // Event Fork-Join on far_stream: P0/P1/P2 route -> differential gather -> slot-indexed far MMA overlapped with near VRAM MMA
+            cudaEventRecord(x.far_ready[fslot], st);
+            cudaStreamWaitEvent(x.far_stream, x.far_ready[fslot], 0);
+            const size_t B = (size_t) pager_->far_budget_pages;
+            const size_t layer_bk_bytes = (size_t) pager_->max_pages * (size_t) pager_->n_kv * (4 * kHeadDim);
+            KvMemLayerHdr* lhdr = pager_->d_layer_hdr + gi;
+            int32_t* cached_fp = pager_->d_cached_fp + (size_t) gi * B;
+            int32_t* active_slots = pager_->d_active_slots + (size_t) gi * B;
+            int32_t* gather_src_fp = pager_->d_gather_src_fp + (size_t) gi * B;
+            int32_t* gather_dst_slot = pager_->d_gather_dst_slot + (size_t) gi * B;
+            KvMemRouteArgs ra{};
+            ra.q = x.qp;
+            ra.bbox_k_layer = static_cast<const uint8_t*>(pager_->d_bbox_k) + (size_t) gi * layer_bk_bytes;
+            ra.page_table = pager_->d_page_table;
+            ra.hdr = pager_->d_hdr;
+            ra.layer_hdr = lhdr;
+            ra.far_valid_fp = pager_->d_far_valid_fp;
+            ra.far_valid_lp = pager_->d_far_valid_lp;
+            ra.lrfu_score = pager_->d_lrfu_score;
+            ra.head_max_ord = pager_->d_head_max_ord;
+            ra.route_subbox = pager_->d_route_subbox;
+            ra.route_scores = pager_->d_route_scores;
+            ra.lp_scores = pager_->d_lp_scores;
+            ra.cached_fp = cached_fp;
+            ra.cached_age = pager_->d_cached_age + (size_t) gi * B;
+            ra.active_slots = active_slots;
+            ra.gather_src_fp = gather_src_fp;
+            ra.gather_dst_slot = gather_dst_slot;
+            ra.hit_counts = pager_->d_hit_counts;
+            ra.sh = s;
+            ra.max_pages = pager_->max_pages;
+            ra.far_budget_pages = pager_->far_budget_pages;
+            kvmem_route(ra, rows, x.far_stream);
+            kvmem_gather(a.kv.c[0].far_k_chunks, a.kv.c[0].far_v_chunks, a.kv.c[0].far_cs, pager_->pl.cell_bytes,
+                         lhdr, gather_src_fp, gather_dst_slot, pager_->far_budget_pages,
+                         x.far_stage_k[gi], x.far_stage_v[gi], x.far_stream);
+            attn_kvmem_far(a, lhdr, active_slots, x.far_stage_k[gi], x.far_stage_v[gi], a.kv.c[0].far_cs,
+                           rows, x.far_stream);
+            cudaEventRecord(x.far_done[fslot], x.far_stream);
+
+            attn_kvmem_near(a, pager_->d_hdr, pager_->d_near_sealed_pp, rows, st);
+            cudaStreamWaitEvent(st, x.far_done[fslot], 0);
+            attn_kvmem_merge(a, pager_->d_hdr, lhdr, rows, st);
+            ++gi;
         } else {
             attn_rows(a, qd, rows, st);
+            if (staged_far) {
+                cudaEventRecord(x.far_done[fslot], st);
+                if (gi + 1 < n_gl) {
+                    const int next_slot = (gi + 1) & 1;
+                    if (gi + 1 >= 2) cudaStreamWaitEvent(x.far_stream, x.far_done[next_slot], 0);
+                    prefetch_gl(gi + 1);
+                }
+                ++gi;
+            }
         }
         if (a.stq_suh) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.attn_scr, false, x.tmp, E, rows, x.stq, st);

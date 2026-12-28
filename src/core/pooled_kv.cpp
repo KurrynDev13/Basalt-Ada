@@ -108,6 +108,7 @@ int64_t PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells
     }
     at.clear();
     if (pos == 0) return 0;
+    if (cells_index_ < 0) cells_index_ = (int) arrays_.size();   // first add_cells range is the full-attention KV
     uint8_t* base = static_cast<uint8_t*>(add(pos, cells, err));
     if (!base) return 0;
     if (stride_ == 0) stride_ = (int64_t) pos;
@@ -136,7 +137,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
-    uint64_t grow = backed_ == 0 ? unmapped_ : 0;
+    uint64_t grow = (backed_ == 0 && !detached_) ? unmapped_ : 0;
     const uint64_t extra = grow;
     for (size_t i = 0; i < arrays_.size(); ++i) grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     if (!shared.pool.take(grow)) {
@@ -174,8 +175,51 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     return true;
 }
 
+bool PooledKv::detach_cells(SharedKvPool& shared, std::vector<uint8_t>& host, std::string& err) {
+    if (detached_ || cells_index_ < 0 || backed_ <= 0) return true;
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = "the device did not synchronize for the KV spill";
+        return false;
+    }
+    ElasticArray& a = *arrays_[(size_t) cells_index_];
+    const uint64_t bytes = a.backed();
+    if (bytes == 0) return true;
+    host.resize((size_t) bytes);
+    if (cudaMemcpy(host.data(), a.data(), (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        host.clear();
+        err = "the full-attention KV could not be copied to host memory";
+        return false;
+    }
+    {
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        const uint64_t before = a.backed();
+        a.trim(0, &shared.reservoir);
+        shared.pool.give(before - a.backed());
+    }
+    detached_positions_ = backed_;
+    backed_ = 0;
+    detached_ = true;
+    return true;
+}
+
+bool PooledKv::reattach_cells(SharedKvPool& shared, const std::vector<uint8_t>& host, void* stream, bool& refused, std::string& err) {
+    if (!detached_) return true;
+    const int64_t positions = detached_positions_;
+    if (!back(positions, shared, stream, refused, err)) return false;
+    ElasticArray& a = *arrays_[(size_t) cells_index_];
+    if (host.size() > a.backed() ||
+        cudaMemcpyAsync(a.data(), host.data(), host.size(), cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess ||
+        cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) {
+        err = "the full-attention KV could not be copied back to the card";
+        return false;
+    }
+    detached_positions_ = 0;
+    detached_ = false;
+    return true;
+}
+
 void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
-    if (arrays_.empty() || positions >= backed_) return;
+    if (arrays_.empty() || (positions >= backed_ && !(positions == 0 && detached_))) return;
     if (positions < 0) positions = 0;
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t freed = 0;
@@ -186,6 +230,10 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     }
     shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
     backed_ = positions;
+    if (positions == 0 && detached_) {
+        detached_ = false;
+        detached_positions_ = 0;
+    }
 }
 
 uint64_t PooledKv::backing() const {

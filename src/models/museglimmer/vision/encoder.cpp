@@ -1,7 +1,9 @@
+#include <mutex>
 // src/models/museglimmer/vision/encoder.cpp - see encoder.hpp.
 #include "models/museglimmer/vision/encoder.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
@@ -23,7 +25,7 @@ namespace {
 
 constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4 = 45, kTypeMxfp8 = 46;
 constexpr int kPatchRow = 2 * 3 * 14 * 14;
-constexpr int kChunk = 2048;                    // rows of a product's chunk
+constexpr int kChunk = 512;                     // rows of a product's chunk (bounded so a picture's region stays small)
 constexpr int kWindow = 32;                      // patches a window side
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
 
@@ -62,7 +64,7 @@ struct ImageEncoder::Impl {
     Slices ls{};
     // the globals' offsets
     uint64_t g_patch = 0, g_pos = 0, g_pre_w = 0, g_pre_b = 0, g_post_w = 0, g_post_b = 0, g_fc1 = 0, g_fc2 = 0, g_proj = 0,
-             g_bytes = 0;
+             g_bytes = 0, g_work = 0;   // g_bytes: whole host globals; g_work: the part kept on the card
     std::vector<float> up_scale;   // each layer's fc1 tensor scale
     uint8_t* host = nullptr;       // page-locked: globals, then every layer
     uint64_t host_bytes = 0;
@@ -72,6 +74,10 @@ struct ImageEncoder::Impl {
     bool lent = false;
     uint8_t* base = nullptr;       // the open region
     uint8_t* workspace = nullptr;
+    uint8_t* reserve = nullptr;    // dedicated encoder VRAM pool (cannot be stolen by other processes)
+    uint64_t reserve_bytes = 0;
+    uint64_t target_reserve = 0;   // size to re-arm after a larger picture had to borrow the reserve
+    bool rearm_pending = false;
     int region_patches = 0;
     cudaStream_t s = nullptr, cs = nullptr;
     cudaEvent_t ready[2] = {}, freed[2] = {};
@@ -107,7 +113,7 @@ struct ImageEncoder::Impl {
             return p;
         };
         const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width, m = n / 4;
-        r.globals = take(g_bytes);
+        r.globals = take(g_work);
         r.layer[0] = take(ls.bytes);
         r.layer[1] = take(ls.bytes);
         r.fc1w = g.bf16 ? nullptr : (uint16_t*) take((uint64_t) F * W * 2);
@@ -143,12 +149,21 @@ struct ImageEncoder::Impl {
         if (s) cudaStreamDestroy(s);
         if (cs) cudaStreamDestroy(cs);
         if (host) cudaFreeHost(host);
+        if (reserve) cudaFree(reserve);
+    }
+    void release_reserve() {
+        if (!reserve) return;
+        if (s) cudaStreamSynchronize(s);
+        if (cs) cudaStreamSynchronize(cs);
+        cudaFree(reserve);
+        reserve = nullptr;
+        reserve_bytes = 0;
     }
     void drop() {
         if (!base) return;
         if (s) cudaStreamSynchronize(s);
         if (cs) cudaStreamSynchronize(cs);
-        if (!workspace) cudaFree(base);
+        if (base != reserve && base != workspace) cudaFree(base);
         base = nullptr;
         region_patches = 0;
     }
@@ -156,9 +171,19 @@ struct ImageEncoder::Impl {
         if (base && region_patches >= n) return true;
         drop();
         const uint64_t bytes = carve(nullptr, n).bytes;
+        if (reserve && bytes <= reserve_bytes) {
+            base = reserve;
+            region_patches = n;
+            const Region r = carve(base, n);
+            return cuda_ok(cudaMemcpyAsync(r.globals, host, g_work, cudaMemcpyHostToDevice, s), "the encoder's weights", err) &&
+                   cuda_ok(cudaMemcpyAsync(r.inv, inv_freq, sizeof inv_freq, cudaMemcpyHostToDevice, s), "the encoder's tables", err) &&
+                   cuda_ok(cudaStreamSynchronize(s), "the encoder's weights", err);
+        }
         if (lender.room) {
-            lent = true;
             if (!lender.room(bytes, err)) return false;
+            lent = true;
+        } else if (reserve && bytes > reserve_bytes) {
+            release_reserve();
         }
         base = workspace;
         if (!base && cudaMalloc((void**) &base, bytes) != cudaSuccess) {
@@ -169,7 +194,7 @@ struct ImageEncoder::Impl {
         }
         region_patches = n;
         const Region r = carve(base, n);
-        return cuda_ok(cudaMemcpyAsync(r.globals, host, g_bytes, cudaMemcpyHostToDevice, s), "the encoder's weights", err) &&
+        return cuda_ok(cudaMemcpyAsync(r.globals, host, g_work, cudaMemcpyHostToDevice, s), "the encoder's weights", err) &&
                cuda_ok(cudaMemcpyAsync(r.inv, inv_freq, sizeof inv_freq, cudaMemcpyHostToDevice, s), "the encoder's tables", err) &&
                cuda_ok(cudaStreamSynchronize(s), "the encoder's weights", err);
     }
@@ -178,6 +203,19 @@ struct ImageEncoder::Impl {
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 void ImageEncoder::set_workspace(uint8_t* workspace) { impl_->workspace = workspace; }
+bool ImageEncoder::set_reserve_bytes(size_t bytes) {
+    if (!impl_ || bytes == 0) return true;
+    if (impl_->reserve && impl_->reserve_bytes >= bytes) return true;
+    impl_->release_reserve();
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) { cudaGetLastError(); return false; }
+    impl_->reserve = static_cast<uint8_t*>(p);
+    impl_->reserve_bytes = bytes;
+    impl_->target_reserve = bytes;
+    impl_->rearm_pending = false;
+    return true;
+}
+uint64_t ImageEncoder::reserve_bytes() const { return impl_ ? impl_->reserve_bytes : 0; }
 
 const Geometry& ImageEncoder::geometry() const { return impl_->g; }
 void ImageEncoder::set_lender(basalt::vision::RegionLender lender) {
@@ -192,6 +230,16 @@ void ImageEncoder::release() {
     if (impl_->lent) {
         impl_->lent = false;
         if (impl_->lender.give_back) impl_->lender.give_back();
+    }
+    if ((impl_->rearm_pending || (impl_->target_reserve && !impl_->reserve)) && impl_->target_reserve) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, (size_t) impl_->target_reserve) == cudaSuccess) {
+            impl_->reserve = static_cast<uint8_t*>(p);
+            impl_->reserve_bytes = impl_->target_reserve;
+            impl_->rearm_pending = false;
+        } else {
+            cudaGetLastError();
+        }
     }
 }
 
@@ -228,6 +276,7 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
         o += align(w.widen ? w.bytes * 2 : w.bytes);
     }
     m.g_bytes = o;
+    m.g_work = m.g_fc1;   // the adapter's weights (fc1, fc2, projection) are streamed at the end, not resident
     Slices& ls = m.ls;
     o = 0;
     auto slice = [&](uint64_t b) {
@@ -249,6 +298,11 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     ls.down_b = slice((uint64_t) W * 4);
     ls.bytes = o;
     return globals;
+}
+
+std::mutex& encoder_mutex() {
+    static std::mutex m;
+    return m;
 }
 
 uint64_t region_bytes(const Geometry& g, int cells) {
@@ -362,13 +416,63 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     src.h = img.h;
     src.px = std::move(img.rgb);
     composite_white(src, alpha);
-    const ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
-    const Rgb pic = resize_lanczos(src, p.w(), p.h());
-    if (!run(pic, nullptr, 1, rows, err)) return false;
-    w = p.w();
-    h = p.h();
-    n_rows = p.cells();
-    return true;
+    ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
+    const Geometry& g = impl_->g;
+    const uint64_t reserve = 8ull << 20;
+    // Largest cell count of this picture whose region fits `avail` bytes, after the lender parked what it can. The
+    // monotonic region size lets the search stay one pass; 1 cell is the floor (the adapter still runs on one patch group).
+    auto fitting_plan = [&](int max_cells, uint64_t avail, ImagePlan& out) -> bool {
+        if (avail == 0) return false;
+        int lo = 1, hi = max_cells, best = 0;
+        while (lo <= hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (vision::region_bytes(g, mid) + reserve <= avail) { best = mid, lo = mid + 1; }
+            else { hi = mid - 1; }
+        }
+        if (best < 1) best = 1;
+        out = plan_image(src.w, src.h, best);
+        return out.cells() < max_cells;
+    };
+    // A picture sized for the model's largest may need more room than the card has beside a running conversation: ask the
+    // lender what it can lend and, when short, keep the largest cell count of the same picture whose region fits it.
+    if (impl_->lender.avail) {
+        const uint64_t full = vision::region_bytes(g, p.cells());
+        const uint64_t avail = impl_->lender.avail(full);
+        ImagePlan smaller;
+        if (fitting_plan(p.cells(), avail, smaller)) {
+            basalt::log::info("basalt museglimmer",
+                              "image sized for the card's room: %dx%d cells (%d -> %d tokens), region %.1f MiB of %.1f MiB lent",
+                              smaller.cols, smaller.rows, p.cells(), smaller.cells(),
+                              (double) vision::region_bytes(g, smaller.cells()) / 1048576.0, (double) avail / 1048576.0);
+            p = smaller;
+        }
+    }
+    // Try the plan that fits; if the lender still cannot leave the region's room (transient free-memory drift between the
+    // avail measurement and open()), drop to a smaller plan and retry rather than failing the request outright. Each
+    // retry re-parks whatever the previous attempt left, so it measures the same room the lender's room() check uses.
+    std::string last_err;
+    for (int attempt = 0; ; ++attempt) {
+        const Rgb pic = resize_lanczos(src, p.w(), p.h());
+        if (run(pic, nullptr, 1, rows, err)) {
+            w = p.w();
+            h = p.h();
+            n_rows = p.cells();
+            return true;
+        }
+        last_err = err;
+        if (!impl_->lender.avail || p.cells() <= 1) break;
+        const uint64_t avail = impl_->lender.avail(vision::region_bytes(g, p.cells()));
+        ImagePlan smaller;
+        if (!fitting_plan(p.cells(), avail, smaller) || smaller.cells() >= p.cells()) break;
+        basalt::log::info("basalt museglimmer",
+                          "image retried smaller for the card's room: %dx%d cells (%d -> %d tokens), region %.1f MiB of %.1f MiB lent",
+                          smaller.cols, smaller.rows, p.cells(), smaller.cells(),
+                          (double) vision::region_bytes(g, smaller.cells()) / 1048576.0, (double) avail / 1048576.0);
+        p = smaller;
+        if (attempt >= 8) break;   // the grid halves at most a handful of times; guard against a misbehaving lender
+    }
+    err = last_err;
+    return false;
 }
 
 bool ImageEncoder::encode_frames(const std::vector<uint8_t>& frames, int n, int w, int h,
@@ -458,9 +562,9 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
     cublasSetWorkspace(m.blas, r.ws, kCublasWorkspace);
     // Y[rows][outn] = alpha X[rows][in] . Wt[outn][in]^T
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows, int in, int outn, cudaDataType in_t, cudaDataType w_t,
-                      float alpha) {
+                      float alpha, int ldc = 0) {
         return ok && blas_ok(cublasGemmEx(m.blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows, in, &alpha, Wt, w_t, in, X, in_t, in,
-                                          &zero, Y, CUDA_R_32F, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                                          &zero, Y, CUDA_R_32F, ldc > 0 ? ldc : outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                              "an encoder product", err);
     };
     int planned = -1;
@@ -591,12 +695,28 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         }
         float* a1 = (float*) r.big2;
         uint16_t* h1 = (uint16_t*) r.x;
-        linear(sh, G0 + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        // The adapter's weights (fc1, fc2, projection) stay in page-locked RAM: each is streamed through a finished layer's
+        // buffer a tile of output columns at a time, so the card's region does not hold them.
+        uint8_t* wbuf = r.layer[0];
+        const uint64_t wcap = m.ls.bytes;
+        auto stream_linear = [&](const void* X, uint64_t host_off, void* Y, int rows, int in, int outn, int ldc) {
+            const uint64_t fit = wcap / ((uint64_t) in * 2);
+            const int tile = (int) std::max<uint64_t>(1, std::min<uint64_t>((uint64_t) outn, fit / 64 * 64 ? fit / 64 * 64 : fit));
+            const uint8_t* src = m.host + host_off;
+            for (int o = 0; ok && o < outn; o += tile) {
+                const int oc = std::min(tile, outn - o);
+                ok = cuda_ok(cudaMemcpyAsync(wbuf, src + (uint64_t) o * (uint64_t) in * 2, (size_t) oc * (size_t) in * 2,
+                                             cudaMemcpyHostToDevice, s), "an adapter's weights", err);
+                if (ok && !linear(X, wbuf, static_cast<uint8_t*>(Y) + (size_t) o * 4, rows, in, oc, CUDA_R_16BF, CUDA_R_16BF, 1.f, ldc))
+                    break;
+            }
+        };
+        stream_linear(sh, m.g_fc1, a1, nm, 4 * W, P, P);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
-        linear(h1, G0 + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        stream_linear(h1, m.g_fc2, a1, nm, P, P, P);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
         float* y = (float*) r.big1;
-        linear(h1, G0 + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        stream_linear(h1, m.g_proj, y, nm, P, E, E);
         if (ok) launch_rms(y, nm, E, g.text_eps, s);
         out.resize((size_t) nm * E);
         ok = ok && cuda_ok(cudaMemcpyAsync(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err);

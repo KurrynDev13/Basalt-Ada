@@ -75,6 +75,24 @@ constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
                              : (int64_t) n_kv * hd * kv_elem_bytes(t);
 }
 
+/// Paged KV cache constants (64-token pages; 32256 = 21 * 1536 divides 64, 96 and 32 cleanly).
+constexpr int kKvPageCells = 64;
+constexpr int kKvPageShift = 6;
+constexpr int kKvPageMask = kKvPageCells - 1;
+constexpr uint32_t kPageInFar = 0x80000000u;
+constexpr uint32_t kPageInvalid = 0xffffffffu;
+constexpr int64_t kPromptStripCells = 24576;
+constexpr int kPromptDmaMaxPages = 1024;   ///< 24576 / 64 = 384 <= 1024 pages per prompt strip
+
+/// Lazy 64K-cell pinned far-KV chunks (up to 32 chunks = 2M far cells).
+constexpr int kFarChunkPages = 1024;                           ///< 64K tokens per lazy pinned chunk
+constexpr int kFarChunkPageShift = 10;
+constexpr int kFarChunkPageMask = kFarChunkPages - 1;
+constexpr int kFarChunkCells = kFarChunkPages * kKvPageCells;  ///< 65536 cells
+constexpr int kFarChunkCellShift = 16;
+constexpr int kFarChunkCellMask = kFarChunkCells - 1;
+constexpr int kMaxFarChunks = 32;                              ///< up to 2M far cells
+
 /// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a global
 /// layer's cap is its context, so the cell is the position).
 struct SegKv {
@@ -84,7 +102,58 @@ struct SegKv {
     /// Bytes from one cell to the next in `k` and in `v`: a conversation's caches in one range, a position's cells side by
     /// side (core::PooledKv::add_cells). 0: [cap][n_kv][hd] alone.
     int64_t cs = 0, vcs = 0;
+    /// Optional K/V streaming (--kv-resident): cells [0, near) live in VRAM (`k`/`v`), cells [near, cap) in mapped
+    /// pinned-RAM (`far_k`/`far_v`, stride `far_cs`). `near == 0` disables streaming.
+    void* far_k = nullptr;
+    void* far_v = nullptr;
+    /// Optional VRAM staging mirror written alongside far_k/far_v in prep_kernel so async-prefetched staging stays
+    /// coherent with the current decode window's newly written cells.
+    void* far_mirror_k = nullptr;
+    void* far_mirror_v = nullptr;
+    int64_t kv_near = 0;
+    int64_t far_cs = 0;
+    bool far_device = false;   ///< true when far_k/far_v point to VRAM staging (enables cp.async in attn_mma)
+    /// Optional logical->physical 64-token page table (device ptr, [max_pages]); bit 31 = in_far. Null when --kv-pager off.
+    const uint32_t* page_table = nullptr;
+    /// Optional 2-level lazy pinned far chunk table (device array [kMaxFarChunks] of mapped chunk base ptrs). Null when --kv-pager off.
+    uint8_t* const* far_k_chunks = nullptr;
+    uint8_t* const* far_v_chunks = nullptr;
 };
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline uint8_t* far_cell_ptr(const SegKv& c, bool is_v, int64_t phys_cell) {
+    if (c.far_k_chunks) {
+        uint8_t* const* tab = is_v ? c.far_v_chunks : c.far_k_chunks;
+        return tab[phys_cell >> kFarChunkCellShift] + (phys_cell & kFarChunkCellMask) * c.far_cs;
+    }
+    return static_cast<uint8_t*>(is_v ? c.far_v : c.far_k) + phys_cell * c.far_cs;
+}
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline uint8_t* kv_cell_mut(const SegKv& c, bool is_v, int64_t cell, int64_t fallback_stride) {
+    if (c.page_table) {
+        const uint32_t entry = c.page_table[cell >> kKvPageShift];
+        const int64_t phys_cell = ((int64_t) (entry & 0x7fffffffu) << kKvPageShift) | (cell & kKvPageMask);
+        if (entry & kPageInFar) {
+            return far_cell_ptr(c, is_v, phys_cell);
+        }
+        const int64_t st = is_v ? (c.vcs ? c.vcs : fallback_stride) : (c.cs ? c.cs : fallback_stride);
+        return static_cast<uint8_t*>(is_v ? c.v : c.k) + phys_cell * st;
+    }
+    if (c.kv_near > 0 && cell >= c.kv_near) {
+        return static_cast<uint8_t*>(is_v ? c.far_v : c.far_k) + (cell - c.kv_near) * c.far_cs;
+    }
+    const int64_t st = is_v ? (c.vcs ? c.vcs : fallback_stride) : (c.cs ? c.cs : fallback_stride);
+    return static_cast<uint8_t*>(is_v ? c.v : c.k) + cell * st;
+}
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline const uint8_t* kv_cell_ptr(const SegKv& c, bool is_v, int64_t cell, int64_t fallback_stride) {
+    return kv_cell_mut(c, is_v, cell, fallback_stride);
+}
 /// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
 /// (0: end to end).
 #if defined(__CUDACC__)
@@ -180,6 +249,10 @@ void attn_decode(const Attn& a, int rows, void* stream);
 /// rows), flash style on the fp16 tensor cores (q, k, v and the probabilities rounded to fp16; fp32 products and
 /// softmax), the output times sigmoid(gate). The key tiles sit on a fixed grid of positions, so a row's result does not
 /// depend on the call's other rows.
+struct DmaSlotMap {
+    int16_t slot[kPromptDmaMaxPages];
+};
+
 struct AttnPrompt {
     const float* q = nullptr;            ///< [rows][n_head][hd], prepared
     int64_t pos0 = 0;
@@ -192,8 +265,123 @@ struct AttnPrompt {
     void* stage_k = nullptr;
     void* stage_v = nullptr;
     size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
+    float* ml_acc = nullptr;            ///< [rows][n_head][2] cross-strip (m, l) accumulator when context > kPromptStripCells
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
+void attn_prompt_stage_dma(const AttnPrompt& p, const uint8_t* dma_k, const uint8_t* dma_v,
+                           int64_t strip_k0, int strip_cells, const DmaSlotMap& smap, void* stream);
+/// Stage one strip directly from the paged KV cache, reading only near pages and the far pages whose bit is
+/// set in `picked_fp` (zero-copy mapped host far pages; no host bounce or DMA slab). Selected pages sit at
+/// their own local cell positions in the strip buffer. `picked_fp` has 1024 words (32768 physical pages).
+void attn_prompt_stage_kvmem(const AttnPrompt& p, int64_t strip_k0, int strip_cells,
+                             const uint32_t* picked_fp, void* stream);
+// Compact KVMem prefill: build the list of active 32-key tiles for this strip/layer (near + picked far pages only),
+// stage only those active tiles' cells, and run attention over just that list instead of scanning the whole history.
+constexpr int kMaxActiveTiles = 4096;
+constexpr int kPromptTileKeys = 32;
+void attn_prompt_build_active_kvmem(const AttnPrompt& p, int64_t valid_cells,
+                                    const uint32_t* picked_fp, int32_t* active_tiles, int32_t* active_count, void* stream);
+void attn_prompt_stage_kvmem_active(const AttnPrompt& p, int stage_cells, int active_start,
+                                    const int32_t* active_tiles, const int32_t* active_count, void* stream);
+void attn_prompt_run_strip(const AttnPrompt& p, int rows, int64_t strip_k0, int strip_cells,
+                           bool single_strip, bool first_strip, bool last_strip, bool stage_from_kv, void* stream,
+                           const uint32_t* page_allow = nullptr, const uint32_t* picked_fp = nullptr,
+                           const int32_t* active_tiles = nullptr, const int32_t* active_count = nullptr,
+                           int active_start = 0);
+
+// ---- KV pager kernels (kv_pager.cu) -----------------------------------------------------------------------------------
+
+constexpr int kMaxGlobalLayers = 32;
+struct PagerLayers {
+    void* near_k[kMaxGlobalLayers] = {};
+    void* near_v[kMaxGlobalLayers] = {};
+    uint8_t* const* far_k_chunks[kMaxGlobalLayers] = {};
+    uint8_t* const* far_v_chunks[kMaxGlobalLayers] = {};
+    int64_t near_cs = 0;
+    int64_t far_cs = 0;
+    int32_t cell_bytes = 0;
+    int n_layers = 0;
+#if defined(__CUDACC__)
+    __device__ __forceinline__ uint8_t* far_ptr(int li, bool is_v, int32_t fp, int off) const {
+        const int cid = fp >> kFarChunkPageShift;
+        const int64_t cell_in_chunk = ((int64_t) (fp & kFarChunkPageMask) << kKvPageShift) | off;
+        return (is_v ? far_v_chunks[li] : far_k_chunks[li])[cid] + cell_in_chunk * far_cs;
+    }
+#endif
+};
+void copy_page_near_to_far(const PagerLayers& pl, int32_t pp, int32_t fp, void* stream);
+void copy_page_far_to_near(const PagerLayers& pl, int32_t fp, int32_t pp, void* stream);
+void swap_pages_near_far(const PagerLayers& pl, int32_t pp, int32_t fp, void* stream);
+
+// ---- KVMem selective async streaming (v2.1: FP8 dual lookahead AABB + Post-TopK anchor ride + 13-layer sticky diff) ---
+
+constexpr int kKvMemNearChunks = 32;           ///< near chunks sit in [0, 32), far chunks in [32, 64) of attn_scr
+constexpr int kMaxStickyPages = 1024;          ///< max far_budget_pages supported by smem sticky diff (64K tokens)
+constexpr float kBboxRadiusAlpha = 0.65f;      ///< damped AABB radius weight around true 32-token mean (mu + alpha * half_width)
+constexpr float kRouteScoreDropoff = 7.5f;     ///< natural-log logit dropoff below layer max for P2 tail cutoff
+constexpr int kMinLayerFarPages = 64;          ///< floor of 64 pages (4096 tokens) before P2 cutoff applies
+constexpr int kMaxAnchorPages = 48;            ///< max high-confidence anchors granted lp+1 forward ride
+constexpr float kAnchorScoreDropoff = 6.0f;    ///< natural-log margin below s_max required to qualify as an anchor
+constexpr int kMaxFarBitWords = 1024;          ///< 32768 far physical pages (up to 2M context) dedup bitset in smem
+
+struct KvMemStepHdr {
+    int32_t w0_page = 0;
+    int32_t n_near_sealed = 0;
+    int32_t n_tail_pages = 0;
+    int32_t n_far_sealed = 0;
+    int32_t select_pages = 0;
+    int32_t near_chunks = 0;
+    int32_t far_chunks = 0;
+    int32_t tail_lp[4] = {};
+    int32_t tail_pp[4] = {};
+};
+
+struct KvMemLayerHdr {
+    int32_t select_pages = 0;   ///< k_eff (0 .. far_budget_pages) selected for this layer after P2 cutoff
+    int32_t far_chunks = 0;     ///< active chunks in [32, 64) for this layer: select_pages > 0 ? min(32, select_pages * 4) : 0
+    int32_t n_miss = 0;         ///< differential pages to gather over PCIe this step (0 .. select_pages)
+    uint32_t step_seq = 0;      ///< monotonic per-layer route counter for sticky cache LRU eviction
+};
+
+struct KvMemRouteArgs {
+    const float* q = nullptr;             ///< [rows][n_head][kHeadDim]
+    const void* bbox_k_layer = nullptr;   ///< uint8_t(E4M3) [max_pages][n_kv][4][kHeadDim]: mu0, r0, mu1, r1 (2x32 non-overlapping)
+    const uint32_t* page_table = nullptr; ///< device page_table [max_pages] for O(1) lp+/-1 -> fp lookup
+    const KvMemStepHdr* hdr = nullptr;    ///< device fixed step header
+    KvMemLayerHdr* layer_hdr = nullptr;   ///< device per-layer dynamic header (&d_layer_hdr[gi])
+    const int32_t* far_valid_fp = nullptr;
+    const int32_t* far_valid_lp = nullptr;
+    const float* lrfu_score = nullptr;
+    uint32_t* head_max_ord = nullptr;     ///< [kRows * kMaxHeads] ordered-float per-(row, head) max score scratch
+    uint8_t* route_subbox = nullptr;      ///< [max_pages] winning subbox bit (0=SubBox0 [0..31], 1=SubBox1 [32..63])
+    float* route_scores = nullptr;        ///< [max_pages] scratch indexed by far candidate idx
+    float* lp_scores = nullptr;           ///< [max_pages] scratch indexed by lp for raw score lookup
+    int32_t* cached_fp = nullptr;         ///< [far_budget_pages] persistent sticky cache physical fp per slot (-1 = empty)
+    uint32_t* cached_age = nullptr;       ///< [far_budget_pages] last-used step_seq per sticky slot for LRU eviction
+    int32_t* active_slots = nullptr;      ///< [far_budget_pages] output slot indices in far_stage[gi] for [0..select_pages)
+    int32_t* gather_src_fp = nullptr;     ///< [far_budget_pages] output source physical fp for [0..n_miss)
+    int32_t* gather_dst_slot = nullptr;   ///< [far_budget_pages] output destination slot in far_stage[gi] for [0..n_miss)
+    uint32_t* hit_counts = nullptr;       ///< [max_pages] atomic hit counters
+    LayerShape sh;
+    int32_t max_pages = 0;
+    int32_t far_budget_pages = 0;
+};
+
+void seal_pages_bbox_k(const PagerLayers& pl, const uint32_t* d_page_table, KvType kv_type, int n_kv,
+                       void* d_bbox_k, int32_t max_pages, int32_t lp_begin, int32_t lp_end, void* stream);
+void kvmem_invalidate_fp(int32_t* d_cached_fp, int total_slots, int32_t fp0, int32_t fp1, void* stream);
+void kvmem_route(const KvMemRouteArgs& r, int rows, void* stream);
+/// Build the 32768-bit physical-far-page bitmap (`bits`, 1024 u32 words) from the layer's routed active slots.
+/// Runs entirely on the device stream (no host synchronisation) for the prefill recall path.
+void kvmem_build_picked(const KvMemLayerHdr* layer_hdr, const int32_t* active_slots, const int32_t* cached_fp,
+                        int32_t far_budget_pages, uint32_t* bits, void* stream);
+void kvmem_gather(uint8_t* const* far_k_chunks, uint8_t* const* far_v_chunks, int64_t far_cs, int32_t cell_bytes,
+                  const KvMemLayerHdr* layer_hdr, const int32_t* gather_src_fp, const int32_t* gather_dst_slot,
+                  int32_t far_budget_pages, void* stage_k, void* stage_v, void* stream);
+void attn_kvmem_near(const Attn& a, const KvMemStepHdr* hdr, const int32_t* near_sealed_pp, int rows, void* stream);
+void attn_kvmem_far(const Attn& a, const KvMemLayerHdr* layer_hdr, const int32_t* active_slots,
+                    void* stage_k, void* stage_v, int64_t stage_cs, int rows, void* stream);
+void attn_kvmem_merge(const Attn& a, const KvMemStepHdr* hdr, const KvMemLayerHdr* layer_hdr, int rows, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 

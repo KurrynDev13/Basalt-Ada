@@ -1,3 +1,4 @@
+#include <mutex>
 // src/models/museglimmer/session.cpp - a Muse Glimmer session's setup: the forward scratch its sessions share, the session's
 // own buffers, and make_session.
 #include "models/museglimmer/session_internal.hpp"
@@ -6,8 +7,42 @@
 namespace basalt::models::museglimmer {
 
 Shared::~Shared() {
+    park_far_stage();
+    if (far_stream) cudaStreamDestroy(far_stream);
+    if (far_start) cudaEventDestroy(far_start);
+    for (int i = 0; i < 2; ++i) {
+        if (far_ready[i]) cudaEventDestroy(far_ready[i]);
+        if (far_done[i]) cudaEventDestroy(far_done[i]);
+    }
     if (draft_done) cudaEventDestroy(draft_done);
     for (void* p : bufs) cudaFree(p);
+}
+
+void Shared::park_far_stage() {
+    if (!far_stage_slab) return;
+    cudaDeviceSynchronize();
+    cudaFree(far_stage_slab);
+    far_stage_slab = nullptr;
+    for (int i = 0; i < kMaxGlobalLayers; ++i) {
+        far_stage_k[i] = nullptr;
+        far_stage_v[i] = nullptr;
+    }
+}
+
+bool Shared::unpark_far_stage(std::string& err) {
+    if (far_stage_slab_bytes == 0 || far_stage_slab != nullptr) return true;
+    if (cudaMalloc((void**) &far_stage_slab, far_stage_slab_bytes) != cudaSuccess) {
+        cudaGetLastError();
+        far_stage_slab = nullptr;
+        err = "out of device memory for streamed far-KV staging slab";
+        return false;
+    }
+    const size_t slot_bytes = (size_t) far_stage_cells * (size_t) far_stage_cb;
+    for (int i = 0; i < far_stage_slots; ++i) {
+        far_stage_k[i] = far_stage_slab + (size_t) (2 * i) * slot_bytes;
+        far_stage_v[i] = far_stage_slab + (size_t) (2 * i + 1) * slot_bytes;
+    }
+    return true;
 }
 
 namespace {
@@ -73,9 +108,12 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows) {
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, int64_t kv_resident,
+                      KvPagerMode kv_pager, int64_t kv_far_budget) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
+    const bool streaming = kv_resident > 0 && kv_resident < context;
+    const bool paged = kv_pager != KvPagerMode::Off && streaming;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -87,7 +125,40 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
         lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8);
         if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8);   // the side scratch
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0, pack.mx8));
+    int n_global = 0;
+    for (int l = 0; l < g.n_layers; ++l)
+        if (!g.swa[(size_t) l]) ++n_global;
+    if (streaming && sessions <= 1) {
+        const size_t cb = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
+        const size_t prefill_slab = 4 * (size_t) kPromptStripCells * cb;
+        size_t slab_bytes = 0;
+        if (kv_pager == KvPagerMode::Off) {
+            const int64_t fcells = context - kv_resident;
+            slab_bytes = 4 * (size_t) fcells * cb;
+        } else if (kv_pager == KvPagerMode::Hot) {
+            slab_bytes = prefill_slab;
+        } else if (kv_pager == KvPagerMode::KvMem) {
+            const int64_t fcells = std::min<int64_t>(context - kv_resident, kv_far_budget);
+            const int fslots = std::min<int>(n_global, kMaxGlobalLayers);
+            const size_t decode_slab = (size_t) fslots * 2 * (size_t) fcells * cb;
+            slab_bytes = std::max(decode_slab, prefill_slab);
+        }
+        if (slab_bytes > 0) count(slab_bytes);
+    }
+    if (paged) {
+        const int64_t max_pages = (context + kKvPageMask) / kKvPageCells;
+        count((size_t) max_pages * sizeof(uint32_t));   // d_page_table
+        count((size_t) n_global * 2 * (size_t) kMaxFarChunks * sizeof(uint8_t*));   // d_far_chunk_ptrs
+        if (kv_pager == KvPagerMode::KvMem) {
+            // d_bbox_k [n_global][max_pages][n_kv][4][kHeadDim] in FP8 + step/layer meta & sticky routing buffers
+            count((size_t) n_global * (size_t) max_pages * (size_t) g.n_kv * (size_t) g.hd * 4);
+            count(4ull << 20);
+        }
+    }
+    const int64_t stage_cells =
+        paged ? std::min<int64_t>(context, kPromptStripCells)
+              : (kv != KvType::F16 || streaming) ? context : 0;
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, paged));
     if (g.native) {
         int device = 0;
         cudaGetDevice(&device);
@@ -109,7 +180,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
     };
     Shared s;
     lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq, mx8);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, 0, mx8));
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, 0, mx8, false));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
@@ -125,6 +196,34 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         return p;
     };
     lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8);
+    if (ok && main && !m.cut().split() && m.sessions() <= 1 && m.kv_streaming()) {
+        int n_global = 0;
+        for (int l = 0; l < m.geo().n_layers; ++l)
+            if (!m.geo().swa[(size_t) l]) ++n_global;
+        far_stage_cb = kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
+        const size_t prefill_slab = 4 * (size_t) kPromptStripCells * (size_t) far_stage_cb;
+        if (m.kv_pager() == KvPagerMode::Off) {
+            far_stage_slots = 2;
+            far_stage_cells = m.context() - m.kv_resident();
+            far_stage_slab_bytes = 4 * (size_t) far_stage_cells * (size_t) far_stage_cb;
+        } else if (m.kv_pager() == KvPagerMode::Hot) {
+            far_stage_slots = 0;
+            far_stage_cells = 0;
+            far_stage_slab_bytes = prefill_slab;
+        } else {
+            far_stage_slots = std::min<int>(n_global, kMaxGlobalLayers);
+            far_stage_cells = std::min<int64_t>(m.context() - m.kv_resident(), m.kv_far_budget());
+            const size_t decode_slab = (size_t) far_stage_slots * 2 * (size_t) far_stage_cells * (size_t) far_stage_cb;
+            far_stage_slab_bytes = std::max(decode_slab, prefill_slab);
+        }
+        if (!unpark_far_stage(err)) ok = false;
+        if (ok && cudaStreamCreateWithFlags(&far_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        if (ok && cudaEventCreateWithFlags(&far_start, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        for (int i = 0; i < 2; ++i) {
+            if (ok && cudaEventCreateWithFlags(&far_ready[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+            if (ok && cudaEventCreateWithFlags(&far_done[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+        }
+    }
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
@@ -142,6 +241,10 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 }
 
 Session::~Session() {
+    {
+        std::lock_guard<std::mutex> lock(vision::encoder_mutex());
+        m_.encoder().set_lender({});
+    }
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
     graphs_.clear();
@@ -160,6 +263,8 @@ bool Session::init(std::string& err) {
     }
     bool ok = true;
     caches_.assign((size_t) g_.n_layers, SegKv{});
+    far_host_k_.assign((size_t) g_.n_layers, nullptr);
+    far_host_v_.assign((size_t) g_.n_layers, nullptr);
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
     // while the session holds a conversation. On a split each card's layers from its own pool.
@@ -172,13 +277,36 @@ bool Session::init(std::string& err) {
         core::PooledKv& pooled = pooled_[(size_t) card];
         std::vector<void*> full_at, ring_at;
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
+        const int64_t kv_near = m_.kv_resident();
+        const bool paged = m_.kv_pager() != KvPagerMode::Off && kv_near < m_.context();
+        const int64_t far_cells = paged ? (((m_.context() - kv_near + kKvPageMask) / kKvPageCells) * kKvPageCells) : (m_.context() - kv_near);
+        const int64_t g_cb = kv_cell_bytes(m_.kv_type(), g_.n_kv, g_.hd);
         {
             std::vector<uint64_t> full, ring;
             pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
-            if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
+            if (!full.empty() && (full_cs = pooled.add_cells(full, kv_near, full_at, err)) == 0) return false;
             if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
+        uint8_t* far_dev = nullptr;
+        uint8_t* far_host_p = nullptr;
+        if (far_cells > 0 && !full_at.empty() && !paged) {
+            const size_t n_global = full_at.size() / 2;
+            const size_t far_bytes = n_global * 2 * (size_t) far_cells * (size_t) g_cb;
+            void* far_host = nullptr;
+            void* far_dp = nullptr;
+            if (cudaHostAlloc(&far_host, far_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer(&far_dp, far_host, 0) != cudaSuccess) {
+                if (far_host) cudaFreeHost(far_host);
+                cudaGetLastError();
+                err = "out of pinned host memory for streamed KV (" + std::to_string(far_bytes >> 20) + " MiB)";
+                return false;
+            }
+            pinned_.push_back(far_host);
+            far_dev = static_cast<uint8_t*>(far_dp);
+            far_host_p = static_cast<uint8_t*>(far_host);
+        }
         size_t full_next = 0, ring_next = 0;
+        const size_t far_layer_bytes = (size_t) far_cells * (size_t) g_cb;
         for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
             SegKv& c = caches_[(size_t) l];
             if (g_.swa[(size_t) l]) {
@@ -199,9 +327,53 @@ bool Session::init(std::string& err) {
                     c.v = full_at[full_next++];
                     c.cs = c.vcs = full_cs;
                 }
+                if (far_dev) {
+                    c.kv_near = kv_near;
+                    c.far_cs = g_cb;
+                    c.far_k = far_dev;
+                    far_host_k_[(size_t) l] = far_host_p;
+                    far_dev += far_layer_bytes;
+                    far_host_p += far_layer_bytes;
+                    c.far_v = far_dev;
+                    far_host_v_[(size_t) l] = far_host_p;
+                    far_dev += far_layer_bytes;
+                    far_host_p += far_layer_bytes;
+                } else if (paged && far_cells > 0 && !g_.hierarchical) {
+                    c.kv_near = kv_near;
+                    c.far_cs = g_cb;
+                }
             }
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
+        if (paged && card == 0 && far_cells > 0) {
+            PagerLayers pl{};
+            pl.near_cs = full_cs;
+            pl.far_cs = g_cb;
+            pl.cell_bytes = (int32_t) g_cb;
+            for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
+                if (g_.swa[(size_t) l]) continue;
+                if (pl.n_layers >= kMaxGlobalLayers) {
+                    err = "too many global layers for --kv-pager";
+                    return false;
+                }
+                const SegKv& c = caches_[(size_t) l];
+                pl.near_k[pl.n_layers] = c.k;
+                pl.near_v[pl.n_layers] = c.v;
+                ++pl.n_layers;
+            }
+            pager_ = std::make_unique<KvPager>();
+            if (!pager_->init(m_.context(), kv_near, far_cells, m_.kv_sink(), m_.kv_recent(),
+                              m_.kv_pager() == KvPagerMode::KvMem, m_.kv_type(), g_.n_kv, m_.kv_far_budget(), pl, err))
+                return false;
+            int gi = 0;
+            for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
+                if (g_.swa[(size_t) l]) continue;
+                caches_[(size_t) l].page_table = pager_->d_page_table;
+                caches_[(size_t) l].far_k_chunks = pager_->pl.far_k_chunks[gi];
+                caches_[(size_t) l].far_v_chunks = pager_->pl.far_v_chunks[gi];
+                ++gi;
+            }
+        }
     }
     logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());

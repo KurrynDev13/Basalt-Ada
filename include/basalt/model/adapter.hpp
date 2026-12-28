@@ -125,6 +125,12 @@ struct LoadRequest {
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
+    std::string kv_pager = "off";     ///< --kv-pager: off, hot, or kvmem (Muse Glimmer)
+    int64_t kv_far_budget = 16384;    ///< --kv-far-budget: max far tokens recalled per decode step in kvmem mode
+    int64_t kv_sink = 256;            ///< --kv-sink: initial Attention Sink tokens pinned in near VRAM
+    int64_t kv_recent = 8192;         ///< --kv-recent: sliding recent window tokens pinned in near VRAM
+    bool host_tables = false;         ///< --host-tables: keep token_embd and DFlash selector tables in mapped pinned-RAM
+    bool host_head = false;           ///< --host-head: keep output LM head in pinned-RAM, streamed via a small VRAM staging buffer
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter

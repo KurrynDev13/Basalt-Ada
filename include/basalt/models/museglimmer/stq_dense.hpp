@@ -36,6 +36,10 @@ struct StqPromptScratch {
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
     float* inv_down = nullptr;     ///< [C][F / 128] fp32
     float* u_gu = nullptr;         ///< [2][C][kStripRows] fp32 (gate+up strip outputs)
+    int8_t* i8_w = nullptr;        ///< [kStripRows][max(E, F)] int8 weight codes (prompt INT8 path, converted per strip)
+    float* i8_w_scale = nullptr;   ///< [2][kStripRows] row scales of i8_w (gate / up slots or the single active strip)
+    int8_t* i8_w2 = nullptr;       ///< second strip buffer: trellis->int8 conversion on a side stream overlaps the GEMM
+    float* i8_w_scale2 = nullptr;  ///< scales of i8_w2
     int max_rows = 0;
     int64_t max_e = 0;
     int64_t max_f = 0;
@@ -54,6 +58,18 @@ enum class StqPromptMode {
 StqPromptMode stq_prompt_mode();
 /// Overrides the active prompt mode (for parity tests).
 void stq_set_prompt_mode(StqPromptMode mode);
+
+/// FP16-accumulate level for the Fp16 prompt path on Ada (BASALT_STQ_PROMPT env, read once):
+/// 0 = exact FP16->FP32 (default), 1 = gate/up/down only ("f16acc-mlp"), 2 = attention + MLP ("f16acc").
+int stq_prompt_f16acc_level();
+
+/// FP8 (E4M3) level for the Fp16 prompt path on Ada (BASALT_STQ_PROMPT env, read once):
+/// 0 = off, 1 = MLP only ("fp8-mlp"), 2 = attention + MLP ("fp8").
+int stq_prompt_fp8_level();
+bool stq_prompt_fp8_smem();
+/// INT8 W8A8 tensor-core path for STQ weights (BASALT_STQ_PROMPT containing "i8"): trellis decoded to int8 rows per
+/// chunk strip + int8 Hadamard-rotated activations on the sm_89 int8 tensor cores (basalt::prefill::i8).
+bool stq_prompt_i8_level();
 
 /// Bytes of StqDecodeScratch for up to `rows` rows and projection limits (`max_k` = max(2*max(E, qd), F),
 /// `max_out` = max(F, QG)).

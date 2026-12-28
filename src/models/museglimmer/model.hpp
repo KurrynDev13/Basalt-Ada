@@ -1,7 +1,6 @@
 // src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: every weight on the main card as the release stores it
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
-// head), the norms as fp32 factors made from their BF16 weights at load. An 8-bit pack holds the same matrices as MXFP8
-// blocks (Pack::mx8), the MLP's gate and up stacked.
+// head), the norms as fp32 factors made from their BF16 weights at load.
 #pragma once
 #include "basalt/kernels/zha.hpp"
 
@@ -28,10 +27,18 @@ namespace basalt::models::museglimmer {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 3072;
+/// Spacing of the periodic checkpoints inside a long prompt read (Session::prompt_checkpoint_rows): a client that
+/// drops a 200K+ prompt before its read ends leaves the last one it reached for the next request to resume from.
+constexpr int64_t kPromptCheckpointRows = 24576;
 inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
 
-/// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
+enum class KvPagerMode : int { Off = 0, Hot = 1, KvMem = 2 };
+inline KvPagerMode kv_pager_of(const std::string& s) {
+    return s == "hot" ? KvPagerMode::Hot : s == "kvmem" ? KvPagerMode::KvMem : KvPagerMode::Off;
+}
+
+/// A lone DFlash session can use a full batch of target rows to check a greedy lookup proposal.
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
@@ -99,14 +106,22 @@ public:
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
+    int64_t kv_resident() const { return kv_resident_; }
+    bool kv_streaming() const { return kv_resident_ < ctx_; }
+    KvPagerMode kv_pager() const { return kv_pager_; }
+    int64_t kv_far_budget() const { return kv_far_budget_; }
+    int64_t kv_sink() const { return kv_sink_; }
+    int64_t kv_recent() const { return kv_recent_; }
     std::string gpu_report(int card) const override { return card < 0 ? std::string() : split_report((size_t) card); }
 
     const Pack& pack() const { return pack_; }
     zha::Cache& hierarchy() const { return hierarchy_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
-    const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
+    const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
+    const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
+    bool host_head() const { return head_host_ != nullptr; }
+    void head_gemm(const void* act, int rows, float* out, int64_t ld_out, const kernels::wgemm::Workspace& ws, cudaStream_t st) const;
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
@@ -145,15 +160,17 @@ public:
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
-    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
-    bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
+    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err, bool mapped_host = false);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
-    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
+    const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err,
+                                   bool mapped_host = false);
     void* device_buf(uint64_t bytes);
+    void* pinned_mapped_buf(uint64_t bytes, void*& dev_out);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -175,8 +192,12 @@ private:
     std::vector<VisionCopy> mapped_copies_, vision_copies_;
     uint8_t* shared_region_ = nullptr;   // prompt scratch followed by projection copies, reused for pictures
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
+    std::vector<void*> pinned_host_;         ///< mapped pinned-RAM allocations, freed via cudaFreeHost with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    const uint8_t* head_host_ = nullptr;     ///< when --host-head: pinned host NVFP4 planes of output.weight
+    uint8_t* head_stage_ = nullptr;          ///< when --host-head: small VRAM staging buffer for streamed head chunks
+    int64_t head_stage_rows_ = 0;
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
@@ -186,6 +207,11 @@ private:
     KvType kv_ = KvType::F16;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
+    int64_t kv_resident_ = kDefaultContext;
+    KvPagerMode kv_pager_ = KvPagerMode::Off;
+    int64_t kv_far_budget_ = 16384;
+    int64_t kv_sink_ = 256;
+    int64_t kv_recent_ = 8192;
     std::weak_ptr<void> shared_;
     int64_t kv_floor_ = 0;
     CardCut cut_;
@@ -210,9 +236,14 @@ inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int r
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
 }
 
-/// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
-/// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0);
+/// Device bytes of the unified streamed far-KV staging slab (matches session.cpp attach_bytes / Shared::init).
+uint64_t far_slab_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool split, int64_t kv_near,
+                        KvPagerMode pager, int64_t far_budget);
+
+/// [vision] The device bytes a request's pictures take beyond the prompt path's buffers (plus optional extra lent slab)
+/// they borrow (0 without --vision or with a pack without the tower).
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0, bool paged = false,
+                     uint64_t extra_lent = 0);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
@@ -224,7 +255,8 @@ constexpr uint64_t kSessionGraphs = 48ull << 20;
 uint64_t conversation_budget(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, uint64_t gran);
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
-                      bool mx8 = false, int rows = kRows);
+                      bool mx8 = false, int rows = kRows,
+                      int64_t kv_resident = 0, KvPagerMode kv_pager = KvPagerMode::Off, int64_t kv_far_budget = 16384);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -235,7 +267,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
                 int l0 = 0, int l1 = -1);
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows);
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows, int64_t kv_resident = 0,
+                      KvPagerMode kv_pager = KvPagerMode::Off, int64_t kv_far_budget = 16384);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
@@ -244,14 +277,13 @@ void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint
 /// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
-                                  int l0 = 0, int l1 = -1, bool main = true);
+                                  int l0 = 0, int l1 = -1, bool main = true, int64_t resident = 0);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false, bool mx8 = false);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
-uint64_t drafter_card_bytes(const Pack& pack);
-/// The split-K workspace of the decode window's products (floats of partial sums, tickets): the text model's NVFP4
-/// products (an 8-bit pack's, `mx8`, take none) and the drafter's.
+uint64_t drafter_card_bytes(const Pack& pack, bool host_tables = false);
+/// The split-K workspace of the decode window's products (floats of partial sums, tickets).
 void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool mx8 = false);
 
 }  // namespace basalt::models::museglimmer

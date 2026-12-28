@@ -75,6 +75,12 @@ void carve_prompt(Carve& c, StqPromptScratch& s, int rows, int64_t max_e, int64_
     s.inv_in = c.take<float>(2u * (size_t) rows * (size_t) (max_e / kHad));
     s.inv_down = c.take<float>((size_t) rows * (size_t) (max_f / kHad));
     s.u_gu = c.take<float>(2u * (size_t) rows * (size_t) StqPromptScratch::kStripRows);
+    // Prompt INT8 path: one strip of int8 weight codes (the largest of gate/up strips x2 or a down strip) + scales.
+    const size_t i8_w_bytes = (size_t) StqPromptScratch::kStripRows * (size_t) std::max(max_e, max_f);
+    s.i8_w = c.take<int8_t>(i8_w_bytes);
+    s.i8_w_scale = c.take<float>(2u * (size_t) StqPromptScratch::kStripRows);
+    s.i8_w2 = c.take<int8_t>(i8_w_bytes);
+    s.i8_w_scale2 = c.take<float>(2u * (size_t) StqPromptScratch::kStripRows);
 }
 
 // Compile-time vs runtime PAIR1 decoder policies so one stage body serves static (hot rates) and dynamic rates; the

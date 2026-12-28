@@ -7,6 +7,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -73,6 +74,27 @@ __device__ __forceinline__ void mma16816_f16(uint32_t (&d)[2], const uint32_t (&
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                  : "+r"(d[0]), "+r"(d[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// FP8 (E4M3) m16n8k32 tensor-core MMA, FP32 accumulate (sm_89+). A fragment regs: row gid k 4*tig..,
+// row gid+8 same k, then row gid / gid+8 at k 16+4*tig..; B regs: col gid, k 4*tig.. and k 16+4*tig...
+__device__ __forceinline__ void mma16816_fp8(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Scale a decoded half2 weight pair by W_SCALE=64 and pack as E4M3x2 (low byte = first half).
+__device__ __forceinline__ uint16_t half2_to_fp8x2_scaled(uint32_t packed) {
+    const __half2 h = *reinterpret_cast<const __half2*>(&packed);
+    const __half2 hs = __hmul2(h, __halves2half2(__float2half(64.0f), __float2half(64.0f)));
+    const __half2_raw raw = static_cast<__half2_raw>(hs);
+    return (uint16_t) __nv_cvt_halfraw2_to_fp8x2(raw, __NV_SATFINITE, __NV_E4M3);
+}
+
+__device__ __forceinline__ uint8_t float_to_fp8_e4m3(float v) {
+    return (uint8_t) __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
 }
 
 // Fold one FP16 pair-accumulated 16x8 block into FP32 outer accumulators with identical rounding order in every
@@ -285,6 +307,31 @@ __device__ __forceinline__ void split128_hi_t(float v, float* smax, __half* hi, 
         const size_t nb = (size_t) (n / kHad);
         inv[((size_t) mat * nb + (size_t) blk) * (size_t) M + (size_t) t] =
             live ? __uint_as_float((uint32_t) (127 + ex - 6) << 23) : 0.f;
+    }
+}
+
+// Power-of-two per-128-block scaling into E4M3 (FP8 prompt path): amax scaled by 2^(7-ex) into [64,128) (no
+// saturation; E4M3 max 448), stored in plain k-major layout hi8[row*n + blk*128 + tx] (no frag_pos, since the
+// m16n8k32 B fragment reads contiguous 4-byte k chunks). `inv` uses the same layout as split128_hi_t but stores
+// 2^(ex-7) * 1/W_SCALE (W_SCALE=64), so a 128-K FP8 partial folds with a single multiply.
+__device__ __forceinline__ void split128_hi8_t(float v, float* smax, uint8_t* hi8, float* inv,
+                                               int mat, int t, int M, int n, int blk, unsigned tx) {
+    const int warp = tx >> 5, lane = tx & 31;
+    float m = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) smax[warp] = m;
+    __syncthreads();
+    const float amax = fmaxf(fmaxf(smax[0], smax[1]), fmaxf(smax[2], smax[3]));
+    const bool live = amax >= 0x1p-100f;
+    const int ex = live ? (int) ((__float_as_uint(amax) >> 23) & 0xff) - 126 : 0;
+    const float s = live ? __uint_as_float((uint32_t) (127 + 7 - ex) << 23) : 0.f;
+    const size_t row = (size_t) mat * (size_t) M + (size_t) t;
+    hi8[row * (size_t) n + (size_t) blk * kHad + (size_t) tx] = float_to_fp8_e4m3(v * s);
+    if (tx == 0) {
+        const size_t nb = (size_t) (n / kHad);
+        inv[((size_t) mat * nb + (size_t) blk) * (size_t) M + (size_t) t] =
+            live ? __uint_as_float((uint32_t) (127 + ex - 13) << 23) : 0.f;
     }
 }
 
