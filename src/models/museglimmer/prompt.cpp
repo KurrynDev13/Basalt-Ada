@@ -7,6 +7,8 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/prompt_i8.hpp"
@@ -46,7 +48,15 @@ struct PromptPath::Carve {
 
 bool PromptPath::normed_input(int l) const { return mxa_ != nullptr || w8_ != nullptr || m_->layer(l).stq_qgkv.blob != nullptr; }
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+namespace {
+// A ternary pack's prompt products run on the int8 tensor cores where the card has them (compute capability 8.x) and the
+// model's shapes are the int8 tile's (rows and columns multiples of 128).
+bool tq1g_i8(const Geometry& g) {
+    return prompt_i8() && g.n_embd % 128 == 0 && g.n_ff % 128 == 0 && (g.n_head * g.hd) % 128 == 0;
+}
+}  // namespace
+
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8, bool tq1g) {
     const size_t C = (size_t) prompt_chunk(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * kChunk);
@@ -74,6 +84,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
         q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
         ids_ = c.take<int32_t>((g.hierarchical ? 2 : 1) * C + 1), bounds_ = c.take<int32_t>(2);
+        w8i_ = nullptr, wsi_ = nullptr, x8i_ = nullptr;
+        if (tq1g) rot_ = c.take<float>(C * F);   // a TQ1_G product's rotated rows (K up to n_ff)
+        // a ternary pack's products run W8A8 on the int8 tensor cores where the card has them: the layer's matrix decoded
+        // to int8 rows (its row scale carries out_scale) into w8i_ and the rotated rows rounded to int8 into x8i_
+        if (tq1g && tq1g_i8(g)) {
+            w8i_ = c.take<int8_t>(F * E);
+            wsi_ = c.take<float>(std::max(F, E));
+            x8i_ = c.take<uint8_t>(i8::plane_bytes((int64_t) C, (int64_t) F));
+        }
     } else if (!has_stq && prompt_i8()) {
         w8_ = c.take<int8_t>(std::max(std::max(F, 2 * qd + 2 * kd) * E, E * std::max(F, qd)));
         ws_ = c.take<float>(std::max({F, E, 2 * qd + 2 * kd}));
@@ -122,10 +141,10 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
 }
 
-uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8, bool tq1g) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells, mx8);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8, tq1g);
     return c.at;
 }
 
@@ -208,7 +227,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
     const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, m_->geo().tq1g);
     base_ = m_->shared_region();
     if (!base_ && cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
@@ -217,7 +236,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, m_->geo().tq1g);
     if (!set_constants()) {
         park();   // the next call starts over
         err = "cannot set the drafter products' constants";
@@ -288,6 +307,8 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
                                           (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
+    // a native NVFP4 matrix's GGUF tensor scale (a planes matrix's is w.scale, already the gemm's alpha)
+    if (w.native() && w.gguf_scale != 1.0f) bk::scale_inplace(y, (int64_t) w.rows * rows, w.gguf_scale, st);
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
@@ -332,11 +353,33 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         cudaMemcpyAsync(bounds_ + 1, ids_ + (ids == ids_ ? grid : 2 * grid), sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
     }
     const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
-        // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
+        // BF16, scaled NVFP4 and TQ1_G write dense rows (their products take no row stride). Q/G/K/V share a wider
+        // row before the MLP uses gate_.
         const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
-        float* dst = packed && ld != mat.rows ? gate_ : y;
+        float* dst = (packed || mat.tq1g()) && ld != mat.rows ? gate_ : y;
         if (mat.type == 30) {
             bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(mat.w), dst, rows, mat.rows, mat.K, st);
+        } else if (mat.tq1g() && w8i_) {
+            // a Loyal Puli ternary matrix on the int8 tensor cores: the activation is scaled by in_scale and rotated by the
+            // 512-point Hadamard transform into rot_ (its own buffer: the caller's x is shared by the projections reading
+            // it), then rounded to int8 rows (a scale a token); the matrix is decoded once for this chunk to int8 rows with
+            // its out_scale in each row's scale, so no tq1g_row_scale pass follows the product.
+            tq1g_rot(x, false, mat.in_scale, rot_, (int) mat.K, rows, st);
+            i8::quantize(rot_, i8::In::F32, rows, mat.K, mat.K, x8i_, st);
+            tq1g_to_i8(mat.w, mat.out_scale, mat.rows, mat.K, w8i_, wsi_, st);
+            const i8::Segment s{w8i_, mat.rows, dst, mat.rows, wsi_};
+            i8::gemm_segmented(&s, 1, mat.K, x8i_, rows, i8::Epilogue::Store, st);
+            if (mat.gguf_scale != 1.0f) bk::scale_inplace(dst, rows * mat.rows, mat.gguf_scale, st);
+        } else if (mat.tq1g()) {
+            // a Loyal Puli ternary matrix: the activation is scaled by in_scale and rotated by the 512-point
+            // Hadamard transform into rot_ (its own buffer: the caller's x is shared by the projections reading it),
+            // then the blocks multiply it on the q8_1 path, the rows scaled by out_scale.
+            tq1g_rot(x, false, mat.in_scale, rot_, (int) mat.K, rows, st);
+            if (grid > rows) cudaMemsetAsync(rot_ + rows * mat.K, 0, (grid - rows) * mat.K * sizeof(float), st);
+            bk::quantize_q8_1_rows(rot_, grid, mat.K, q8_, st);
+            bk::native_mmvq(mat.type, mat.w, q8_, dst, (int) mat.K, (int) mat.rows, grid, st);
+            tq1g_row_scale(dst, mat.out_scale, (int) mat.rows, (int) mat.rows, rows, st);
+            if (mat.gguf_scale != 1.0f) bk::scale_inplace(dst, rows * mat.rows, mat.gguf_scale, st);
         } else {
             namespace mmq = prefill::mmq;
             if (grid > rows) cudaMemsetAsync(x + rows * mat.K, 0, (grid - rows) * mat.K * sizeof(float), st);

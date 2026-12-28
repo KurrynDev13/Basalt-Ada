@@ -50,6 +50,23 @@ takes the format from the pack's tensor types ([model file](../model-file/musegl
 [precision](../precision/museglimmer.md#8-bit-packs)). It is closer to the BF16 model than the NVFP4 pack (mean KLD 0.0084
 against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-packs)).
 
+### Ternary packs (Loyal Puli 1.5)
+
+`python3 tools/convert/convert.py --checkpoint LOYAL_PULI_DIR --out Loyal-Puli-1.5-30B.basalt` builds a pack from
+LoyalAI/Loyal-Puli-1.5-30B, a `glimmer-ternary-v1` release of Muse Glimmer 1.5 30B whose text projections are ternary
+(7.43 GB, no vision tower and no drafter). All six projection matrices of every layer stay ternary as ggml type 144
+(`TQ1_G`), stored in a rotated basis with per-input-channel and per-row scales; the key/value projections are Q8_0 and
+the embedding and head Q4_0 with their rotation baked in. `--vision-from FILE` adds the vision tower from a clip
+mmproj GGUF, and `--drafter DIR` adds the matching DFlash 2 drafter; the pack is `native_gguf`, so it starts at
+`--spec 0` even with the drafter (the [Drafter section](museglimmer-ternary.md#drafter) states the `--spec N`
+that turns drafting on).
+
+```sh
+bin/basalt serve Loyal-Puli-1.5-30B.basalt --kv nvfp4 --max-context 450000 --vram-reserve-mib 128
+```
+
+Details (format, kernel path, drafter and vision options): [ternary packs](museglimmer-ternary.md).
+
 ## Architecture
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.
@@ -92,6 +109,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
   accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
   Below `sm_120`, which lacks that instruction, they run on FP16 activations with FP16 sums per 128 inputs.
+- **Ternary packs (`TQ1_G`, type 144):** the decode-once Split on q8_1 activations, the rotation and row-scale kernels
+  beside the product, and the int8 W8A8 prompt path are described in [ternary packs](museglimmer-ternary.md#arithmetic).
 
 ## Memory
 
@@ -132,17 +151,19 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
-pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
-`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
-within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
-another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
-grammars keep the regular window.
+pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly), except a native GGUF pack
+([the ternary pack](museglimmer-ternary.md#drafter)), which starts at `--spec 0` even with the drafter. A window
+checks the drafts against the target, so greedy output
+is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at `--spec 16` can check
+up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay within the KV pages a
+regular 16-row block would need. When a whole series window matches and the series fills another window, the engine
+skips the intervening DFlash pass. The target checks every proposal. Sampling and grammars keep the regular window.
 
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
-second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card; an `i8` tower runs all four
+products on the int8 tensor cores), on the main card. The tower's weights stay in page-locked RAM and
 stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
 model keeps free beside its caches, so the tower holds no VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
