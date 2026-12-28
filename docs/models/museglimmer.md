@@ -52,13 +52,13 @@ against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-pa
 
 ### Ternary packs (Loyal Puli 1.5)
 
-`tools/convert/convert.py --checkpoint LOYAL_PULI_DIR` builds a pack from LoyalAI/Loyal-Puli-1.5-30B, a
-`glimmer-ternary-v1` release of Muse Glimmer 1.5 30B whose text projections are ternary (6.98 GB total, no vision tower
-and no drafter). All six projection matrices of every layer stay ternary as ggml type 144 (`TQ1_G`), stored in a rotated
-basis with per-input-channel and per-row scales; the key/value projections are Q8_0 and the embedding and head Q4_0 with
-their rotation baked in. `--vision-from FILE` adds the vision tower from a clip mmproj GGUF, and `--drafter DIR` adds
-the matching DFlash 2 drafter; the pack is `native_gguf`, so it starts at `--spec 0` even with the drafter: an explicit
-`--spec N` turns drafting on.
+`tools/convert/convert.py --checkpoint LOYAL_PULI_DIR --out Loyal-Puli-1.5-30B.basalt` builds a pack from
+LoyalAI/Loyal-Puli-1.5-30B, a `glimmer-ternary-v1` release of Muse Glimmer 1.5 30B whose text projections are ternary
+(7.43 GB, no vision tower and no drafter). All six projection matrices of every layer stay ternary as ggml type 144
+(`TQ1_G`), stored in a rotated basis with per-input-channel and per-row scales; the key/value projections are Q8_0 and
+the embedding and head Q4_0 with their rotation baked in. `--vision-from FILE` adds the vision tower from a clip
+mmproj GGUF, and `--drafter DIR` adds the matching DFlash 2 drafter; the pack is `native_gguf`, so it starts at
+`--spec 0` even with the drafter: an explicit `--spec N` turns drafting on only for N >= 2 (`--spec 1` leaves it off).
 
 ```sh
 bin/basalt serve Loyal-Puli-1.5-30B.basalt --kv nvfp4 --max-context 450000 --vram-reserve-mib 128
@@ -152,11 +152,11 @@ A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly), except a native GGUF pack
 ([the ternary pack](museglimmer-ternary.md#drafter)), which starts at `--spec 0` even with the drafter: `--spec N` turns
-drafting on. A window checks the drafts against the target, so greedy output is the target's token for token. On one card
-with one slot and the NVFP4 pack, a greedy request at `--spec 16` can check up to 32 rows of repeated text or up to 64 rows
-of a series in one pass. These copies stay within the KV pages a regular 16-row block would need. When a whole series
-window matches and the series fills another window, the engine skips the intervening DFlash pass. The target checks every
-proposal. Sampling and grammars keep the regular window.
+drafting on only for N >= 2 (`--spec 1` leaves it off). A window checks the drafts against the target, so greedy output
+is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at `--spec 16` can check
+up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay within the KV pages a
+regular 16-row block would need. When a whole series window matches and the series fills another window, the engine
+skips the intervening DFlash pass. The target checks every proposal. Sampling and grammars keep the regular window.
 
 ## Images and video
 

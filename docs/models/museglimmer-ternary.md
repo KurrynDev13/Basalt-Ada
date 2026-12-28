@@ -5,17 +5,18 @@ ternary. Guide: [Muse Glimmer 1.5](museglimmer.md). Pack: [model file](../model-
 
 ## Pack
 
-`tools/convert/convert.py --checkpoint LOYAL_PULI_DIR` builds a pack from LoyalAI/Loyal-Puli-1.5-30B: 6.98 GB total, no
-vision tower and no drafter. All six projection matrices of every layer (query, attention gate, output, the three MLP
-projections) stay ternary as ggml type 144 (`TQ1_G`: 256 values in 58 bytes, 1.81 bpw — base-3 trits five to a byte in
-TQ1_0's digit order, a 2-bit gain index per 16 weights from {0.62, 0.86, 1.12, 1.48} and an 8-bit log scale per 128
-weights, `2^((s - 128) / 24)`). Each ternary matrix is stored as `diag(out_scale) · M · H512 · diag(in_scale)`: the graph
-scales the activation by the release's per-input-channel factor (`<name>.in_scale`), rotates it by the normalized
-512-point Sylvester-Hadamard transform, multiplies the blocks and scales the rows by the release's per-row factor
-(`<name>.out_scale`). The key and value projections are Q8_0, and the embedding and output head Q4_0, their rotation and
-per-input-channel factor baked into the weights at conversion (so the graph runs them plain: no rotation, no scale). The
-release is text only: no `v.*` tower of its own. The pack is `native_gguf`, so it starts at `--spec 0` even with
-`--drafter DIR`: an explicit `--spec N` turns drafting on.
+`tools/convert/convert.py --checkpoint LOYAL_PULI_DIR --out Loyal-Puli-1.5-30B.basalt` builds a text-only pack from
+LoyalAI/Loyal-Puli-1.5-30B: 7.43 GB (6.91 GiB) with no vision tower and no drafter. All six projection matrices of
+every layer (query, attention gate, output, the three MLP projections) stay ternary as ggml type 144 (`TQ1_G`: 256
+values in 58 bytes, 1.81 bpw — base-3 trits five to a byte in TQ1_0's digit order, a 2-bit gain index per 16 weights
+from {0.62, 0.86, 1.12, 1.48} and an 8-bit log scale per 128 weights, `2^((s - 128) / 24)`). Each ternary matrix is
+stored as `diag(out_scale) · M · H512 · diag(in_scale)`: the graph scales the activation by the release's
+per-input-channel factor (`<name>.in_scale`), rotates it by the normalized 512-point Sylvester-Hadamard transform,
+multiplies the blocks and scales the rows by the release's per-row factor (`<name>.out_scale`). The key and value
+projections are Q8_0, and the embedding and output head Q4_0, their rotation and per-input-channel factor baked into
+the weights at conversion (so the graph runs them plain: no rotation, no scale). The release is text only: no `v.*`
+tower of its own. The pack is `native_gguf`, so it starts at `--spec 0` even with `--drafter DIR`: an explicit
+`--spec N` turns drafting on only for N >= 2 (`--spec 1` leaves it off).
 
 ```sh
 bin/basalt serve Loyal-Puli-1.5-30B.basalt --kv nvfp4 --max-context 450000 --vram-reserve-mib 128
@@ -46,9 +47,9 @@ greedy tokens stay as they are. The TQ1_G parity test is `museglimmer_tq1g_parit
 
 `--drafter DIR` adds the matching DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant): its NVFP4
 projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector BF16, 1.74 GiB. The pack is
-`native_gguf`, so it starts at `--spec 0` even with the drafter: an explicit `--spec N` turns drafting on. The sampled
-output is the same at every drafting width, and the greedy tokens are those `--spec 0` writes (its window checks the
-drafts against the target).
+`native_gguf`, so it starts at `--spec 0` even with the drafter: an explicit `--spec N` turns drafting on only for
+N >= 2 (`--spec 1` leaves it off). The sampled output is the same at every drafting width, and the greedy tokens are
+those `--spec 0` writes (its window checks the drafts against the target).
 
 ## Vision
 
