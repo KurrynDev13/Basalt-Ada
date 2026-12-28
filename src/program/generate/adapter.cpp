@@ -532,7 +532,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             // rounds, not beside them, has no such step)
             if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
             basalt::model::BatchCheck mc;
-            const basalt::model::Result mr = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, started.model->desc().n_vocab, mc);
+            const basalt::model::Result mr = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, started.model->desc().n_vocab,
+                                                                        started.model->context(), mc);
             std::printf("%s", mc.report.c_str());
             if (!mr.ok()) return fatal_start_error(mr.message);
             std::printf("mixed-step check: %d windows compared, %d differ: %s\n", mc.compared, mc.differ, mc.differ ? "FAILED" : "PASSED");

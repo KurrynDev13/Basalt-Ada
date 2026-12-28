@@ -43,6 +43,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
 /// this thread runs rounds of the others: each round their windows alone (decode_window) and then as one batch, all beside the
 /// chunk in flight. Every window must be bitwise its solo run, and ss[0]'s first window after the read bitwise the one after
 /// the read alone: a prompt chunk's rows and a decode window's rows do not change each other's bits. n >= 3.
-Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int64_t n_vocab, BatchCheck& out);
+Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int64_t n_vocab, int64_t context,
+                   BatchCheck& out);
 
 }  // namespace basalt::model

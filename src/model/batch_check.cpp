@@ -350,7 +350,8 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     return {};
 }
 
-Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int64_t n_vocab, BatchCheck& out) {
+Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& prompt, int64_t n_vocab, int64_t context,
+                   BatchCheck& out) {
     if (n < 3) return {Status::Error, "the mixed-step check needs at least three sessions (--max-running 3)"};
     const int cap = ss[0]->batch_rows();
     const int chunk = ss[0]->prefill_window_rows();
@@ -359,10 +360,13 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     if ((int64_t) prompt.size() < (int64_t) skip * n + 8) return {Status::Error, "the mixed-step check needs a longer prompt"};
     for (int i = 0; i < n; ++i)
         if (Result r = ss[i]->kv_back((int64_t) prompt.size() + 256); !r.ok() || !(r = ss[i]->prepare()).ok()) return r;
-    // the long prompt: two and a half chunks and a few rows, so its read ends in a part chunk
+    // the long prompt: two and a half chunks and a few rows, so its read ends in a part chunk (less where the context is
+    // short, leaving room for the windows after it)
+    int64_t long_rows = 2 * chunk + chunk / 2 + 3;
+    if (context > 0) long_rows = std::min<int64_t>(long_rows, std::max<int64_t>(context - 256, 2));
     std::vector<int32_t> lp;
-    while ((int) lp.size() < 2 * chunk + chunk / 2 + 3) lp.insert(lp.end(), prompt.begin(), prompt.end());
-    lp.resize((size_t) (2 * chunk + chunk / 2 + 3));
+    while ((int64_t) lp.size() < long_rows) lp.insert(lp.end(), prompt.begin(), prompt.end());
+    lp.resize((size_t) long_rows);
     const auto read_long = [&](ModelSession* s, const std::function<void()>& beside) -> Result {
         Result res;
         std::atomic<bool> done{false};
