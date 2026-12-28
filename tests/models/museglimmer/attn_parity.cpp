@@ -6,6 +6,7 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -69,6 +70,10 @@ std::vector<float> run(const char* name, int window, int64_t cap, int64_t pos0, 
                 if (type == mg::KvType::F16) {
                     const __half v = __float2half_rn(value);
                     std::memcpy(to + i * 2, &v, 2);
+                } else if (type == mg::KvType::F8) {
+                    const __nv_fp8_storage_t b = __nv_cvt_float_to_fp8(value, __NV_SATFINITE, __NV_E4M3);
+                    to[i] = b;
+                    value = (float) __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
                 } else {
                     const int group = i / mg::kKvGroup;
                     const float scale = (4 + group) / 128.f;
@@ -231,10 +236,19 @@ int main() {
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
-    // --kv-resident: the cells from `remote` on in host memory, one boundary inside a key tile
-    streamed("global, 1500 of 2348 cells streamed, rows 2048..2347 read across the boundary", mg::KvType::F16, 0, 2348, 2048, 300, 1500, 0);
-    streamed("sliding window 2048, ring of 4128 with its cells from 3100 on streamed", mg::KvType::F16, 2048, 4128, 3000, 300, 3100, 0);
-    streamed("global, rows 0..199 past 100 streamed cells of 200, a wider host stride", mg::KvType::F16, 0, 200, 0, 200, 100, 16);
+    // --kv-resident: the cells from `remote` on in host memory, one boundary inside a key tile, for every cache format
+    for (const mg::KvType t : {mg::KvType::F16, mg::KvType::F8, mg::KvType::I8}) {
+        char what[200];
+        std::snprintf(what, sizeof what, "%s global, 1500 of 2348 cells streamed, rows 2048..2347 read across the boundary",
+                      mg::kv_name(t));
+        streamed(what, t, 0, 2348, 2048, 300, 1500, 0);
+        std::snprintf(what, sizeof what, "%s sliding window 2048, ring of 4128 with its cells from 3100 on streamed",
+                      mg::kv_name(t));
+        streamed(what, t, 2048, 4128, 3000, 300, 3100, 0);
+        std::snprintf(what, sizeof what, "%s global, rows 0..199 past 100 streamed cells of 200, a wider host stride",
+                      mg::kv_name(t));
+        streamed(what, t, 0, 200, 0, 200, 100, 16);
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

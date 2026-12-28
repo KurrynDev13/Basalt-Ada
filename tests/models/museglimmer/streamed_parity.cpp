@@ -451,35 +451,43 @@ void prep_streamed(mg::KvType t, int window, float rope_base) {
 }
 
 // ---- the tree window's compaction (tree_compact) with sources and destinations on both sides of `remote`
-void compact_streamed() {
-    const int64_t cb[2] = {mg::kv_cell_bytes(mg::KvType::F16, KV, HD), mg::kv_cell_bytes(mg::KvType::N4, KV, HD)};
-    const int64_t cap = 64, remote = 32, w0 = 26;
+// `packed`: the cache's strides are 0 (kernels.hpp SegKv::cs), its cells side by side `cb` bytes apart
+void compact_case(const char* what, mg::KvType kt, bool packed) {
+    const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
+    const int64_t cap = 64, remote = packed ? cap : 32, w0 = 26;
     const int32_t path[8] = {0, 2, 4, 6, 8, 10, 12, 14};
     const int len = 8;
-    const char* names[2] = {"fp16 layer's cells", "nvfp4 layer's cells"};
-    for (int l = 0; l < 2; ++l) {
-        std::printf("-- tree compaction, %s, resident stride %lld, host stride %lld\n", names[l], (long long) (cb[l] + 32),
-                    (long long) (cb[l] + 16));
-        const int64_t cs = cb[l] + 32, fcs = cb[l] + 16;
-        std::mt19937 g(31 + l);
-        Regions r = make_regions(cap, remote, cs, fcs, g);
-        Regions want = r;
-        // the compaction's copies, in the order the kernel makes them (sources are never overwritten before being read)
-        for (int k = 1; k < len; ++k)
-            if (path[k] != k)
-                for (int kind = 0; kind < 2; ++kind)
-                    std::memcpy(want.cell(kind, (w0 + k) % cap), r.cell(kind, (w0 + path[k]) % cap), (size_t) cb[l]);
-        DeviceKv kv(r, true);
-        mg::TreeCompact t;
-        t.c[0] = kv.seg, t.n = 1, t.cell_bytes[0] = (int32_t) cb[l], t.w0 = w0, t.len = len;
-        std::memcpy(t.path, path, sizeof path);
-        mg::tree_compact(t, nullptr);
-        ck(cudaDeviceSynchronize());
-        std::vector<uint8_t> k, v, kfar, vfar;
-        kv.read_back(r, k, v, kfar, vfar);
+    const int64_t cs = packed ? 0 : cb + 32, fcs = cb + 16;
+    std::printf("-- tree compaction, %s, %s, resident stride %lld, host stride %lld\n", what, mg::kv_name(kt),
+                (long long) cs, (long long) (packed ? 0 : fcs));
+    std::mt19937 g(31 + (int) kt + (packed ? 3 : 0));
+    Regions r = make_regions(cap, remote, packed ? cb : cs, packed ? 0 : fcs, g);
+    Regions want = r;
+    // the compaction's copies, in the order the kernel makes them (sources are never overwritten before being read)
+    for (int k = 1; k < len; ++k)
+        if (path[k] != k)
+            for (int kind = 0; kind < 2; ++kind)
+                std::memcpy(want.cell(kind, (w0 + k) % cap), r.cell(kind, (w0 + path[k]) % cap), (size_t) cb);
+    DeviceKv kv(r, !packed);
+    if (packed) kv.seg.cs = kv.seg.vcs = 0;
+    mg::TreeCompact t;
+    t.c[0] = kv.seg, t.n = 1, t.cell_bytes[0] = (int32_t) cb, t.w0 = w0, t.len = len;
+    std::memcpy(t.path, path, sizeof path);
+    mg::tree_compact(t, nullptr);
+    ck(cudaDeviceSynchronize());
+    std::vector<uint8_t> k, v, kfar, vfar;
+    kv.read_back(r, k, v, kfar, vfar);
+    if (packed) check(k == want.k && v == want.v, "the compacted packed cells are the expected bytes");
+    else {
         check(k == want.k && v == want.v, "the compacted resident cells and their padding are the expected bytes");
         check(kfar == want.kfar && vfar == want.vfar, "the compacted host cells and their padding are the expected bytes");
     }
+}
+
+void compact_streamed() {
+    compact_case("a streamed cache's fp16 layer", mg::KvType::F16, false);
+    compact_case("a streamed cache's nvfp4 layer", mg::KvType::N4, false);
+    compact_case("a packed cache's int8 layer", mg::KvType::I8, true);
 }
 
 }  // namespace

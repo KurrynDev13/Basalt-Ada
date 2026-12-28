@@ -108,6 +108,31 @@ int main(int argc, char** argv) {
             const model::MemoryPlan short_ = plan(1024, hosted.host.pinned / 2);
             check(!short_.why.empty() && short_.why.find("page-locked host memory") != std::string::npos,
                   "--kv-resident 1024 past the host's RAM is refused, not reported as fitting");
+            // --kv zha keeps the global layers' caches itself: a resident count that would stream cells is refused by
+            // the dry run as the start refuses it, while 0 and the whole context pass
+            const auto zha = [&](int64_t kv_resident) {
+                model::MemoryAsk ask;
+                ask.req.paths = {pack};
+                ask.req.max_context = 8192;
+                ask.req.kv = "zha";
+                ask.req.kv_resident = kv_resident;
+                ask.file = &file;
+                ask.cards.push_back({0, 0, 64ull << 30, 64ull << 30});
+                ask.host_available = 1ull << 40;
+                ask.kv = "zha";
+                ask.context = 8192;
+                model::MemoryPlan p;
+                a->plan_memory(ask, p);
+                return p;
+            };
+            const model::MemoryPlan zha_streamed = zha(1024);
+            check(zha_streamed.why.find("--kv zha cannot be streamed") != std::string::npos,
+                  "--kv zha with --kv-resident 1024 below the context is refused by the dry run");
+            const model::MemoryPlan zha_off = zha(0);
+            check(zha_off.why.find("--kv zha cannot be streamed") == std::string::npos, "--kv zha with --kv-resident 0 is planned");
+            const model::MemoryPlan zha_all = zha(8192);
+            check(zha_all.why.find("--kv zha cannot be streamed") == std::string::npos,
+                  "--kv zha with --kv-resident at the context is planned");
         }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
