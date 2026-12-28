@@ -8,6 +8,17 @@
 
 namespace basalt::models::museglimmer {
 
+namespace {
+
+// The stream capture errors a window's body meets when a cross-stream copy (the FFN staging stream) is recorded into its
+// graph: the driver refuses the cross-stream dependency. Any other failure of the capture is a real error.
+bool capture_refused(cudaError_t e) {
+    return e == cudaErrorStreamCaptureUnsupported || e == cudaErrorStreamCaptureInvalidated ||
+           e == cudaErrorStreamCaptureIsolation;
+}
+
+}  // namespace
+
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
 // The global layers' launch bound: a power of two at least the keys of the call's last position.
@@ -64,7 +75,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     if (!gr.begin(stream_, err)) return false;
     body(rows, head, keys, logits_, tree);
     if (!gr.end(stream_, err)) {
-        // A cross-stream capture the driver will not record: run this shape direct from now on.
+        // Only a cross-stream capture the driver refuses runs this shape direct from now on; an instantiation or event
+        // failure, or a zero-node capture, is a real error and propagates.
+        if (!capture_refused(gr.status())) return false;
         cudaGetLastError();
         err.clear();
         graphless_.insert(key);
