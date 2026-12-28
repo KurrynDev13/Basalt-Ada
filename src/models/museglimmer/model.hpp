@@ -243,10 +243,10 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 uint64_t kv_remote_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, int64_t kv_resident);
 /// A dry run's host budget for page-locked host memory: what the start's RAM policy allows past --ram-reserve-mib
 /// (platform::ram_usable): the host's page-locked room less the full reserve, against the cgroup chain's room less at
-/// most 2 GiB of reserve (only the leaf keeps the smaller cushion). An ask carrying only `host_available` (planner tests)
-/// is that room, cgroup caps aside.
+/// most 2 GiB of reserve (only the leaf keeps the smaller cushion). A supplied pinnable reading is kept even when it is
+/// zero (an exhausted budget); an ask carrying no such reading (planner tests) uses `host_available`, cgroup caps aside.
 inline uint64_t host_budget(const model::MemoryAsk& ask, uint64_t reserve) {
-    const uint64_t host = ask.host_pinnable ? ask.host_pinnable : ask.host_available;
+    const uint64_t host = ask.host_pinnable_known ? ask.host_pinnable : ask.host_available;
     platform::HostMemory m;
     m.host_available = m.host_pinnable = m.available = m.pinnable = host;
     m.cgroup_available = m.cgroup_limit = ask.host_cgroup_available;

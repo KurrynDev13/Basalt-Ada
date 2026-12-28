@@ -456,10 +456,13 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     if (ask.host_known) {   // a detailed reading: 0 there is exhaustion, not an unknown reading
         ask.host_available = hm.available;
         ask.host_pinnable = hm.shared_room(true);
+        ask.host_pinnable_known = true;
         ask.host_cgroup_available = hm.cgroup_available;
-    } else {   // the OS reading available_memory() keeps as its fallback: known when nonzero, else unknown
+    } else {   // the OS fallback available_memory() and ram_budget() keep: known when nonzero, else unknown
         ask.host_available = basalt::platform::available_memory();
         ask.host_known = ask.host_available != 0;
+        ask.host_pinnable = basalt::platform::pinnable_memory();
+        ask.host_pinnable_known = ask.host_known;
     }
     for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
         basalt::model::CardRoom r;
