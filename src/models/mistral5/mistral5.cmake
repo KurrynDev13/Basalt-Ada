@@ -9,7 +9,7 @@ target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
-  src/models/mistral5/model_tp2.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_iq.cpp src/models/mistral5/prompt_tp2.cpp
+  src/models/mistral5/model_tp2.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_iq.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_tp2.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
@@ -31,6 +31,10 @@ if(BUILD_TESTING)
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
+  add_executable(mistral5_route_skip_parity src/models/mistral5/kernels/route_skip_parity.cpp)
+  target_include_directories(mistral5_route_skip_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_route_skip_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_route_skip_parity COMMAND mistral5_route_skip_parity)
   add_executable(mistral5_tp_ops_test src/models/mistral5/kernels/tp_ops_test.cpp)
   target_include_directories(mistral5_tp_ops_test PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_tp_ops_test PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
@@ -53,12 +57,18 @@ if(BUILD_TESTING)
   add_executable(mistral5_vision_test src/models/mistral5/vision_test.cpp)
   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)
   basalt_cpu_test(NAME mistral5_vision_test COMMAND mistral5_vision_test)
+  add_executable(mistral5_prompt_experts_parity src/models/mistral5/prompt_experts_parity.cpp)
+  target_link_libraries(mistral5_prompt_experts_parity PRIVATE model_mistral5)
+  basalt_gpu_test(NAME mistral5_prompt_experts_parity COMMAND mistral5_prompt_experts_parity)
   add_executable(mistral5_tp_limits_test src/models/mistral5/tp_limits_test.cpp)
   target_include_directories(mistral5_tp_limits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME mistral5_tp_limits_test COMMAND mistral5_tp_limits_test)
   add_executable(mistral5_pass_plan_test src/models/mistral5/pass_plan_test.cpp)
   target_include_directories(mistral5_pass_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_pass_plan_test COMMAND mistral5_pass_plan_test)
+  add_executable(mistral5_prompt_mark_test src/models/mistral5/prompt_mark_test.cpp)
+  target_include_directories(mistral5_prompt_mark_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME mistral5_prompt_mark_test COMMAND mistral5_prompt_mark_test)
   add_executable(mistral5_kv_ensure_test src/models/mistral5/kv_ensure_test.cpp)
   target_include_directories(mistral5_kv_ensure_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_kv_ensure_test COMMAND mistral5_kv_ensure_test)

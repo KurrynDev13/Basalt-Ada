@@ -239,6 +239,21 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     return finish_open(path, err, workers);
 }
 
+bool DirectFile::open_again(const DirectFile& other, const std::string& path, std::string& err, int workers) {
+    if (!other.is_open()) { err = "DirectFile: not open: " + path; return false; }
+    if (!open(path, err, workers, /*mapped_elsewhere=*/!other.impl_->no_buffering)) return false;
+    // `other` shares no delete access, so its file cannot be renamed or replaced while it is open, but the path may lead
+    // through a link that points elsewhere by now.
+    FILE_ID_INFO a{}, b{};
+    if (GetFileInformationByHandleEx(other.impl_->file, FileIdInfo, &a, sizeof a) &&
+        GetFileInformationByHandleEx(impl_->file, FileIdInfo, &b, sizeof b) &&
+        a.VolumeSerialNumber == b.VolumeSerialNumber && std::memcmp(&a.FileId, &b.FileId, sizeof a.FileId) == 0)
+        return true;
+    close();
+    err = "DirectFile: not the file that is open: " + path;
+    return false;
+}
+
 bool DirectFile::create_rw(const std::string& path, std::string& err, int workers) {
     return create_rw_body(path, err, workers, /*exclusive=*/false);
 }
@@ -310,7 +325,9 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
         return false;
     }
     impl_->size.store((uint64_t) sz.QuadPart, std::memory_order_release);
-    impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 1);
+    // 0 lets Windows allow as many runnable associated threads as logical CPUs, so an earlier
+    // wait() caller that later spins in user mode cannot starve a dedicated I/O worker thread.
+    impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 0);
     if (impl_->port == nullptr) {
         err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
         close();

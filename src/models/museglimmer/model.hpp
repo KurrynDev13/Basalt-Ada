@@ -100,9 +100,15 @@ struct NativePlacement {
 void ffn_stream_off_for_test(bool off);
 /// Test hook: what the interleaved FFN policy makes of the start `req` would take from `pack` on a card with `free`
 /// bytes free and `host_available` bytes of RAM, with no side effects. The general forward test uses it to establish that
-/// its fixture is a qualifying spill before it asserts that the stream is active.
-NativePlacement place_native_for_test(const Pack& pack, const model::LoadRequest& req, uint64_t free,
-                                      uint64_t host_available);
+/// its fixture is a qualifying spill before it asserts that the stream is active, and to skip a start the card cannot
+/// hold. `fits` is plan()'s own check on the placed weights and the context need; an ablation file is not read here, so
+/// such a start is never vouched for.
+struct PlacementPreview {
+    bool fits = false;
+    NativePlacement plan;
+};
+PlacementPreview placement_for_test(const Pack& pack, const model::LoadRequest& req, uint64_t free,
+                                    uint64_t host_available);
 
 void embedding_rows(const Mat& m, const int32_t* ids, int rows, float eps, float* out, cudaStream_t st, bool norm = true);
 void native_product(const Mat& m, const void* act, float* y, int rows, const kernels::wgemm::Workspace& ws, cudaStream_t st);
@@ -122,6 +128,10 @@ struct LayerWeights {
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
+    /// optional runtime directional ablation (--ablate): unit FP32 vectors [n_embd] and strengths applied to sublayer
+    /// outputs before post_attn / post_ffw
+    const float *ablate_attn = nullptr, *ablate_mlp = nullptr;
+    float ablate_attn_s = 0.0f, ablate_mlp_s = 0.0f;
 };
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }

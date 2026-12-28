@@ -2,6 +2,7 @@
 // norms' BF16 weights made fp32 factors, the context sized from what the weights leave, the sessions' caches from the KV
 // pool.
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/ablation.hpp"
 
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/prompt.hpp"
@@ -424,6 +425,9 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
     return mat(name, rows, K, reads, file, nv, err);
 }
 
+// kernels' modules, library handles and streams, where a start does not count each region
+constexpr uint64_t kUncounted = 256 * kMiB;
+
 // One plain GGUF slot: attach_bytes includes lay_own. Budget the same three page-rounded
 // regions and graph allowance as attach(). place_native still protects against allocator drift.
 static bool exact_slot(const Geometry& g, int sessions, bool drafter) {
@@ -441,7 +445,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows) + (exact_slot(g, sessions, drafter) ? 0 : 256 * kMiB);
+    return attach_bytes(p, context, kv, sessions, drafter, rows) + (exact_slot(g, sessions, drafter) ? 0 : kUncounted);
 }
 
 namespace {
@@ -709,8 +713,9 @@ uint64_t mapped_budget(uint64_t available, uint64_t limit) {
 }  // namespace
 
 // Test hook: plan()'s placement arithmetic for `req` on a card with `free` bytes free and `host_available` bytes of RAM,
-// with no side effects, so a test can check whether the fixture it is about to start reaches a qualifying spill.
-NativePlacement place_native_for_test(const Pack& pack, const model::LoadRequest& req, uint64_t free, uint64_t host_available) {
+// with no side effects, so a test can check whether the fixture it is about to start reaches a qualifying spill and
+// whether the start fits the card at all.
+PlacementPreview placement_for_test(const Pack& pack, const model::LoadRequest& req, uint64_t free, uint64_t host_available) {
     const Geometry& g = pack.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     const bool draft = req.draft && g.draft.layers > 0;
@@ -719,8 +724,12 @@ NativePlacement place_native_for_test(const Pack& pack, const model::LoadRequest
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     PlaceFit f = native_fit(pack, want, kv_type_of(req.kv), slots, draft, req.vision, (uint64_t) reserve.mib * kMiB, gran);
-    return place_native(pack, free, f.need, mapped_budget(host_available, req.resident_budget), f.weights, nullptr,
-                        f.vision_extra, exact_slot(g, slots, draft));
+    uint64_t weights = f.weights;
+    PlacementPreview out;
+    out.plan = place_native(pack, free, f.need, mapped_budget(host_available, req.resident_budget), weights, nullptr,
+                            f.vision_extra, exact_slot(g, slots, draft));
+    out.fits = g.native && req.ablate_file.empty() && !(weights > free || f.need > free - weights);
+    return out;
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -774,6 +783,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+    AblationBank ablation;
+    uint64_t ablation_bytes = 0;
+    if (!req.ablate_file.empty()) {
+        if (!load_ablation_file(req.ablate_file, g.n_layers, g.n_embd, ablation, err)) return fail(err);
+        ablation_bytes = (uint64_t) (ablation.attn_active + ablation.mlp_active) * (uint64_t) E * sizeof(float);
+    }
     if (g.native) {
         const bool draft = req.draft && g.draft.layers > 0;
         size_t free = 0, total = 0;
@@ -785,7 +800,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         // The same figures the dry run (plan_memory) and the placement test hook budget from.
         PlaceFit fit = native_fit(pack_, want, kv_, slots, draft, req.vision, (uint64_t) reserve.mib * kMiB, gran);
         const uint64_t need = fit.need;
-        uint64_t weights = fit.weights;
+        uint64_t weights = fit.weights + ablation_bytes;
         // The staging buffer is paid out of `need` before place_native: the planner then moves one more whole FFN to
         // mapped RAM to pay for it and the KV pool's budget is untouched. place_native adds it itself, only when a
         // projection spill is big enough to stream, so a start with no spill plans exactly as before.
@@ -872,6 +887,20 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return fail(err);
+        if (!ablation.layers.empty()) {
+            const auto up_vec = [&](const std::vector<float>& v, float sc, const float*& dst, float& ds) {
+                if (v.empty()) return true;
+                const size_t nb = (size_t) E * sizeof(float);
+                float* d = static_cast<float*>(device_buf(nb));
+                if (!d || core::device_copy(d, v.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                dst = d, ds = sc, weight_bytes_ += nb;
+                return true;
+            };
+            const AblationLayer& al = ablation.layers[(size_t) l];
+            if (!up_vec(al.attn, al.attn_scale, w.ablate_attn, w.ablate_attn_s) ||
+                !up_vec(al.mlp, al.mlp_scale, w.ablate_mlp, w.ablate_mlp_s))
+                return fail("out of device memory for ablation at layer " + std::to_string(l));
+        }
         if (g.native || pack_.mx8) continue;   // no static activation scales: GGUF / MXFP8 packs round per block
         const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
         const bool need_down_scale = !w.stq_down.blob;
@@ -888,6 +917,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             stq_dense_prepare_device();
         }
     }
+    if (!ablation.layers.empty())
+        basalt::log::info("basalt museglimmer", "ablation%s%s: %d attn, %d mlp layers active (%.2f MiB)",
+                          ablation.recipe.empty() ? "" : " ", ablation.recipe.c_str(),
+                          ablation.attn_active, ablation.mlp_active, (double) ablation_bytes / (double) kMiB);
     load_dev_ = device_;
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
@@ -987,7 +1020,8 @@ uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, u
         const int l = layer_of(c.mat);
         if (l < 0) {
             uint64_t off = 0;
-            if (!fits_next(end, c, off)) break;   // the workspace is full: the rest stays mapped
+            // A matrix that does not fit leaves `end` where it was and the next, smaller one is still tried.
+            if (!fits_next(end, c, off)) continue;
             VisionCopy copy = c;
             copy.offset = off;
             end = off + copy.bytes;
@@ -1034,7 +1068,7 @@ bool MuseGlimmerModel::restore_projections() const {
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     const int cards = cut_.cards();
-    const bool cache = cards == 1 && exact_slot(geo(), std::max(1, req.sessions), has_drafter()) && !mapped_copies_.empty();
+    const bool cache = cards == 1 && geo().native && req.sessions <= 1 && !mapped_copies_.empty();
     if (cache && mapped_copies_.front().mat == &embd_)
         std::rotate(mapped_copies_.begin(), mapped_copies_.begin() + 1, mapped_copies_.end());
     if (cache && vis_.staged()) {
@@ -1042,7 +1076,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t region = vis_.region_bytes();
         const int64_t stage_cells = kv_ != KvType::F16 ? ctx_ : 0;
         const uint64_t cached = place_vision_copies(
-            vision_copies_, PromptPath::bytes(geo(), false, pack_.has_stq, stage_cells, pack_.mx8), region, layers_,
+            vision_copies_, PromptPath::bytes(geo(), has_drafter(), pack_.has_stq, stage_cells, pack_.mx8), region, layers_,
             ffn_stage_total_ != 0);
         if (cached) {
             shared_region_ = static_cast<uint8_t*>(device_buf(region));
@@ -1090,7 +1124,9 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
     if (cache) {
-        const uint64_t keep = one_conv(0) + floor_extras_[0] + ffn_stage_total_;
+        // beside a drafter, what plan() leaves for the allocations nobody counts (shared_bytes) stays free too
+        const uint64_t uncounted = has_drafter() ? kUncounted : 0;
+        const uint64_t keep = one_conv(0) + floor_extras_[0] + uncounted + ffn_stage_total_;
         uint64_t room = pool_room(), remaining = 0, cached = 0;
         size_t count = 0;
         struct ExtraCached {
@@ -1257,6 +1293,12 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                 if (c.mat == m) return c.host;
             return nullptr;
         };
+        // A mat is mapped-backing only: the vision workspace and the leftover cache repoint w at their device copies while
+        // mapped_copies_ still lists it, and such an FFN is resident already (not read per token over the bus).
+        const auto is_mapped = [&](const Mat* m) {
+            const void* h = host_of(m);
+            return h != nullptr && m->w == h;
+        };
         std::vector<StreamedFfn> stream;
         for (const int l : ffn_stream_layers_) {
             StreamedFfn f;
@@ -1275,7 +1317,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                 f.off[k] = off;
                 f.bytes[k] = t[k]->bytes;
                 f.host[k] = host_of(f.mat[k]);
-                if (!f.host[k]) mapped_all = false;
+                if (!is_mapped(f.mat[k])) mapped_all = false;
                 off += f.bytes[k];
             }
             if (!mapped_all) continue;
@@ -1303,6 +1345,29 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
                                   (unsigned long long) (ffn_stage_total_ >> 20), ffn_stream_.size(), list.c_str(), n);
             } else {
                 cudaGetLastError();
+                // Release what the failed setup made: the staging buffer and the events and stream created so far, so
+                // the mapped-RAM fallback starts with the workspace exactly as it was.
+                for (cudaEvent_t& e : ffn_copy_done_) {
+                    if (e) cudaEventDestroy(e);
+                    e = nullptr;
+                }
+                for (cudaEvent_t& e : ffn_compute_done_) {
+                    if (e) cudaEventDestroy(e);
+                    e = nullptr;
+                }
+                for (cudaEvent_t& e : ffn_fork_) {
+                    if (e) cudaEventDestroy(e);
+                    e = nullptr;
+                }
+                if (ffn_copy_stream_) {
+                    cudaStreamDestroy(ffn_copy_stream_);
+                    ffn_copy_stream_ = nullptr;
+                }
+                if (stage) {
+                    cudaFree(stage);
+                    if (!dev_.empty() && dev_.back().second == stage) dev_.pop_back();
+                }
+                ffn_stage_total_ = 0;
                 basalt::log::warn("basalt museglimmer", "cannot set up the FFN staging buffer: streamed FFNs read mapped RAM");
             }
         }

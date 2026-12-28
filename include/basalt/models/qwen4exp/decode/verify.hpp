@@ -416,8 +416,12 @@ public:
     }
     /// The sets of solo graphs held for sessions other than init's.
     int solo_set_count() const;
-    /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
+    /// The last batch window's staged-copy stamps (ns, two a step: start, end; 0: no copy that step); false before any.
     bool link_stamps(std::vector<unsigned long long>& out);
+    /// The steps a window of this stage runs, one ring each, and the layer of step k: with the looped adapter its schedule's,
+    /// which passes some layers more than once, else the stage's layers.
+    int64_t window_steps() const;
+    int64_t step_layer(int64_t k) const;
 
     // ---- PIPELINED WINDOWS (a layer split of two stages with two chains of verifiers over the same sessions, A and B).
     /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not
@@ -461,6 +465,7 @@ public:
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();
+    int64_t profile_windows() const { return prof_windows_; }
 
 private:
     struct WindowRecorder;
@@ -761,6 +766,7 @@ private:
     void stage_commit(int n_keep);
     bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)
     int fin_blocks_ = 0;
+    uint64_t read_ahead_bytes_ = 0;   // the next layer's weights read into L2 at most: more would evict the first of them
     int commit_seg_blocks_ = 128;
     int mid_max_t_ = 4;
     bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)
@@ -821,7 +827,7 @@ private:
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses
     static constexpr int64_t kStagingBlobs = 16;
-    static constexpr int64_t kStagingHost = 48;                   // staging blobs the host-planned windows' bus share holds (the device tail's stay kStagingBlobs)
+    static constexpr int64_t kStagingHost = 48;                   // staging blobs the host-planned windows' bus share holds, in a verifier of more than 8 rows (else, and in the device tail, kStagingBlobs)
     static constexpr int64_t kPcieGroupRowsHost = 16;             // the host-planned windows' PCIe groups side by side
     static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (of <= 16)
     uint8_t* hit_xq_ = nullptr;

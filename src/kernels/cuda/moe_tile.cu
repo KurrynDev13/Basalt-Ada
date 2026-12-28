@@ -107,6 +107,11 @@ template<int K> using NvNarrow = xt::Cfg<xt::kNvfp4, K, 8, 64, 3>;
 template<int K> using NvSmall = xt::Cfg<xt::kNvfp4, K, 8, 128, 3>;
 template<int K> using NvMid = xt::Cfg<xt::kNvfp4, K, 16, 128, 2>;
 template<int K> using NvWide = xt::Cfg<xt::kNvfp4, K, 32, 64, 2>;
+// gate and up, with twice the weights a tile: more stages from kNvDeep pairs and in a wide batch, so that the copies stay
+// ahead of the products
+constexpr int kNvDeep = 40;
+template<int K> using NvSmallGu = xt::Cfg<xt::kNvfp4, K, 8, 64, 8>;
+template<int K> using NvWideGu = xt::Cfg<xt::kNvfp4, K, 32, 64, 3>;
 #endif
 
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
@@ -300,7 +305,7 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
 #else
 template<class C>
 void nv_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
     launch_tile(xt::gate_up_kernel<xt::kNvfp4, kHidden, C, true>, xt::gate_up_kernel<xt::kNvfp4, kHidden, C, false>,
                 dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
@@ -349,20 +354,20 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
 #else
     const int words = rows * kHidden / 2;
     launch_rows_f16(x, rows, xh, s);
-    if (p.pairs < kMxNarrow) nv_gate_up_one<NvNarrow<kHidden>>(e, p, xh, h, s);
-    else if (p.pairs < kMxMid) nv_gate_up_one<NvSmall<kHidden>>(e, p, xh, h, s);
+    if (p.pairs < kNvDeep) nv_gate_up_one<NvNarrow<kHidden>>(e, p, xh, h, s);
+    else if (p.pairs < kMxMid) nv_gate_up_one<NvSmallGu<kHidden>>(e, p, xh, h, s);
     else if (p.pairs < kMxWide) nv_gate_up_one<NvMid<kHidden>>(e, p, xh, h, s);
-    else nv_gate_up_one<NvWide<kHidden>>(e, p, xh, h, s);
+    else nv_gate_up_one<NvWideGu<kHidden>>(e, p, xh, h, s);
 #endif
     check("moe gate_up_tile");
 }
 
 #if BASALT_CUDA_CC < 90
 namespace {
-template<class C>
+template<int K, class C>
 void nv_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_tile(xt::down_kernel<xt::kNvfp4, kFf, C, NoFinish, true>, xt::down_kernel<xt::kNvfp4, kFf, C, NoFinish, false>,
+    launch_tile(xt::down_kernel<xt::kNvfp4, K, C, NoFinish, true>, xt::down_kernel<xt::kNvfp4, K, C, NoFinish, false>,
                 dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 }  // namespace
@@ -401,10 +406,17 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         down_one<kFf, DownBulk64T16>(e, p, h, y, s);
     }
 #else
-    if (p.pairs < kMxNarrow) nv_down_one<NvNarrow<kFf>>(e, p, h, y, s);
-    else if (p.pairs < kMxMid) nv_down_one<NvSmall<kFf>>(e, p, h, y, s);
-    else if (p.pairs < kMxWide) nv_down_one<NvMid<kFf>>(e, p, h, y, s);
-    else nv_down_one<NvWide<kFf>>(e, p, h, y, s);
+    if (e.ff == 256) {
+        if (p.pairs < kMxNarrow) nv_down_one<256, NvNarrow<256>>(e, p, h, y, s);
+        else if (p.pairs < kMxMid) nv_down_one<256, NvSmall<256>>(e, p, h, y, s);
+        else if (p.pairs < kMxWide) nv_down_one<256, NvMid<256>>(e, p, h, y, s);
+        else nv_down_one<256, NvWide<256>>(e, p, h, y, s);
+    } else {
+        if (p.pairs < kMxNarrow) nv_down_one<kFf, NvNarrow<kFf>>(e, p, h, y, s);
+        else if (p.pairs < kMxMid) nv_down_one<kFf, NvSmall<kFf>>(e, p, h, y, s);
+        else if (p.pairs < kMxWide) nv_down_one<kFf, NvMid<kFf>>(e, p, h, y, s);
+        else nv_down_one<kFf, NvWide<kFf>>(e, p, h, y, s);
+    }
 #endif
     check("moe down_tile");
 }

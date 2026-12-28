@@ -133,6 +133,7 @@ void test_idx_scores_parity(cudaStream_t st) {
     const auto h_qf = host(d_qf, (size_t) kH * kIdxDim);
     const auto h_qw = host(d_qw, (size_t) kH);
     double max_abs = 0.0, max_rel = 0.0;
+    bool finite = true;
     for (int64_t k = 0; k <= qpos[0]; ++k) {
         const uint8_t* row = h_idx.data() + (size_t) k * kIdxRowBytes;
         float ks = 0.f;
@@ -147,9 +148,10 @@ void test_idx_scores_parity(cudaStream_t st) {
         const double err = std::fabs((double) h_wide[(size_t) k] - ref);
         max_abs = std::max(max_abs, err);
         max_rel = std::max(max_rel, err / (std::fabs(ref) + 1e-3));
+        finite &= std::isfinite(err);   // std::max drops a NaN
     }
     std::printf("idx_scores fp64 parity: max_abs=%.3e max_rel=%.3e\n", max_abs, max_rel);
-    expect(max_rel < 1e-4, "idx_scores vs fp64 reference");
+    expect(finite && max_rel < 1e-4, "idx_scores vs fp64 reference");
 
     for (void* p : {(void*) cache.idx, (void*) strided.idx, (void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_kpos,
                     (void*) d_q, (void*) d_qf, (void*) d_qw, (void*) d_qpos, (void*) d_sc_wide, (void*) d_sc_dec})
@@ -389,7 +391,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         int top_k;
         int64_t max_keys;
         int64_t n_keys;
-        int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero
+        int mode;   // 0=random, 1=all_zeros, 2=huge_boundary_tie, 3=neg_and_signed_zero, 10=exactly top_k keys above zeros
         int align_off;
         bool null_scratch;
     };
@@ -423,7 +425,7 @@ void test_idx_topk_parity(cudaStream_t st) {
         {"chunk_bin_5800_ties_r32", 32, 2048, 150000, 150000, 4, 0, false}, {"chunk_bin_6250_ties_r32", 32, 2048, 150000, 150000, 5, 0, false},
         {"chunk_exponential_partial_r32", 32, 2048, 150000, 90001, 9, 0, false}, {"chunk_exponential_unaligned3", 32, 2048, 150000, 149997, 9, 3, false},
         {"chunk_exponential_topk3000_r32", 32, 3000, 150000, 150000, 9, 0, false}, {"chunk_exponential_r16_400000", 16, 2048, 400000, 400000, 9, 0, false},
-        {"chunk_boundary_tie_r16_400000", 16, 2048, 400000, 400000, 2, 0, false},
+        {"chunk_boundary_tie_r16_400000", 16, 2048, 400000, 400000, 2, 0, false}, {"sampled_exactly_topk_r512", 512, 2048, 70000, 70000, 10, 0, false},
     };
     for (const Case& c : cases) {
         const int64_t ld = c.max_keys + 4;
@@ -435,8 +437,9 @@ void test_idx_topk_parity(cudaStream_t st) {
             float* row = h_sc.data() + (size_t) r * ld + c.align_off;
             if (c.mode == 0) {
                 for (int64_t i = 0; i < c.n_keys; ++i) row[i] = dist(rng);
-            } else if (c.mode == 1) {
+            } else if (c.mode == 1 || c.mode == 10) {
                 std::fill(row, row + c.n_keys, 0.f);
+                for (int i = 0; c.mode == 10 && i < c.top_k; ++i) row[(i * 31 + r) % c.n_keys] = 2.f + 1e-3f * (float) i;
             } else if (c.mode == 2 || c.mode == 4 || c.mode == 5) {
                 const int members = c.mode == 2 ? 4000 : (c.mode == 4 ? 5800 : 6300);
                 for (int64_t i = 0; i < c.n_keys; ++i) row[i] = -1.f;
@@ -463,11 +466,14 @@ void test_idx_topk_parity(cudaStream_t st) {
         const size_t scr_b = std::max<size_t>(idx_topk_scratch_bytes(c.rows, c.top_k, c.max_keys), 256);
         void* d_scr = c.null_scratch ? nullptr : zeros<uint8_t>(scr_b);
 
-        idx_topk(d_sc + c.align_off, ld, d_pos, c.rows, c.top_k, c.max_keys, d_sel, d_scr, st);
-        ck(cudaStreamSynchronize(st), "idx_topk");
-        const auto got = host(d_sel, (size_t) c.rows * c.top_k);
-
-        bool ok = true;
+        std::vector<int32_t> got; bool ok = true;
+        for (int rep = c.mode == 10 ? 200 : 1; rep > 0; --rep) {   // a race in the select shows only on some launches
+            ck(cudaMemsetAsync(d_sel, 0xff, (size_t) c.rows * c.top_k * sizeof(int32_t), st), "clear");   // a pick left out shows
+            idx_topk(d_sc + c.align_off, ld, d_pos, c.rows, c.top_k, c.max_keys, d_sel, d_scr, st);
+            ck(cudaStreamSynchronize(st), "idx_topk");
+            const auto sel = host(d_sel, (size_t) c.rows * c.top_k);
+            ok = ok && (got.empty() || sel == got); got = sel;
+        }
         for (int r = 0; r < c.rows; ++r) {
             const auto ref = cpu_topk_ref(h_sc.data() + (size_t) r * ld + c.align_off, c.n_keys, c.top_k);
             for (int i = 0; i < c.top_k; ++i) if (got[(size_t) r * c.top_k + i] != ref[(size_t) i]) { ok = false; break; }

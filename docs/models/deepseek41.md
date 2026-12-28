@@ -153,10 +153,18 @@ modes it runs.
   bandwidth: largest on multi-channel workstations (quad- or octa-channel DDR5 with dual x16 PCIe links and ample VRAM headroom),
   and smaller on dual-channel desktop systems or x8+x8 split topologies where host RAM or shared PCIe root bandwidth caps
   concurrent expert streaming.
-- Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
-  lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
-- `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
+- On one card with a pack whose experts are all STQ, a prompt chunk below the prefetch size keeps experts with up to 24 rows
+  on the CPU (`prefillp::stq_cpu_take`): the pool computes them while the card copies and computes the others. For
+  the same experts on the card, row counts and the worker count decide, not timings. The rule's constant fits 16 workers beside
+  a PCIe 4 x16 card.
+- When the short-prompt workspace does not fit beside the expert tier (a long context), a prompt under 48 tokens runs through
+  decode windows without lending the tier; a longer one borrows the tier's memory and is read as a chunk. With STQ or EXL3
+  experts in the pack the limit is 128, except where the CPU shares the experts (the item above): there a prompt of 48 to
+  127 tokens borrows the memory first and runs as windows only if the workspace still does not fit. The last tail of a long
+  read that closed for other slots' windows also runs as windows: under 48 tokens, or under 128 with STQ or EXL3 experts.
+- `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
+  `--prompt-replay` shortens that to 128 positions and changes output ([precision](../precision/deepseek41.md#prompt-replay)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.
 
@@ -191,7 +199,11 @@ chances (calibrated by how often drafts of that chance were accepted) and the ro
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
 `--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off. Each
 drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
+`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own.
+With fewer than all of them kept, the set follows the text: each block is also routed over all 128 experts, and an expert
+asked for more than about twice as often as the least used kept one takes its slot between two blocks (one a block at
+most, read by a thread through 38 MB of page-locked RAM). The model still checks every proposal. With `--reproducible` the set stays fixed.
+The start line:
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)

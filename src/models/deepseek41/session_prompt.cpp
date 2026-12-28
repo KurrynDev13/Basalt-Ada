@@ -4,8 +4,9 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
-    if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    if (!may_go(r.pos)) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
+    read_end_ = r.pos + std::max<int64_t>(r.total_tokens, r.n_tokens + std::max<int64_t>(r.rows_after, 0)) + 1;
     settle_tier();
     {
         std::string fe;
@@ -44,18 +45,20 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                if (r.n_tokens < step_tail) {
+                // the CPU share makes a short chunk cheap enough to pay for the lending from fewer tokens
+                const auto windows = [&]() -> model::Result {
+                    if (step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return {};
+                    in_prompt_ = false;
+                    return {model::Status::Error, err};
+                };
+                if (r.n_tokens < (m_.cpu_share() ? kStepTailTokens : step_tail)) {
                     if (short_prompt_) {
                         short_prompt_ = false;
                         if (!r.more) in_prompt_ = false;
                     } else {
                         close_prompt_path(/*reset_prompt=*/!r.more);
                     }
-                    if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
-                        in_prompt_ = false;
-                        return {model::Status::Error, err};
-                    }
-                    return {};
+                    return windows();
                 }
                 err.clear();
                 short_prompt_ = false;
@@ -63,15 +66,30 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 if (!make_prefill_fit(plan_tokens, err)) {
                     err.clear();
                     lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    if (!make_prefill_fit(plan_tokens, err)) {
+                        if (r.n_tokens >= step_tail) return prompt_no_room(err);
+                        err.clear();
+                        close_prompt_path(/*reset_prompt=*/!r.more);   // gives the lent memory back first
+                        return windows();
+                    }
                 }
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
-                return prompt_failed(err);
+            const int64_t stop = r.rows_after >= 0 ? r.pos + r.n_tokens + r.rows_after : -1;
+            const int yl = prefill_->skip_layer();
+            const int64_t from = yl > 0 && stop >= 0
+                ? prefillp::replay_from(stop, m_.tiers().prompt_replay ? kWindow : 0, kWindowSlots - kWindow,
+                                        prefillp::far_below(stop, g_.n_layers, yl, kWindow)) : 0;
+            if (yl > 0) replay_layer_ = yl;
+            prefill_->set_replay_from(from);
+            set_replay_floor(prefillp::replay_floor(replay_floor_, r.pos, from));
+            prefill_->short_text = m_.tiers().short_text_guard && read_end_ <= kShortText;
+            const bool ran = prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n);
+            if (prefill_->left_rows() && (ran || replay_floor_ > 0))
+                whole_from_ = prefillp::whole_from(stop, kWindow, replay_floor_, kWindowSlots - kWindow);   // under a floor also a failed read's
+            if (!ran) return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();
-            if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
                 close_prompt_path();
             } else if (r.between) {   // the windows run on the whole tier between the chunks
@@ -219,7 +237,7 @@ void Session::images_done() {
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    if (!may_go(pos)) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
     std::string err;
@@ -241,6 +259,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     }
     if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
     tap_features();
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));
     if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) return prompt_failed(err);
     kv_valid_ = (int64_t) hist_.size();
     close_prompt_path(/*reset_prompt=*/false);
@@ -316,8 +335,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
             return true;
         }
         prefill_.reset();
+        cudaGetLastError();   // nor is its error the next size's: the first kernel launched there would end the engine with it
         if (!e.empty()) err = e;
     }
+    cudaGetLastError();   // decode windows may follow on this thread
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
 }
@@ -458,6 +479,7 @@ void Session::tap_features() {
         const int slot = drafter_->feature_slot(il);
         if (slot < 0) return;
         tap_rows_ = std::min(T, kDsparkWindow);
+        if (!tap_rows_) return;
         const size_t n = (size_t) g_.n_embd;
         dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
                        dfeat_on(card) + (size_t) slot * n, drafter_->feature_floats(), st);

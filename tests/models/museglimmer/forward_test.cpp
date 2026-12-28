@@ -272,7 +272,8 @@ int main(int argc, char** argv) {
     // bits, no streamed layer. A second start with --kv nvfp4 (the spill the server sees at 262144) DOES stream on a card
     // where it spills, so identity with the stream active is covered there. Both starts are compared on every supported
     // pack, but the stream-specific assertions run only when the same flags plan a spill on this card (run_greedy asks the
-    // placement before the start, so a non-native pack or a card with room to spare does not fail the test).
+    // placement before the start, so a non-native pack or a card with room to spare does not fail the test), and a start
+    // the card cannot hold (the same pre-start check plan() refuses on) is skipped rather than failed.
     {
         // the first model (1024 ctx) is not needed any more: free its VRAM for the 256K identities. The sessions go first:
         // a session's prompt path holds a pointer to the model and its destructor reads it (prompt.cpp), so resetting the
@@ -308,7 +309,7 @@ int main(int argc, char** argv) {
             check(m2.has_ffn_stream(), std::string(label) + ": a non-empty plan really sets up the staging buffer");
         };
         const auto run_greedy = [&](const char* kv, bool stream, std::vector<int32_t>& tokens,
-                                    std::vector<float>& logits, std::vector<int>& layers) {
+                                    std::vector<float>& logits, std::vector<int>& layers) -> bool {
             mg::ffn_stream_off_for_test(!stream);
             model::LoadRequest r2;
             r2.paths = {pack};
@@ -317,20 +318,31 @@ int main(int argc, char** argv) {
             r2.kv = kv ? kv : "";
             r2.vram_reserve_given = true;
             r2.vram_reserve_mib = 128;
-            model::Started st2;
-            // Establish whether this fixture is a qualifying spill before anything is allocated, from the same figures
-            // plan() reads: the card's free memory and the host RAM available. Once the start has placed its weights the
-            // card is full, so a measurement taken after it says nothing about the fixture. A non-native pack or a card
-            // with room to spare plans no spill, and then the start must stream nothing; a qualifying spill must really
-            // stream, so a placement that bypassed the policy fails here.
+            // Establish whether this fixture is a qualifying spill and whether the card can hold the start at all, before
+            // anything is allocated, from the same figures plan() reads: the card's free memory and the host RAM
+            // available. Once the start has placed its weights the card is full, so a measurement taken after it says
+            // nothing about the fixture. A non-native pack or a card with room to spare plans no spill, and then the start
+            // must stream nothing; a qualifying spill must really stream, so a placement that bypassed the policy fails
+            // here. A start plan() would refuse on this card is skipped.
             mg::NativePlacement plan;
             bool planned = false;
             if (stream) {
+                mg::PlacementPreview preview;
+                bool previewed = false;
                 size_t free = 0, total = 0;
-                if (have_pack && core::gpu_mem_info(&free, &total) == cudaSuccess)
-                    plan = mg::place_native_for_test(stream_pack, r2, free, platform::available_memory());
+                if (have_pack && core::gpu_mem_info(&free, &total) == cudaSuccess) {
+                    preview = mg::placement_for_test(stream_pack, r2, free, platform::available_memory());
+                    previewed = true;
+                }
+                if (previewed && stream_pack.geo.native && !preview.fits) {
+                    mg::ffn_stream_off_for_test(false);
+                    std::printf("skip %s: the 256K start does not fit this card\n", kv ? kv : "default KV");
+                    return false;
+                }
+                plan = preview.plan;
                 planned = have_pack && stream_pack.geo.native && plan.staging != 0 && !plan.streamed_layers.empty();
             }
+            model::Started st2;
             if (const model::Result e = a->start(r2, st2); !e.ok()) {
                 mg::ffn_stream_off_for_test(false);
                 std::fprintf(stderr, "start (kv=%s stream=%d): %s\n", kv ? kv : "default", (int) stream,
@@ -389,19 +401,21 @@ int main(int argc, char** argv) {
                 logits.insert(logits.end(), lrow.begin(), lrow.end());
             }
             mg::ffn_stream_off_for_test(false);
+            return true;
         };
         // (a) the default 256K start: fp16 KV, a spill the min-gap gate refuses. Bits must not move either way.
         {
             std::vector<int32_t> tok_on, tok_off;
             std::vector<float> log_on, log_off;
             std::vector<int> layers_on, layers_off;
-            run_greedy(nullptr, true, tok_on, log_on, layers_on);
-            run_greedy(nullptr, false, tok_off, log_off, layers_off);
-            check(layers_off.empty(), "the stream hook off plans without streamed layers (the lexicographic placement)");
-            check(tok_on == tok_off, "greedy identity over a 4K prompt at 256K: the same tokens with and without the FFN stream");
-            const bool same = log_on.size() == log_off.size() &&
-                              std::memcmp(log_on.data(), log_off.data(), log_on.size() * sizeof(float)) == 0;
-            check(same, "greedy identity over a 4K prompt at 256K: the same logits bits with and without the FFN stream");
+            if (run_greedy(nullptr, true, tok_on, log_on, layers_on)) {
+                run_greedy(nullptr, false, tok_off, log_off, layers_off);
+                check(layers_off.empty(), "the stream hook off plans without streamed layers (the lexicographic placement)");
+                check(tok_on == tok_off, "greedy identity over a 4K prompt at 256K: the same tokens with and without the FFN stream");
+                const bool same = log_on.size() == log_off.size() &&
+                                  std::memcmp(log_on.data(), log_off.data(), log_on.size() * sizeof(float)) == 0;
+                check(same, "greedy identity over a 4K prompt at 256K: the same logits bits with and without the FFN stream");
+            }
         }
         // (b) the same start with --kv nvfp4 (what the server runs at 262144): on a card where that spills the stream IS
         // active. The active-stream assertions run only when the flags plan a spill on this card (see run_greedy); the
@@ -410,13 +424,14 @@ int main(int argc, char** argv) {
             std::vector<int32_t> tok_on, tok_off;
             std::vector<float> log_on, log_off;
             std::vector<int> layers_on, layers_off;
-            run_greedy("nvfp4", true, tok_on, log_on, layers_on);
-            run_greedy("nvfp4", false, tok_off, log_off, layers_off);
-            check(layers_off.empty(), "the stream hook off plans without streamed layers at nvfp4 too");
-            check(tok_on == tok_off, "greedy identity over a 4K prompt at 256K nvfp4: the same tokens with and without the stream");
-            const bool same = log_on.size() == log_off.size() &&
-                              std::memcmp(log_on.data(), log_off.data(), log_on.size() * sizeof(float)) == 0;
-            check(same, "greedy identity over a 4K prompt at 256K nvfp4: the same logits bits with and without the stream");
+            if (run_greedy("nvfp4", true, tok_on, log_on, layers_on)) {
+                run_greedy("nvfp4", false, tok_off, log_off, layers_off);
+                check(layers_off.empty(), "the stream hook off plans without streamed layers at nvfp4 too");
+                check(tok_on == tok_off, "greedy identity over a 4K prompt at 256K nvfp4: the same tokens with and without the stream");
+                const bool same = log_on.size() == log_off.size() &&
+                                  std::memcmp(log_on.data(), log_off.data(), log_on.size() * sizeof(float)) == 0;
+                check(same, "greedy identity over a 4K prompt at 256K nvfp4: the same logits bits with and without the stream");
+            }
         }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

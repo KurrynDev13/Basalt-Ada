@@ -30,8 +30,9 @@ python3 tools/convert/convert.py \
 - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
   indexer's queries, the MTP input projection): MXFP8 with those scales, one rounding from BF16. The DeltaProduct
   projections and the output head: MXFP8 with the smallest power-of-two scale per 32 values, one rounding from BF16.
-- Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding and
-  the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
+- Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding,
+  the vision tower's patch embedding: BF16 as stored. Vision tower matrices (layers, merger, adapter): Q8_0 (int8 codes,
+  an fp16 scale per 32 values), one rounding from BF16. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
 ## Architecture
@@ -68,7 +69,20 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
-  again at that width.
+  again at that width. When two layers' staging does not fit at the minimum chunk width either, the read runs as decode
+  windows. With `--prompt-tight-staging` ([quality cost](../precision/mistral5.md#tight-staging)), such a read stays in
+  chunks where a smaller staging fits (not for a pack without MXFP4 experts on one card): with more than 64 of a layer's
+  experts off one card, all MXFP4, each layer's experts are staged in slices, and
+  a pass takes up to 48 narrow chunks: every chunk of a block chooses its experts, each slice is copied once and multiplied
+  for all the chunks' rows in one product (its weights are read once), then every chunk merges its own. The plan is the one
+  with the fewest passes over the read, then the widest slice (64, 32 or 16 experts), then the widest chunk (steps of 512
+  rows, up to the widest that fits beside the widest slices). Otherwise (64 or fewer, a second card, or experts that are
+  not MXFP4) it stages one layer at a time, and keeps to that where it fits even if making room for it takes a layer past
+  64. Where slices apply (the first case) only they are tried: a read whose slices do not fit runs as windows. The flag has
+  no effect with `--gpu-mode tensor`.
+  A read of at most 2,048 rows, one chunk a pass, on one card with MXFP4 experts stages only what it uses: once a layer's
+  rows have chosen their experts, the ones off the card that more than eight pairs chose are copied in, and the CPU computes
+  the others.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
@@ -91,8 +105,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
+- **Prompt:** a chunk's experts run on the card. Each layer's off-card experts are copied to staging on the card
+  ahead of the products; a short read copies only those its rows chose and leaves the least chosen to the CPU
+  ([Prompt and decode](#prompt-and-decode)). Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
@@ -148,8 +163,10 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 ## Vision
 
-`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
-page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights staged in
+page-locked RAM, 1,777,876,992 B (1.656 GiB) for a Q8_0 pack and 3,341,893,632 B (3.112 GiB) for a pack made before the
+matrices were quantized; a picture borrows up to 0.88 GiB of the card from the expert copies while it is encoded and gives
+them back
 when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
@@ -157,8 +174,11 @@ pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 
 Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
 turns later; decode speed after the pictures is within a few percent of what it was before them. `tools/mistral5_vision_gate.py`
-runs them against a server; the encoder's rows against a float32 reference of the tower
-([precision](../precision/mistral5.md#where-each-stage-rounds)) with `tools/mistral5_vision_parity.py`.
+runs them against a server; the encoder's rows against one common float32 reference of the tower
+([precision](../precision/mistral5.md#where-each-stage-rounds)) with `tools/mistral5_vision_parity.py`: over three pictures the
+BF16 pack's cosine averages 0.9961 to 0.9986 (relative L2 error 0.036 to 0.109) and the Q8_0 pack's 0.9960 to 0.9972
+(0.068 to 0.086), and the two packs' own rows differ by 0.081 to 0.116 relative L2. No image KLD is quoted: the quality
+suite is text-only and refuses an image.
 
 ## Long prompts
 
@@ -167,6 +187,10 @@ tokens of prompt (at 10%, 50% and 90% of the filler at the first two, 30% at the
 length. `tools/mistral5_long_gate.py` runs it against a server. The DeltaProduct layers carry no cache that grows with the
 context, and each sparse attention layer reads its best 2,048 keys, so a long read costs the cells above and a prompt-read
 rate that falls with the length.
+
+With two or more slots on one card, a request can start from another slot's checkpoint: the slot copies the cells before it
+card to card and restores its state, even while the other slot decodes. `tools/mistral5_slot_gate.py` hides passphrases in
+one long start and asks a chat in every slot for a different one.
 
 ## Two cards
 
@@ -181,7 +205,7 @@ peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 the DeltaProduct heads and half the sparse attention's query heads on each (the KV and indexer rows whole on both), half the
 MLP and shared-expert rows, the latent up-projection by its inner dimension, and the output head in 128-row stripes. The
 draft head is split the same way, its spare context rows on the second card. Each routed expert lives whole on one card or
-the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
+the other (the hot ones when `--expert-profile` ranks them, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
 no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
@@ -207,6 +231,12 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
   keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--route-tail-skip [R]`: **changes output**, off by default, named in one start warning. In a decode window an expert that is not on
+  the card is neither copied nor computed when no row of the window ranks it among its top R by router weight (R is 1 to 9 of
+  the 10 routed experts; the flag alone is 9). A dropped entry gets weight 0 and the others keep the router's weights. Every decode window is filtered, whether or not it returns logits; a prompt's rows never are, also when a short prompt is read in windows beside other requests. The rule looks at
+  the whole window (16 rows at a time), drafted rows included, so with the flag an accepted token can depend on what was drafted. In a batch each session's window is filtered on its own. The MTP block's
+  own routing is not filtered. The expert tier's final `TIER` line counts what was
+  dropped, as on the other models. One card only: a second card is refused (multi-card implementation and testing is left for future work). What the flag does on the MoE models that take it: [quality](../precision/quality.md#lossy-routing-flags).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
