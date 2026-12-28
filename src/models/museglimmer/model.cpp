@@ -526,6 +526,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t res = (int64_t) resident_of(want, req);
     if (g.hierarchical && res < want)   // --kv zha keeps the global layers' histories itself; --kv-resident is not for it
         return fail("--kv zha cannot be streamed with --kv-resident");
+    // --kv-resident: the streamed cells are one page-locked host block a session, made when the session starts; the
+    // total for the requested slots must fit the host's RAM budget before any weight is placed or a session made.
+    // Without streaming (0, or a context of that many cells or fewer) remote is 0 and nothing here runs.
+    const uint64_t remote = kv_remote_bytes(g, want, kv_, std::max(req.sessions, 1), req.kv_resident);
+    if (remote) {
+        bool known = false;
+        const uint64_t budget = platform::ram_budget(&known);
+        if (known && remote > budget)
+            return fail("the streamed KV cells need " + std::to_string(remote >> 20) + " MiB of page-locked host memory, past the " +
+                        std::to_string(budget >> 20) + " MiB of host RAM available; raise --kv-resident or lower --max-context");
+    }
     AblationBank ablation;
     uint64_t ablation_bytes = 0;
     if (!req.ablate_file.empty()) {
@@ -545,7 +556,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                               conversation_budget(pack_, want, kv_, slots, draft, gran, req.kv_resident) +
                               slot_room(g, req.sessions, kv_, draft, req.kv_resident);
         uint64_t weights = card_weights(pack_, want, draft) + ablation_bytes;
-        const uint64_t remote = kv_remote_bytes(g, want, kv_, slots, req.kv_resident);
         // the streamed cells are page-locked host memory too: they come out of the mapped budget the weights are placed in
         const uint64_t pinned = place_native(pack_, free, need, weight_budget(platform::available_memory(), req.resident_budget, remote),
                                              weights, &mapped_);
@@ -963,6 +973,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
+    // --kv zha keeps its global layers' histories itself, so a resident count that would stream cells is refused as the
+    // start refuses it (0 or the whole context stream nothing). It applies to every ask, the largest-context probes too.
+    const int64_t res = resident_cells(want, req.kv_resident);
+    if (g.hierarchical && res < want) {
+        p.why = "--kv zha cannot be streamed with --kv-resident";
+        return;
+    }
     if (split && g.native) {
         p.reason = "museglimmer: native GGUF packs require a single card";
         return;
@@ -988,7 +1005,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows) +
                             (g.hierarchical ? core::cuda_malloc_bytes(zha::scratch_bytes(false, g.n_kv, (int) std::count(g.swa.begin(), g.swa.end(), false))) : 0);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-    const int64_t res = resident_cells(want, req.kv_resident);
     const uint64_t conv = exact_slot(g, (int) n_sess, drafter)
                               ? conversation_budget(shape_pack, want, kv, (int) n_sess, drafter, gran, req.kv_resident)
                               : kSessionOwn + conv_bytes(g, res, kv, drafter, rows);
