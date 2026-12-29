@@ -324,6 +324,27 @@ class ParallelSlots(test_parallel.ParallelCase):
         e._bdone_last("BDONE 0 30 stop 9.0 20 40 6 100 200 10".split())             # an older engine: none, never the admission's
         self.assertNotIn("file_reads", e.last)
 
+    def test_deferred_prompt_read_ms_on_bdone_folds_into_prompt_ms(self):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.batch = 2
+        carry = [0, 0, 0]
+        first = []
+        last0 = e.last
+        e._parse_done("DONE 0 8 0.5 0.0 length 0 0 0 0 0 0 0 0.0 1 0 1")
+        e._bdone_last("BDONE 0 20 stop 80.0 10 15 4 12 16 1 37 32.5".split())
+        self.assertEqual(e.last["file_reads"], 37)
+        e._carry_run(carry, first, last0, True)
+        self.assertAlmostEqual(e.last["prompt_ms"], 33.0)
+        self.assertAlmostEqual(e.last["decode_ms"], 80.0)
+
+    def test_a_slots_own_prompt_read_counts_in_the_net_read(self):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.batch = 2
+        e.net_read, e.read_ms = (100.0, 500), 110.0
+        e.last = {"generated": 1, "decode_ms": 0.0}
+        e._bdone_last("BDONE 0 20 stop 80.0 10 15 4 12 16 1 37 32.5".split())
+        self.assertEqual((e.net_read, e.read_ms), ((132.5, 500), 142.5))
+
     def timed_chats(self, texts, gap=0.05, max_tokens=200):
         """Each text as a streamed request started `gap` s after the previous; the `timings` of every reply."""
         out = [None] * len(texts)

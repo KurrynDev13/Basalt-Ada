@@ -761,6 +761,7 @@ class EngineBatch:
             )
             if fields is not None:
                 runs.state.last = self._bdone_last(fields, base=runs.state.last)
+                self._add_slot_read(runs.state, fields)
         if not runs.totals.get("echoed") and runs.has_result():
             self._carry_run(runs.carry, runs.first, runs.last0, True, totals=runs.totals, state=runs.state)
             stamp_eff()
@@ -778,7 +779,8 @@ class EngineBatch:
 
         def finish(fields, drained):
             last = self._bdone_last(fields, base=admission) if fields else dict(admission, generated=drained)
-            self._merge_final(last, runs.first, runs.totals, read_ms, net_read)
+            late = self._bdone_read_ms(fields or [])
+            self._merge_final(last, runs.first, runs.totals, read_ms + late, net_read and (net_read[0] + late, net_read[1]))
             self._carry_drafts(runs.carry, True, base=last)
             self._echo_request(last, prompt_read=read_tokens, prior_passes=prior_passes)
 

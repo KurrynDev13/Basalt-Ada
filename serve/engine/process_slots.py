@@ -145,6 +145,22 @@ class EngineSlots:
         result.update(generated=generated, finish=finish)
         return result
 
+    @staticmethod
+    def _bdone_read_ms(f: list[str]) -> float:
+        """The prompt-read time a BDONE carries: rows of the prompt that were read in the slot's own windows."""
+        try:
+            return max(0.0, float(f[12]))
+        except (IndexError, ValueError):
+            return 0.0
+
+    @classmethod
+    def _add_slot_read(cls, state, f: list[str]) -> None:
+        """Adds a BDONE's prompt-read time to the request's, and to its net read, whose tokens DONE already counted."""
+        ms = cls._bdone_read_ms(f)
+        state.read_ms += ms
+        if state.net_read is not None:
+            state.net_read = state.net_read[0] + ms, state.net_read[1]
+
     def _bdone_last(self, f: list[str], *, base: dict | None = None):
         """Merge a BDONE line into `base` (default: this thread's `last`), adding the slot's decode time to the
         admission's and keeping only the slot's own draft counts, windows and expert lookups."""
@@ -165,6 +181,7 @@ class EngineSlots:
         merged.update(counts, decode_ms=float(cur.get("decode_ms") or 0.0) + float(f[4]))
         if base is None:
             self.last = merged
+            self._add_slot_read(self, f)
         return merged
 
     def _carry_drafts(self, carry: list[int], final: bool, *, base: dict | None = None):
