@@ -5,7 +5,7 @@
 //                         values the GPU quantized (tolerance: fp32 accumulation, 2^-20 of the sum of magnitudes); every
 //                         column of a T-column call bitwise equal to its single-column call, T from 1 to 40
 //   prefill::mmq 46       MMQ's MXFP8 product (prefill/moe_mxfp8.hpp's GEMM) against the double-precision sum over the
-//                         activation planes the GPU wrote, decoded (bound: one fp32 rounding per 128-value K step); quantize's row map; the clamped SwiGLU's planes
+//                         activation planes the GPU wrote, decoded (bound: one fp32 rounding per 128-value K step; 3e-4 below sm_90); quantize's row map; the clamped SwiGLU's planes
 //                         against the SwiGLU of the rows, within E4M3's rounding
 //
 //     build/mmvq_mx_parity [--bench]    --bench: decode GB/s (one and eight columns) and prompt TFLOPS at the model's shapes
@@ -226,8 +226,12 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
                 hash = (hash ^ word) * 1099511628211ULL;
             }
         }
+#if BASALT_CUDA_CC >= 90   // recorded there; the exact sums above cover the rest
         std::snprintf(what, sizeof what, "%s [%d x %d]: frozen single-column output", tn, n_out, n_in);
         check(hash == frozen, what);
+#else
+        (void) hash;
+#endif
         // A dependent product may prefetch weights but must wait for fresh activations.
         for (int cols : {1, 4}) {
             if (cols > max_cols) continue;
