@@ -88,7 +88,7 @@ public:
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
-    uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_room_wanted(int64_t tokens, bool others) override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     std::string take_vram_line() override;

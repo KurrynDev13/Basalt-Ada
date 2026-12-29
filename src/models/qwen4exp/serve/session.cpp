@@ -702,7 +702,7 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const { return e_.kv
 
 uint64_t Session::kv_room_wanted(int64_t positions) { return e_.slot_room_wanted(b_, positions); }
 
-uint64_t Session::prompt_room_wanted(int64_t tokens) { return e_.read_room_wanted(tokens); }
+uint64_t Session::prompt_room_wanted(int64_t tokens, bool) { return e_.read_room_wanted(tokens); }
 
 void Session::kv_room_take() { e_.room_take(); }
 

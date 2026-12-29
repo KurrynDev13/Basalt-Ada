@@ -414,8 +414,9 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
 /// nor the disk tier keeps stays (pool_park's yield): its next turn would read it all again. False when a window beside
 /// one's write failed (pool_park), and no other conversation leaves.
 bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
+    const bool others = batch_running();
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    if (s.prompt_room_wanted(tokens) == 0) return true;
+    if (s.prompt_room_wanted(tokens, others) == 0) return true;
     int parked = 0;
     bool ok = true;
     for (const auto& it : pool_idle(b, b != 0)) {
@@ -427,7 +428,7 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
         const bool left = pool_park(it.second, true, &beside_failed);
         ok = !beside_failed;
         if (left) ++parked;
-        if (!ok || (left && s.prompt_room_wanted(tokens) == 0)) break;
+        if (!ok || (left && s.prompt_room_wanted(tokens, others) == 0)) break;
     }
     if (parked > 0)
         basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)", parked,
