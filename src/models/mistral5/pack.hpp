@@ -93,6 +93,12 @@ inline bool all_mxfp4(const std::vector<ExpertLayer>& layers, int n) {
                        [](const ExpertLayer& x) { return x.mxfp4(); });
 }
 
+/// Whether none of them is: a prompt on one card then reads only the experts its rows chose (PromptPath::native_experts).
+inline bool none_mxfp4(const std::vector<ExpertLayer>& layers, int n) {
+    return n > 0 && (size_t) n <= layers.size() &&
+           std::none_of(layers.begin(), layers.begin() + n, [](const ExpertLayer& x) { return x.mxfp4(); });
+}
+
 struct Pack {
     core::ModelFile file;
     Geometry geo;

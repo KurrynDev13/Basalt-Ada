@@ -214,7 +214,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.
-        if (l + 1 < g.n_moe) {
+        if (l + 1 < g.n_moe && !selective_) {
             std::string err;
             if (!issue(l + 1, rows, st, err)) throw std::runtime_error(err);
         }

@@ -216,8 +216,14 @@ private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
+    // The layers whose formats the tensor cores do not read run on the decode windows' products, the chunk's pairs grouped by expert.
+    // With selective_ no text layer is MXFP4 and no pass stages whole layers: each layer copies in the experts its rows chose, a group in
+    // each half of the staging, those only the file holds read ahead while the group before computes.
     void native_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
-    iq::Plan native_plan_;   // its groups, which queued copies may still read
+    iq::Plan native_plan_;          // its groups, which queued copies may still read
+    bool selective_ = false;
+    uint8_t* chosen_pin_ = nullptr; // page-locked slots, a group's for each half, for the file's experts; null: from the mapped file
+    int64_t chosen_n_ = 0, chosen_copied_ = 0, chosen_file_ = 0;
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     bool issue(int l, int rows, cudaStream_t st, std::string& err);
@@ -286,6 +292,8 @@ private:
     // ---- the experts only the pack file holds (prompt_files.cpp); nothing of it is allocated without any
     struct FileCopies;
     void open_files();
+    void open_chosen();
+    uint64_t file_pins_left() const;
     void close_files();
     void read_files(int l);
     bool copy_files(int l, cudaStream_t st, std::string& err);

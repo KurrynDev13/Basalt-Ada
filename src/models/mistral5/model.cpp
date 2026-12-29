@@ -121,6 +121,8 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
         core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
         z.prompt_room = PromptPath::reserve_bytes(g, context);
+    if (req.gpus.cards.size() <= 1 && none_mxfp4(layers, g.n_moe))   // it reads the chosen experts only, a group at a time
+        z.prompt_room = PromptPath::reserve_bytes(g, context), z.off_most = iq::kGroup;
     z.fill_prompt_room = req.gpus.cards.size() <= 1;
     return z;
 }
@@ -131,6 +133,7 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
     res.homes = sizing.need + sizing.prompt_room;
     res.per_off = sizing.prompt_room ? 2 * sizing.slot : 0;
+    res.off_most = sizing.off_most;
     // Elastic ext_ copy slots live inside the idle prompt workspace during decode and are shrunk on demand by
     // PromptPath::begin(), so beside_homes reserves only the session/KV/scratch room (not the 8K prompt chunk). Beside a
     // second card a prompt closes all of them, and loads them again before its first token: the prompt room stays free there.
@@ -149,7 +152,7 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
     if (expert_cache > 0) {   // a given count, with what the tier keeps free beside homes (the larger of its reserves)
         const uint64_t n = std::min<uint64_t>((uint64_t) expert_cache / layers, (uint64_t) g.n_expert);
         const core::ExpertTier::Reserve res = tier_reserve(sizing);
-        room = std::max(room, res.homes + ((uint64_t) g.n_expert - n) * res.per_off + n * layers * slot);
+        room = std::max(room, res.homes + std::min<uint64_t>((uint64_t) g.n_expert - n, (uint64_t) res.off_most) * res.per_off + n * layers * slot);
     }
     return free >= room + reserve + bytes ? bytes : 0;
 }
@@ -816,7 +819,8 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     // has no home on the card: a prompt drops the copies beside the homes first and stages their experts too.
     if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
-        const int max_off = tier_->most_off_without_ext((int) pack_.experts.size());
+        int max_off = tier_->most_off_without_ext((int) pack_.experts.size());
+        if (tier_->peers().empty() && none_mxfp4(pack_.experts, pack_.geo.n_moe)) max_off = std::min(max_off, iq::kGroup);
         prompt_reserve_bytes_ += 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
