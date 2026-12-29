@@ -569,6 +569,7 @@ public:
         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
+        int n_dr_neural = 0;   // of those, the drafter's own; a looked-up tail may follow
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)

@@ -58,14 +58,20 @@ public:
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
-    int window(const float* chance, int n) const;
+    /// `causal` (sampled requests) decides draft by draft from the left: whether draft j is verified depends on chances
+    /// 0..j alone, never on later drafts, which would shift the odds of the drafts drawn.
+    int window(const float* chance, int n, bool causal = false) const;
+    /// The causal window over `n_neural` drafts of the drafter, and the looked-up tail behind them (up to `n_total`) only
+    /// when every one of them is kept.
+    int window_with_tail(const float* chance, int n_neural, int n_total) const;
     /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j are known: the later
     /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
     /// out, so a drafter that makes its drafts in turn can stop before it.
     bool may_verify(const float* chance, int j, int n) const;
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
-    Pick choose_window(const float* chance, int n, int lookup_k, int match) const;
+    /// `causal`: the lookup is weighed against at most two rows, from chance[0] alone.
+    Pick choose_window(const float* chance, int n, int lookup_k, int match, bool causal = false) const;
     /// After such a window: the chances of its t - 1 drafts, the drafts accepted, and the round's time.
     void observe_window(const float* chance, int t, int accepted, double round_ms);
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
@@ -84,6 +90,7 @@ public:
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
+    int max_t() const { return max_t_; }
 
 private:
     static constexpr int kChanceBins = 9;
