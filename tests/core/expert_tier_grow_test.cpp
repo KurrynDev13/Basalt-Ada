@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -121,10 +122,11 @@ int main() {
     std::vector<uint8_t> data((size_t) kLayers * kExperts * (size_t) blob);
     Lcg rng{98765};
     for (uint8_t& b : data) b = (uint8_t) rng.next();
-    {
+    const auto write_file = [&] {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         f.write((const char*) data.data(), (std::streamsize) data.size());
-    }
+    };
+    write_file();
     std::string err;
     const int fd = platform::open_fd_utf8(path);
     CHECK(fd >= 0);
@@ -158,12 +160,14 @@ int main() {
         return sp;
     };
 
-    // A synthetic tier whose last file expert lies beyond EOF: a failed read must never become a resident blob.
+#ifndef _WIN32   // (which does not cut a mapped file)
+    // The file loses its last expert once a tier is open: a failed read must never become a resident blob.
     {
         auto spec = make_spec(0, false, "test-failed-demand-read");
         spec.n_layers = 1;
         spec.layers.resize(1);
-        const uint64_t offset = data.size() - (kExperts - 1) * blob;
+        const uint64_t offset = data.size() - kExperts * blob;
+        const auto cut = [&](uint64_t bytes) { std::filesystem::resize_file(path, data.size() - bytes); };
         spec.layers.front().offset = offset;
         spec.diag_tier_ram = 4;
         spec.diag_tier_vram = 2;
@@ -174,6 +178,7 @@ int main() {
         const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
         CHECK(open);
         if (!open) return 1;
+        cut(blob);
         const auto resident = [&] {
             int count = 0;
             for (int e = 0; e < kExperts; ++e) count += tier.pinned_blob(0, e) != nullptr;
@@ -194,11 +199,13 @@ int main() {
 
         // A visit reports the failed read itself, and the next one reads into the place it left vacant.
         spec.visit_reads = true;
+        cut(0);
         core::ExpertTier visits(spec);
         core::LoadPlan plan2;
         const bool ready = visits.open({}, h_rows, plan2, err) && loader.run(plan2, err) && visits.attach(err);
         CHECK(ready);
         if (!ready) return 1;
+        cut(blob);
         CHECK(visits.visit_reads() == !core::current_device_unified_memory());
         if (visits.visit_reads()) {
             const auto places = [&] {
@@ -216,6 +223,8 @@ int main() {
             CHECK(std::memcmp(visits.host_blob(0, good), data.data() + offset + good * blob, blob) == 0);
         }
     }
+    write_file();
+#endif
 
     // The tiny tiers below reserve all but their target base from device_memory(). On a shared
     // pool the default RAM floor would be charged on top, leaving no room even for one slot.
