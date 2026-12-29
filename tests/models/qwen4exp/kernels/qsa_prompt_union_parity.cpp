@@ -17,7 +17,7 @@
 //      int8 pool are integers: the walk the build should have is the one that ran;
 //   6. the gated entry over FP32 rows that hold the BF16 rows' values gives the BF16 entry's bits, int8 image included.
 // Two cases hold values at the ends of what an int8 pool stores, under a softmax that is flat over many cells, one holds
-// values up to 950 under a peaked one, one has equal scores in the millions, and two have pages of 1 and 6 cells.
+// values up to 950 under a peaked one, one has equal scores in the millions, and some have pages of 1, 6 and 8 cells.
 // Each case also times the gated entry over its call (median of 5, after an L2 flush).
 // --dump PATH [--layers L,...]: the records of a BASALT_QSA_DUMP file (qsa layer, p0, T, cap, then T x cap ids) with
 // random K/V and queries. --bench times them on the BF16 gated entry with its int8 image, as the prompt path calls it,
@@ -231,7 +231,7 @@ int64_t own_queries = 0;
 Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
     const k::QsaShapes s = shapes();
     Call c;
-    c.cap = k::qsa_selection_width(ctx, s);
+    c.cap = k::qsa_selection_capacity(s);
     std::vector<int64_t> shared;
     std::vector<int32_t> sel;
     for (int64_t i = 0; i < nq; ++i) {
@@ -242,7 +242,8 @@ Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
             c.add(p, sel.data(), c.cap);
             continue;
         }
-        const int64_t recent = 256, older = w - recent, pool = nkv - recent, nblk = pool / 4, ob = (older + 3) / 4;
+        const int64_t recent = 256, older = w - recent, pool = nkv - recent, nblk = pool / 4;
+        const int64_t ob = std::min(nblk, (c.cap - recent + 3) / 4);   // the widest selection's, so the set drifts and is not drawn again
         std::uniform_int_distribution<int64_t> blk(0, nblk - 1);
         if ((int64_t) shared.size() != ob) {
             std::vector<char> d((size_t) nblk, 0);
@@ -675,6 +676,13 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    if (argc == 2 && std::string(argv[1]) == "--smoke") {
+        if (!check("partial tile", 384, 17, false, Expect::Any, 8)) return 1;
+        if (!check("nvfp4 partial tile", 384, 17, false, Expect::Any, 8, Form::Fp4)) return 1;
+        page_cells = 1;
+        if (!check("nvfp4 single-cell pages", 385, 17, false, Expect::Any, 8, Form::Fp4)) return 1;
+        return check("single-cell pages", 385, 17, false, Expect::Any, 8) ? 0 : 1;
+    }
     std::string dump;
     std::vector<int64_t> layers;
     bool do_bench = false, bands = false;
@@ -722,6 +730,11 @@ int main(int argc, char** argv) {
         for (int64_t cells : {1, 6}) {
             page_cells = cells;
             if (!check(cells == 1 ? "pages of 1" : "pages of 6", 16384, 256, false, Expect::Any, 16)) ++fails;
+        }
+        for (int64_t cells : {1, 8}) {
+            page_cells = cells;
+            if (!check(cells == 1 ? "single-cell pages" : "eight-cell pages", 2111, 128, true, Expect::Any, 8)) ++fails;
+            if (!check(cells == 1 ? "nvfp4 single-cell pages" : "nvfp4 eight-cell pages", 2111, 128, true, Expect::Any, 8, Form::Fp4)) ++fails;
         }
         page_cells = 4;
         // Selection widths 1 through 128 exercise every partial 64-key stage, including empty warp pairs (int8 and fp16
