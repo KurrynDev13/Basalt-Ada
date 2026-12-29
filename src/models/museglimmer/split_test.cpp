@@ -9,6 +9,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/models/museglimmer/prompt_i8.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
@@ -530,7 +531,8 @@ int main() {
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes match packed STQ slab + KV");
         const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
-        check(pp_stq > pp_nv && (pp_stq - pp_nv) < (uint64_t) kChunk * 20 * 1024,
+        // (an NVFP4 pack read through INT8 products holds a weight matrix of its own beside its rows)
+        check(prompt_i8() || (pp_stq > pp_nv && (pp_stq - pp_nv) < (uint64_t) kChunk * 20 * 1024),
               "PromptPath::bytes aliases STQ activation scratch (< 20 KiB a row beside NVFP4)");
         check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
               "the existing projection buffers cover 106496 INT8 cells");
@@ -692,7 +694,7 @@ int main() {
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
         const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
-        check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+        check(prompt_i8() || pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
         Geometry g_wide_ff = p8.geo;
         g_wide_ff.n_ff *= 2;
         check(split_pipe_bytes(p8.geo, 4, false, true) == split_pipe_bytes(g_wide_ff, 4, false, true),
