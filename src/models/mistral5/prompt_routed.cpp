@@ -202,7 +202,9 @@ bool PromptPath::routed_pays(int rows) {
 bool PromptPath::short_routed(int rows, int window_rows) {
     const core::ExpertTier* tier = m_.tier();
     if (!tier || began_ || !short_room_) return false;   // a longer read's buffers are open: its short tail stays windows
-    return rows > prompt_chunk_from_routed(tier->gpu_slots(), (int64_t) m_.geo().n_moe * m_.geo().n_expert, window_rows) && routed_pays(rows);
+    // of the tier's layers, the drafter's among them: the slots are counted over the same ones
+    const int64_t experts = (int64_t) m_.pack().experts.size() * m_.geo().n_expert;
+    return rows > prompt_chunk_from_routed(tier->gpu_slots(), experts, window_rows) && routed_pays(rows);
 }
 
 // The experts' tables as begin() wrote them, to the card.
