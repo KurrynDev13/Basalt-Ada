@@ -56,9 +56,18 @@ int main(int argc, char** argv) {
     check(a->reply_form().answer_header == " to=user<|message|>", "a JSON answer is held from the answer's message on");
     check(a->max_slots() > 1, "slots");
     {
-        program::CommonOptions o;   // no pack: no drafter, so --spec falls back to plain decode
+        program::CommonOptions o;   // no pack: no drafter, so --spec falls back to plain decode unless prompt lookup is on
         o.spec = 16, o.spec_given = true;
-        check(!a->finish_flags(o).has_value() && o.spec == 0, "--spec 16 without a drafter turns off");
+        check(!a->finish_flags(o).has_value() && o.spec == 16 && a->planned_spec(o) == 16,
+              "--spec 16 without a drafter keeps a prompt-lookup window");
+        program::CommonOptions p;   // --suffix-draft 0: no lookup, so --spec off
+        p.spec = 16, p.spec_given = true, p.suffix_draft = 0;
+        check(!a->finish_flags(p).has_value() && p.spec == 0 && a->planned_spec(p) == 0,
+              "--spec 16 without a drafter and --suffix-draft 0 turns off");
+        program::CommonOptions q;
+        q.spec = 1, q.spec_given = true;
+        check(!a->finish_flags(q).has_value() && q.spec == 1 && a->planned_spec(q) == 0,
+              "--spec 1 stays plain decode");
         o.kv = "nvfp4";
         check(!a->finish_flags(o).has_value() && o.kv == "nvfp4", "--kv nvfp4 is taken");
         o.kv = "k8v5";
