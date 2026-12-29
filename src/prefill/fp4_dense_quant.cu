@@ -2,6 +2,7 @@
 #include "basalt/prefill/fp4_dense.hpp"
 #include "fp4_dense_quant.hpp"
 
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/log.hpp"
 #include "basalt/throw.hpp"
 
@@ -43,21 +44,7 @@ __device__ __forceinline__ void quant_group(int64_t r, int b, int cols, int64_t 
             : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));
         const uint32_t byte = (uint32_t) (c & 0xff);
 #else
-        auto e2m1_one = [](float x) -> uint32_t {
-            const uint32_t sign = signbit(x) ? 8u : 0u;
-            const float a = fabsf(x);
-            uint32_t m;
-            if (a <= 0.25f) m = 0u;
-            else if (a < 0.75f) m = 1u;
-            else if (a <= 1.25f) m = 2u;
-            else if (a < 1.75f) m = 3u;
-            else if (a <= 2.5f) m = 4u;
-            else if (a < 3.5f) m = 5u;
-            else if (a <= 5.0f) m = 6u;
-            else m = 7u;
-            return sign | m;
-        };
-        const uint32_t byte = e2m1_one(v[2 * j] * inv) | (e2m1_one(v[2 * j + 1] * inv) << 4);
+        const uint32_t byte = basalt::kernels::kv4_e2m1_code(v[2 * j] * inv) | (basalt::kernels::kv4_e2m1_code(v[2 * j + 1] * inv) << 4);
 #endif
         w2[j >> 2] |= byte << (8 * (j & 3));
     }
