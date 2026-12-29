@@ -25,6 +25,7 @@
 #include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/prompt_file_ring.hpp"
+#include "models/mistral5/prompt_iq.hpp"
 #include "models/mistral5/routed_split.hpp"
 
 namespace basalt::kernels {
@@ -126,8 +127,11 @@ public:
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, bool defer_peer = false);
     bool began() const { return began_; }
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
-    /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer.
-    bool own_scan_bufs() const { return own_scan_bufs_ && inp_alias_ && !routed_; }
+    /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer, nor do the
+    /// experts of a layer native_experts() reads.
+    bool own_scan_bufs(int layer) const {
+        return own_scan_bufs_ && inp_alias_ && !routed_ && (layer < 0 || m_.pack().experts[(size_t) layer].mxfp4());
+    }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     /// Device-byte shortfall for opening prompt buffers and contiguous staging for `tokens` rows against
@@ -212,6 +216,8 @@ private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
+    void native_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    iq::Plan native_plan_;   // its groups, which queued copies may still read
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     bool issue(int l, int rows, cudaStream_t st, std::string& err);
