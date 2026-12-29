@@ -53,6 +53,18 @@ class SourceModelReadTest(unittest.TestCase):
                          [[1], [8], [2, 1, 3], [2, 1, 1, 4], [8, 1], [4, 2, 1]])
         self.assertEqual(S.Experts(m).n_expert, 1)
 
+    def test_refused_metadata_is_skipped_on_request(self):
+        w = GGUFWriter()
+        w.add("general.architecture", "qwen4exp")
+        w.add("macaq.x", 1, "u32")
+        w.add_f32("blk.0.attn_norm.weight", self.a)
+        paths = [w.write(Path(self.tmp.name) / "foreign.gguf")]
+        with self.assertRaisesRegex(S.ConvertError, "macaq.x"):
+            S.SourceModel(paths)
+        with mock.patch("builtins.print") as said:
+            S.SourceModel(paths, ignore_meta=["macaq."])
+        self.assertIn("macaq.x", said.call_args.args[0])
+
     def test_reads_match_the_shard_bytes(self):
         m = S.SourceModel([self.s1, self.s2])
         self.assertEqual(m.bytes("blk.0.attn_norm.weight").view(np.float32).tobytes(), self.a.tobytes())

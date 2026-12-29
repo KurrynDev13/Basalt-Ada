@@ -38,6 +38,9 @@ def parse_args(description):
     ap.add_argument("--into", metavar="PACK.basalt", help="with --dspark, --dfly, --drafter or --dmtp: add it to this pack, whose other sections stay as they are")
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
+    ap.add_argument("--ignore-meta", action="append", default=[], metavar="PREFIX",
+                    help="convert a GGUF in spite of metadata keys that start with PREFIX, with a warning; the pack keeps "
+                         "them unread (repeatable; e.g. macaq)")
     ap.add_argument("--out", help="the .basalt file to write")
     ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB",
                     help="largest file of a pack, in GB of 10^9 bytes (default 480; Hugging Face takes 500): a pack over it "
