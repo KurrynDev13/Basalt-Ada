@@ -195,7 +195,7 @@ bool PromptPath::routed_pays(int rows) {
     judged_ = mistral5::routed_pays(split, card, copies);
     // Only routed reads measure the pool and the card's part. One that another load held up would keep every later read out, so what
     // they measured fades a little with each read they refuse, and one is tried again.
-    if (!judged_ && card_rows_ > 0 && rows > kPromptChunkFrom) job_ms_ *= 0.99, card_ms_ *= 0.99;
+    if (!judged_ && card_rows_ > 0) job_ms_ *= 0.99, card_ms_ *= 0.99;
     return judged_;
 }
 
