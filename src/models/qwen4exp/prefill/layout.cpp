@@ -42,6 +42,7 @@ using namespace detail;
 
 namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
+bool g_resident_read = false;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
 bool g_adapted_experts = false;
@@ -560,6 +561,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
     m.ring = m.tp_sync != nullptr ? 0 : ring_slots(T);
+    m.stream_min = stream_all_min();
     for (int i = 0; i < m.ring; ++i) {
         m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
@@ -624,6 +626,9 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 }
 
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+bool Prefill::set_resident_read(bool on) { return g_resident_read = on && mmq_plan().any && fused_ring(); }
+int64_t Prefill::layout_stream_min() const { return impl_->stream_min; }
+int64_t Prefill::stream_min_now() { return stream_all_min(); }
 void Prefill::set_adapted_experts(bool on) { g_adapted_experts = on; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }

@@ -59,7 +59,10 @@ constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_s
 // The chunk size from which every expert streams: below it only the routed experts are staged.  Staging every
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;
-inline int64_t stream_all_min() { return g_stream_all_min; }
+extern bool g_resident_read;   // Prefill::set_resident_read
+inline int64_t stream_all_min() {
+    return g_resident_read ? std::min(g_stream_all_min, Prefill::kStreamAllMinResident) : g_stream_all_min;
+}
 // The streamed ring's slots (one whole expert blob each, the same for every pack).  g_ring_depth caps the depth the
 // next layout is laid out with (a prompt read beside decoding slots lends fewer cache slots with a shallower ring).
 constexpr int kPrefillRing = 256;

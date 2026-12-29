@@ -149,6 +149,7 @@ struct Prefill::Impl {
     cudaEvent_t dq_done[DQ] = {}, dq_free[DQ] = {};
     bool dq_live = false;
     uint8_t* stage_dev[RING_MAX] = {};
+    int64_t stream_min = 0;                  // the stream_all_min() this layout was made with
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
