@@ -51,6 +51,10 @@ projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector
 N >= 2 (`--spec 1` leaves it off). The sampled output is the same at every drafting width, and the greedy tokens are
 those `--spec 0` writes (its window checks the drafts against the target).
 
+A pack without the drafter (the text-only one) still takes an explicit `--spec N` when `--suffix-draft N` is on
+(the default 3): the window verifies prompt-lookup copies instead of drafter proposals (greedy requests only), with
+no drafter rings or weights on the card. `--suffix-draft 0` turns that window off with `--spec N`.
+
 ## Vision
 
 `--vision-from FILE` (with `--vision-quant mxfp8|i8|bf16`, `mxfp8` by default on this route) adds the Muse Glimmer 1.5
