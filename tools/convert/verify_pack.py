@@ -39,6 +39,14 @@ ROLES = ("gate", "up", "down")
 EXPERT = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 
 
+def _unpadded(shape) -> list[int]:
+    """A shape without its trailing ones, which a pack may record in either form."""
+    s = [int(x) for x in shape]
+    while len(s) > 1 and s[-1] == 1:
+        s.pop()
+    return s
+
+
 def sha(view: np.ndarray) -> str:
     h = hashlib.sha256()
     for i in range(0, view.size, CHUNK):
@@ -354,9 +362,9 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             e = loc[3]
             if loc[0] == "gguf" and name in converted and converted[name].get("dst_type") == "Q8_0":
                 q8_nb = (t.elements // 32) * 34
-                if e["type"] != "Q8_0" or e["type_id"] != 8 or [int(x) for x in e["shape"]] != [int(x) for x in t.shape] or e["bytes"] != q8_nb:
+                if e["type"] != "Q8_0" or e["type_id"] != 8 or _unpadded(e["shape"]) != _unpadded(t.shape) or e["bytes"] != q8_nb:
                     bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, expected Q8_0 {list(t.shape)} {q8_nb}")
-            elif e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+            elif e["bytes"] != nb or e["type_id"] != t.type_id or _unpadded(e["shape"]) != _unpadded(t.shape):
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")

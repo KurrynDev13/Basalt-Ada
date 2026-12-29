@@ -39,7 +39,7 @@ class SourceModelReadTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_only_four_axis_padding_is_removed_and_expert_axes_survive(self):
+    def test_padding_is_removed_and_expert_axes_survive(self):
         w = GGUFWriter()
         w.add("general.architecture", "qwen4exp")
         shapes = [[1, 1, 1, 1], [8, 1, 1, 1], [2, 1, 3, 1], [2, 1, 1, 4], [8, 1], [4, 2, 1]]
@@ -50,7 +50,7 @@ class SourceModelReadTest(unittest.TestCase):
             w.add_f32(f"blk.0.ffn_{role}_exps.weight", np.ones((8, 2, 1, 1), dtype=np.float32))
         m = S.SourceModel([w.write(Path(self.tmp.name) / "padded.gguf")])
         self.assertEqual([m.where[str(i)][1].shape for i in range(len(shapes))],
-                         [[1], [8], [2, 1, 3], [2, 1, 1, 4], [8, 1], [4, 2, 1]])
+                         [[1], [8], [2, 1, 3], [2, 1, 1, 4], [8, 1], [4, 2]])
         self.assertEqual(S.Experts(m).n_expert, 1)
 
     def test_refused_metadata_is_skipped_on_request(self):

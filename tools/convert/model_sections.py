@@ -172,7 +172,7 @@ class SourceModel:
             Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says.
             `ignore_meta`: metadata key prefixes (e.g. 'wisp') to skip with a warning instead of refusing."""
         self.paths = [pathlib.Path(p) for p in paths]
-        self.files = [GGUFFile(p) for p in self.paths]
+        self.files = [GGUFFile(p, keep_dims=True) for p in self.paths]   # padding goes by the rule below
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
         arch_name = self.files[0].metadata.get("general.architecture")
@@ -220,6 +220,8 @@ class SourceModel:
                     rank = 3 if t.name.endswith("_exps.weight") else 2 if t.name.endswith(".ffn_gate_inp.weight") else 1
                     while len(t.shape) > rank and t.shape[-1] == 1:
                         t.shape.pop()
+                elif len(t.shape) == 3 and t.shape[-1] == 1 and not t.name.endswith("_exps.weight"):
+                    t.shape.pop()
                 n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)
