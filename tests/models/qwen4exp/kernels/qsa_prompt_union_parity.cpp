@@ -223,6 +223,9 @@ std::vector<int64_t> tile_unions(const Call& c, std::vector<int32_t>& stamp, int
     return out;
 }
 
+// queries of each shared-set tile that draw their own blocks instead: two put its union between 1,024 and 2,048 blocks
+int64_t own_queries = 0;
+
 // synthetic selections of nq queries at positions ctx - nq .. ctx - 1 (whole 4-cell blocks, then a recent window);
 // even tiles share a slowly drifting older set, odd tiles pick their blocks independently
 Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
@@ -254,7 +257,7 @@ Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
         auto add_block = [&](int64_t b) {
             for (int r = 0; r < 4; ++r) if (have < older && !take[b * 4 + r]) { take[b * 4 + r] = 1; ++have; }
         };
-        if ((i / UQ) % 2 == 0) for (int64_t b : shared) add_block(b);
+        if ((i / UQ) % 2 == 0 && i % UQ >= own_queries) for (int64_t b : shared) add_block(b);
         for (int64_t tries = 0; have < older && tries < (1 << 20); ++tries) add_block(blk(rng));
         for (int64_t x = 0; have < older; ++x) if (!take[x]) { take[x] = 1; ++have; }   // a near-full pool: in order
         int64_t j = 0;
@@ -732,6 +735,9 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 4 && form != Form::Int8; ++i)
                 if (!check(name[i + 1], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, form)) ++fails;
         }
+        own_queries = 2;   // tiles between the FP16 default cap of sm_89 and the largest cap
+        if (!check("fp16 between the caps", 16384, 256, true, Expect::Any, 16, Form::Fp16)) ++fails;
+        own_queries = 0;
     }
     if (!dump.empty() && do_bench) fails += bench(dump, layers, bands, reps, max_tiles);
     std::printf("FAILURES: %d\n", fails);
