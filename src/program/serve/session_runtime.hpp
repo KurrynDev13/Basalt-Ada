@@ -22,6 +22,7 @@
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/ngram_pool.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "basalt/vision/video.hpp"
 
@@ -189,10 +190,15 @@ public:
     std::optional<basalt::spec::DraftPolicy> policy;
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
+    /// The n-gram pool lookup (--ngram-draft): the solo request's pool and each slot's, over one shared table (16 MiB
+    /// of host RAM). It competes with the suffix drafter inside the lookup window.
+    bool ngram_on() const { return o.ngram_draft > 0 && lookup_on(); }
     /// The model's lookup fill cap (ModelSession::lookup_fill_cap): the proposals a wide window's prompt lookup may
     /// carry to replace a drafter's launch.
     int lookup_fill_cap() const { return sessions_[0]->lookup_fill_cap(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
+    std::optional<basalt::spec::NgramPool> ng;
+    std::shared_ptr<basalt::spec::NgramTable> ngram_table;
     FILE* draft_log();
 private:
     bool model_reply(long long reserve, int64_t slots, std::string* reply);
@@ -257,6 +263,8 @@ public:
     void relax_note_forced(int) {}
     int accept_drafts(int T);
     int tree_acc_ = -1;
+    bool ng_used_ = false;   ///< the window's lookup proposal came from the n-gram pool
+    int ng_k_ = 0;           ///< the proposals the pool carried into that window
     bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e);
     bool copy_logits(int row, float* out) { return rt_.session().copy_logits(row, out).ok(); }
@@ -269,6 +277,7 @@ public:
     bool commit(int keep, std::string& e, int phase);
     void on_token(int32_t tok) {
         if (rt_.sfx) rt_.sfx->append(tok);
+        if (rt_.ng) rt_.ng->append(tok);
     }
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
@@ -292,6 +301,19 @@ public:
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
                     std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
                 }
+                after_launch();
+                return true;
+            }
+        }
+        // the n-gram pool's proposal skips the launch by the same rule
+        if (rt_.ngram_on() && ppl == nullptr && a >= e0) {
+            if ((size_t) max_window() > nbuf_.size()) nbuf_.resize((size_t) max_window());
+            int pre_match = 0;
+            const int pre_k = rt_.ng->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1,
+                                                    nbuf_.data(), &pre_match);
+            if (rt_.sfx->replaces_launch(pre_match, pre_k, max_window(),
+                                         rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
+                if (draft_log_ != nullptr) std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
                 after_launch();
                 return true;
             }
@@ -416,7 +438,7 @@ private:
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
-    std::vector<int32_t> drafts_, sbuf_;
+    std::vector<int32_t> drafts_, sbuf_, nbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;

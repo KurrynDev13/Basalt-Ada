@@ -55,6 +55,11 @@ A pack without the drafter (the text-only one) still takes an explicit `--spec N
 (the default 3): the window verifies prompt-lookup copies instead of drafter proposals (greedy requests only), with
 no drafter rings or weights on the card. `--suffix-draft 0` turns that window off with `--spec N`.
 
+`--ngram-draft N` (off by default) adds an n-gram pool beside the suffix lookup: it hashes the last N tokens of context
+and proposes the tokens that followed that window in one flat table of 16 MiB of host RAM shared by every slot, chained
+up to 32 tokens. It rides the same lookup window and competes with the suffix lookup through the draft policy, so it
+needs `--spec N` with `--suffix-draft N` on (or a pack drafter).
+
 ## Vision
 
 `--vision-from FILE` (with `--vision-quant mxfp8|i8|bf16`, `mxfp8` by default on this route) adds the Muse Glimmer 1.5

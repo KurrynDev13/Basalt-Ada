@@ -20,8 +20,13 @@ void SessionRequest::decode_state_begin() {
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
+    nbuf_.assign((size_t) max_lookup_window(), 0);
+    ng_used_ = false;
+    ng_k_ = 0;
     if (rt_.sfx && (!in_slot || solo_req))
         rt_.sfx->sync(ids32.data(), ids32.size());
+    if (rt_.ng && (!in_slot || solo_req))
+        rt_.ng->sync(ids32.data(), ids32.size());
 }
 
 void SessionRequest::decode_stats_begin() {
@@ -53,6 +58,8 @@ int64_t SessionRequest::most_rows() const {
 // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+    ng_used_ = false;
+    ng_k_ = 0;
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room);
@@ -71,11 +78,33 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
-    if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
-                                                    : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
-    if (pk.lookup) {
-        T = std::min(pk.t, most);
+    int win_t = 0;
+    const auto pick = [&](int ck, int cmatch) {
+        return is_tree ? rt_.policy->choose(T, ck, cmatch)
+                       : rt_.policy->choose_window(conf_.data(), n_draft_, ck, cmatch);
+    };
+    if (k > 0 && (n_draft_ == 0 || sbuf_[0] == drafts_[0] || allow_override)) {
+        const basalt::spec::DraftPolicy::Pick pk = pick(k, sfx_match);
+        if (pk.lookup) win_t = pk.t;
+    }
+    // the n-gram pool competes as a second lookup source: its proposal takes the window when the policy prefers it
+    if (rt_.ng) {
+        const int nk = rt_.ng->propose(most - 1, nbuf_.data());
+        const int nmatch = rt_.ng->last_match();
+        const bool ng_override = nmatch >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
+        if (nk > 0 && (n_draft_ == 0 || nbuf_[0] == drafts_[0] || ng_override)) {
+            const basalt::spec::DraftPolicy::Pick pk = pick(nk, nmatch);
+            if (pk.lookup && pk.t > win_t) {
+                std::copy_n(nbuf_.data(), nk, sbuf_.data());
+                sfx_match = nmatch;
+                win_t = pk.t;
+                ng_used_ = true;
+                ng_k_ = nk;
+            }
+        }
+    }
+    if (win_t > 0) {
+        T = std::min(win_t, most);
         from_sfx = true;
     }
 }
@@ -215,6 +244,7 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        if (from_sfx && ng_used_ && rt_.ng) rt_.ng->note_acceptance(ng_k_, a);
     } else {
         rt_.policy->observe_cost(T, ms);
         if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural)
@@ -277,6 +307,12 @@ void SessionRequest::slot_init(BSlot& sl) {
     sl.sbuf = std::move(sbuf_);
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
+    if (rt_.ngram_on()) {
+        if (!sl.ng) sl.ng = std::make_unique<basalt::spec::NgramPool>(rt_.ngram_table, runtime_.o.ngram_draft);
+        sl.nbuf = std::move(nbuf_);
+        sl.ng->sync(runtime_.live.data(), runtime_.live.size());
+        sl.ng->append(x);
+    }
 }
 
 Flow SessionRequest::restore_image() {

@@ -28,9 +28,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int fold_rows = s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
         w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, fold_rows);
         w.from_sfx = false;
+        w.from_ng = false;
         w.from_grammar = false;
         w.n_neural = 0;
         w.match = 0;
+        w.ng_k = 0;
         w.win.assign((size_t) w.T, 0);
         w.out.assign((size_t) w.T, -1);
         w.win[0] = sl.x;
@@ -55,9 +57,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
+    w.from_ng = false;
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
+    w.ng_k = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
@@ -67,6 +71,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
         const int rows = extra > lookup && extra <= available ? extra : lookup;
         if ((size_t) rows > sl.sbuf.size()) sl.sbuf.resize((size_t) rows);
+        if ((size_t) rows > sl.nbuf.size()) sl.nbuf.resize((size_t) rows);
         int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
         // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
         if (rows > lookup && series + 1 != rows) series = 0;
@@ -77,13 +82,34 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             const int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+            int win_t = 0;
+            const auto pick = [&](int ck, int cmatch) {
+                return own > 0 || is_tree ? bpolicy->choose(w.T, ck, cmatch)
+                                          : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), ck, cmatch);
+            };
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                               : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
-                if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
-                    w.T = std::min(pk.t, lookup);
-                    w.from_sfx = true;
+                const basalt::spec::DraftPolicy::Pick pk = pick(k, w.match);
+                if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) win_t = pk.t;
+            }
+            // the n-gram pool competes as a second lookup source
+            if (sl.ng) {
+                const int nk = sl.ng->propose(lookup - 1, sl.nbuf.data());
+                const int nmatch = sl.ng->last_match();
+                const bool ng_override = lone_round && nmatch >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+                if (nk > 0 && (sl.n_dr == 0 || sl.nbuf[0] == sl.dr[0] || ng_override)) {
+                    const basalt::spec::DraftPolicy::Pick pk = pick(nk, nmatch);
+                    if (pk.lookup && pk.t > win_t && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
+                        std::copy_n(sl.nbuf.data(), nk, sl.sbuf.data());
+                        w.match = nmatch;
+                        w.from_ng = true;
+                        w.ng_k = nk;
+                        win_t = pk.t;
+                    }
                 }
+            }
+            if (win_t > 0) {
+                w.T = std::min(win_t, lookup);
+                w.from_sfx = true;
             }
         }
     }
@@ -173,6 +199,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         sl.ids.insert(sl.ids.end(), w.win.begin(), w.win.end());
         if (sl.sfx)
             for (int i = 0; i < T; ++i) sl.sfx->append(sl.pend[(size_t) i]);
+        if (sl.ng)
+            for (int i = 0; i < T; ++i) sl.ng->append(sl.pend[(size_t) i]);
         sl.p += T;
         sl.x = sl.pend[(size_t) T - 1];
         sl.pend.erase(sl.pend.begin(), sl.pend.begin() + T);
@@ -309,6 +337,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         ++sl.p;
         sl.x = y;
         if (sl.sfx) sl.sfx->append(y);
+        if (sl.ng) sl.ng->append(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
@@ -345,6 +374,17 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                    series_continues(s, *sl.sfx, (size_t) sl.produced, T, sl.p,
                                     std::min<int64_t>(ctx - sl.p, sl.max_new - sl.produced), sl.sbuf.data())) {
             w.want = 0;
+        }
+        // the n-gram pool's proposal skips the launch by the same rule
+        if (w.want > 0 && sl.ng) {
+            if ((size_t) s.max_window() > sl.nbuf.size()) sl.nbuf.resize((size_t) s.max_window());
+            const int nk = sl.ng->propose(s.max_window() - 1, sl.nbuf.data());
+            const int nm = sl.ng->last_match();
+            if (sl.sfx->replaces_launch(nm, nk, s.max_window(), bpolicy->lookup_rate(nm) >= 0.90, grammar_window)) {
+                w.want = 0;
+                w.sfx_skip = nm;
+                w.sfx_skip_k = nk;
+            }
         }
     }
     w.drafting = false;
@@ -474,6 +514,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
                 else bpolicy->observe_window(w.chance, T, a, ms);
+                if (w.from_sfx && w.from_ng && sl.ng) sl.ng->note_acceptance(w.ng_k, a);
             } else {
                 bpolicy->observe_cost(T, ms);
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));

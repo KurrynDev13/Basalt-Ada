@@ -158,9 +158,13 @@ Flow Request::complete() {
             slot_set_sampling(runtime_.admit_slot);   // the request's own sampling, row by row
             BSlot& sl = runtime_.bs[(size_t) runtime_.admit_slot];
             auto sfx = std::move(sl.sfx);
+            auto ng = std::move(sl.ng);
+            auto nbuf = std::move(sl.nbuf);
             const bool edited = sl.lptune_edited;
             sl = BSlot{};
             sl.sfx = std::move(sfx);
+            sl.ng = std::move(ng);
+            sl.nbuf = std::move(nbuf);
             sl.active = true;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
@@ -227,8 +231,12 @@ Flow Request::complete() {
         if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
             BSlot& sb = runtime_.bs[(size_t) slot_b];
             auto sfx = std::move(sb.sfx);
+            auto ng = std::move(sb.ng);
+            auto nbuf = std::move(sb.nbuf);
             sb = BSlot{};
             sb.sfx = std::move(sfx);
+            sb.ng = std::move(ng);
+            sb.nbuf = std::move(nbuf);
             sb.ids = runtime_.live;
             sb.cvec = runtime_.cvec_cached;
             sb.imgs = runtime_.live_imgs;
