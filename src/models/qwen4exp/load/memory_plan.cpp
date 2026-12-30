@@ -723,7 +723,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // an explicit partial cache on one card gives them (explicit_partial_window_rows)
     const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const bool batch_windows = o.serve && o.batch >= 2 && !split;
-    generate::LateAsk la;
+    generate::LateAsk la(r, cli::pack_drafter(r, k.srcs).block);
     la.g = &g;
     la.head = &head_form;
     la.n_vocab = n_vocab;
@@ -735,8 +735,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.mtp = mtp_on;
     la.prompt_reads = r.prefill_chunk > 0;
     la.window_slots = slot_windows ? sessions : 0;
-    la.solo_rows = cli::solo_graph_rows(r, k.dflash2);
-    la.slots = o.batch;
     // the start's DMTP drafter (engine_run's pick) runs the MTP beside its block: no fold
     const bool whole_stack = o.gpus.mode == program::GpuMode::One || o.gpus.mode == program::GpuMode::Peer;
     const bool dmtp_on = !k.srcs.dmtp.empty() && o.gpus.mode != program::GpuMode::Split &&

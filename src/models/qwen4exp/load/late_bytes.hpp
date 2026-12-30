@@ -11,8 +11,9 @@
 
 namespace basalt::models::qwen4exp::generate {
 
-/// The start's facts after its sessions, before its cache.
+/// The start's facts after its sessions, before its cache. Every ask takes the lone windows' widths from the options.
 struct LateAsk {
+    LateAsk(const Options& o, bool block_drafter);
     const basalt::core::ModelGeometry* g = nullptr;
     const basalt::core::NativeHead::Form* head = nullptr;   ///< the native head's form; null without one
     int64_t n_vocab = 0;
@@ -24,8 +25,8 @@ struct LateAsk {
     bool mtp = false;            ///< the MTP drafter runs (its graphs)
     bool prompt_reads = false;   ///< the prompt path reads in chunks (--prefill-chunk > 0)
     int window_slots = 0;        ///< the slots whose sessions run the batch windows (init_slots); 0: none
-    int solo_rows = 0;           ///< a lone sequence's widest window (cli::solo_graph_rows): one graph a width
-    int slots = 0;               ///< the slots (Options::batch): with one, the home session's graphs stay within one glue tile
+    int solo_rows;               ///< a lone sequence's widest window (cli::solo_graph_rows): one graph a width
+    int slots;                   ///< the slots (Options::batch): with one, the home session's graphs stay within one glue tile
     bool gdn_fold = false;       ///< the batch windows fold the GDN commit (Verifier::fold_rule)
     int64_t checkpoint_layers = 0;   ///< the first card's layers with a prompt cache (its spare running state); 0: none
     uint64_t draft_bind = 0;     ///< the drafter's bind (MtpDrafter, Dflash2Drafter, DmtpDrafter::bind_bytes)

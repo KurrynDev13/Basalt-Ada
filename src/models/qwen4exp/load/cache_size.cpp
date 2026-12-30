@@ -203,7 +203,7 @@ int cache_size(Context& context) {
                                                                    head_form, n_vocab) : 0);
         const bool batch_windows = o.serve && o.batch >= 2 && slot0_is_solo;
         const bool slot_windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
-        LateAsk la;
+        LateAsk la(o, *context.df_on);
         la.g = &g;
         la.head = native_head.loaded() ? &head_form : nullptr;
         la.n_vocab = n_vocab;
@@ -215,8 +215,6 @@ int cache_size(Context& context) {
         la.mtp = *context.mtp_on;
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
-        la.solo_rows = cli::solo_graph_rows(o, *context.df_on);
-        la.slots = o.batch;
         la.gdn_fold = basalt::core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == basalt::program::GpuMode::One, slot_windows,
                                                         *context.mtp_on && !*context.df_on && !*context.dm_on, o.vision, o.spec);
         // the deferred checkpoint copy's spare device buffer: one running state of the first card's layers, its head

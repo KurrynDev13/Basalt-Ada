@@ -8,6 +8,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
 
@@ -25,6 +26,8 @@ uint64_t solo_graphs(const LateAsk& a, int rows) {
            (a.slot0_is_solo ? serve::solo_graph_bytes(std::min(rows, serve::home_graph_rows(a.slots, a.solo_rows))) : 0);
 }
 }  // namespace
+
+LateAsk::LateAsk(const Options& o, bool block_drafter) : solo_rows(cli::solo_graph_rows(o, block_drafter)), slots(o.batch) {}
 
 uint64_t window_bytes(const LateAsk& a, int rows) {
     if (!a.serve) return 0;

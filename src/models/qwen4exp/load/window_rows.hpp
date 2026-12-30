@@ -80,7 +80,8 @@ inline int narrowed_window(int batch, int spec, int rows, int64_t expert_cache) 
 
 /// The rows a lone sequence's next window may hold where the verifier has `rows`. A width nobody asked for (`asked`: --spec
 /// was given) is priced with every expert resident, so while one is out of VRAM (`res`, the residency table: lent to a
-/// prompt, or given up to other memory) its windows end at one glue tile and capture no graphs for that state.
+/// prompt, or given up to other memory) its windows end at one glue tile. The window whose own cells take the first expert's
+/// place is packed before that and runs at its width, as a batch window does.
 inline int lone_window_rows(int rows, bool asked, const std::vector<int32_t>& res) {
     using basalt::kernels::kGlueMaxT;
     return rows <= kGlueMaxT || asked || serve::experts_home(res, 0, (int64_t) res.size()) ? rows : kGlueMaxT;

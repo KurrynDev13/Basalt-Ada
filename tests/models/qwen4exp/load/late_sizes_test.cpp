@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
 #include "models/qwen4exp/load/pin_plan.hpp"
@@ -148,7 +149,7 @@ int main() {
     check(same, "conversation_checkpoint_bytes(g, lo, hi) is the carved session's");
 
     // ---- the late terms: what the start holds at its floor counts the batch graphs as taken, within the budget
-    generate::LateAsk la;
+    generate::LateAsk la(Options{}, false);
     la.g = &g;
     la.n_vocab = 248320;
     la.k = g.n_expert_used;
@@ -199,6 +200,31 @@ int main() {
     check(graphs(32, 32) == 2 * set + past + 24 * wide && graphs(32, 16) == 2 * set + past + 8 * wide,
           "one slot: its own wider widths, as far as the rows go; the home session's stay within a tile");
     check(graphs(32, 32, 4) == 2 * (set + past + 24 * wide), "several slots: the home session's wider widths too");
+    // an ask takes the widths from the options: the cards' mode, the slots and the drafter that runs (a pack with a DMTP
+    // section runs it before its block)
+    const auto asked = [&](program::GpuMode mode, int slots, bool dmtp) {
+        Options o;
+        o.spec = 32;
+        o.batch = slots;
+        o.gpus.mode = mode;
+        core::ModelSources srcs;
+        srcs.dflash2.path = "pack";
+        srcs.mtp_dense.path = srcs.mtp_dense_index.path = srcs.mtp_experts.path = "pack";
+        if (dmtp) srcs.dmtp.path = "pack";
+        generate::LateAsk a(o, models::qwen4exp::cli::pack_drafter(o, srcs).block);
+        a.g = &g;
+        a.n_vocab = la.n_vocab;
+        a.k = la.k;
+        a.max_cells = la.max_cells;
+        a.serve = a.slot0_is_solo = true;
+        return generate::late_bytes(a, 32, 0, false).solo_graphs;
+    };
+    using program::GpuMode;
+    check(asked(GpuMode::One, 1, false) == 2 * set + past + 24 * wide && asked(GpuMode::Tensor, 1, false) == asked(GpuMode::One, 1, false),
+          "one slot: its wider widths, on one card and on a tensor pair");
+    check(asked(GpuMode::One, 2, false) == 2 * (set + past + 24 * wide), "two slots beside the block drafter: every width");
+    check(asked(GpuMode::One, 2, true) == 2 * (set + past + 8 * wide) && asked(GpuMode::Tensor, 2, false) == asked(GpuMode::One, 2, true),
+          "two slots with the DMTP drafter, or on a tensor pair: a segment's widths");
     la.slot0_is_solo = false;
     check(graphs(32, 32) == set + past + 24 * wide, "one session, one set");
     bool room = true;
