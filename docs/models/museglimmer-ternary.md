@@ -51,14 +51,15 @@ projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector
 N >= 2 (`--spec 1` leaves it off). The sampled output is the same at every drafting width, and the greedy tokens are
 those `--spec 0` writes (its window checks the drafts against the target).
 
-A pack without the drafter (the text-only one) still takes an explicit `--spec N` when `--suffix-draft N` is on
-(the default 3): the window verifies prompt-lookup copies instead of drafter proposals (greedy requests only), with
-no drafter rings or weights on the card. `--suffix-draft 0` turns that window off with `--spec N`.
+A pack without the drafter (the text-only one) still takes an explicit `--spec N` when either lookup is on:
+`--suffix-draft N` (the default 3) or `--ngram-draft N`: the window verifies prompt-lookup copies instead of drafter
+proposals (greedy requests only), with no drafter rings or weights on the card. `--suffix-draft 0` with
+`--ngram-draft 0` turns that window off with `--spec N`.
 
 `--ngram-draft N` (off by default) adds an n-gram pool beside the suffix lookup: it hashes the last N tokens of context
 and proposes the tokens that followed that window in one flat table of 16 MiB of host RAM shared by every slot, chained
-up to 32 tokens. It rides the same lookup window and competes with the suffix lookup through the draft policy, so it
-needs `--spec N` with `--suffix-draft N` on (or a pack drafter).
+up to 32 tokens. It opens the same lookup window on its own (it needs no `--suffix-draft`), competes with the suffix
+lookup through the draft policy, and runs beside a pack drafter.
 
 ## Vision
 

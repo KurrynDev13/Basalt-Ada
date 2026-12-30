@@ -70,9 +70,10 @@ public:
     // --kv: the attention caches
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"zha", true}}; }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode);
-    // without a drafter an explicit --spec opens a prompt-lookup window when --suffix-draft is on
+    // without a drafter an explicit --spec opens a prompt-lookup window when --suffix-draft or --ngram-draft is on
     int planned_spec(const program::CommonOptions& o) const override {
-        if (o.spec_given) return o.spec >= 2 && (draft_block(o.model) || o.suffix_draft > 0) ? o.spec : 0;
+        if (o.spec_given)
+            return o.spec >= 2 && (draft_block(o.model) || o.suffix_draft > 0 || o.ngram_draft > 0) ? o.spec : 0;
         if (o.kv == "zha") return 0;
         return draft_block(o.model, true);
     }
@@ -92,6 +93,7 @@ public:
             }
             o.lossy.push_back({"--kv=zha", "--kv zha approximates distant attention using chunk summaries"});
             o.suffix_draft = 0;
+            o.ngram_draft = 0;
             o.spec = 0;
             return std::nullopt;
         }
@@ -101,9 +103,11 @@ public:
             return 2;
         }
         if (!o.spec_given) o.spec = block;
-        // a pack with no drafter verifies lookup rows when --suffix-draft is on; without either the window turns off
-        if (o.spec >= 2 && block == 0 && o.suffix_draft <= 0) {
-            basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter and --suffix-draft is 0", o.spec);
+        // a pack with no drafter verifies lookup rows when --suffix-draft or --ngram-draft is on; without either the
+        // window turns off
+        if (o.spec >= 2 && block == 0 && o.suffix_draft <= 0 && o.ngram_draft <= 0) {
+            basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter and --suffix-draft and --ngram-draft are 0",
+                              o.spec);
             o.spec = 0;
         }
         return std::nullopt;

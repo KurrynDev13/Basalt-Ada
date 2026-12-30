@@ -188,11 +188,14 @@ public:
     /// The solo windows' policy (basalt/spec/draft_policy.hpp; the batch windows' is bpolicy): learns this machine's round
     /// times and the drafter's acceptance across requests.
     std::optional<basalt::spec::DraftPolicy> policy;
-    /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
-    bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
+    /// Prompt lookup (--suffix-draft or --ngram-draft) for a model whose sessions take copied drafts: the solo
+    /// request's history.
+    bool lookup_on() const { return suffix_on() || ngram_on(); }
+    /// The suffix lookup itself (--suffix-draft): its index and the series proposals exist only when it is on.
+    bool suffix_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
     /// The n-gram pool lookup (--ngram-draft): the solo request's pool and each slot's, over one shared table (16 MiB
     /// of host RAM). It competes with the suffix drafter inside the lookup window.
-    bool ngram_on() const { return o.ngram_draft > 0 && lookup_on(); }
+    bool ngram_on() const { return o.ngram_draft > 0 && sessions_[0]->copy_drafts(); }
     /// The model's lookup fill cap (ModelSession::lookup_fill_cap): the proposals a wide window's prompt lookup may
     /// carry to replace a drafter's launch.
     int lookup_fill_cap() const { return sessions_[0]->lookup_fill_cap(); }
@@ -296,9 +299,9 @@ public:
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (rt_.sfx->replaces_launch(pre_match, pre_k, max_window(),
-                                         rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
-                if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
+            if (basalt::spec::SuffixDrafter::replaces_launch_with(pre_match, pre_k, max_window(), rt_.lookup_fill_cap(),
+                                                                 rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
+                if (draft_log_ != nullptr) {
                     std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
                 }
                 after_launch();
@@ -311,8 +314,8 @@ public:
             int pre_match = 0;
             const int pre_k = rt_.ng->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1,
                                                     nbuf_.data(), &pre_match);
-            if (rt_.sfx->replaces_launch(pre_match, pre_k, max_window(),
-                                         rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
+            if (basalt::spec::SuffixDrafter::replaces_launch_with(pre_match, pre_k, max_window(), rt_.lookup_fill_cap(),
+                                                                 rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
                 if (draft_log_ != nullptr) std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
                 after_launch();
                 return true;
