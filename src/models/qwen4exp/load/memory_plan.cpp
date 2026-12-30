@@ -603,7 +603,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // drafter's windows are the planned ones (planned_spec)
     Options r = o;
     if (r.expert_profile.empty()) r.expert_profile = k.profile;
-    if (cli::resolve_model_options(r, split) && tensor) {
+    if (cli::resolve_model_options(r, split, cli::profile_key(k.mf.meta())) && tensor) {
         p.reason = "invalid tensor load options";
         return;
     }

@@ -29,10 +29,11 @@ struct PackDrafter {
 PackDrafter pack_drafter(const Options& o, const basalt::core::ModelSources& srcs);
 
 // The verify window of a start that names none. Where BASALT_CUDA_CC is below 90, a server fills the verifier's whole width
-// from repeated text for a lone request: with the block drafter over ranked experts (block_drafter) beside prompt
-// lookup, on one card, with one slot, no adapter, no looped layers, the whole K/V in VRAM and an expert cache it sizes itself, which
-// narrows the window again where some expert would be out of VRAM with the context full. Any other start keeps one glue tile.
-int default_spec(const Options& o, bool block_drafter);
+// from repeated text for a lone request: for Qwen4-35B-A3B alone (`key`: the pack's profile_key), with the block drafter
+// over ranked experts (block_drafter) beside prompt lookup, on one card, with one slot, no adapter, no looped layers, the
+// whole K/V in VRAM and an expert cache it sizes itself, which narrows the window again where some expert would be out of
+// VRAM with the context full. Any other start keeps one glue tile.
+int default_spec(const Options& o, bool block_drafter, const std::string& key);
 
 // A lone request's windows may hold more than one segment's rows, filled from repeated text: the block drafter beside prompt
 // lookup, on one card, the whole K/V in VRAM.
@@ -41,8 +42,8 @@ bool wide_lookup(const Options& o, bool block_drafter);
 // them. A slot run without wide_lookup stays within one segment.
 int solo_graph_rows(const Options& o, bool block_drafter);
 
-// Resolve defaults after the model's sections and GPU roles are known.
-std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
+// Resolve defaults after the model's sections and GPU roles are known (`key`: the pack's profile_key).
+std::optional<int> resolve_model_options(Options& o, bool multi_gpu, const std::string& key);
 
 // Supply the server's seed prompt and check the token input, PLE options and KV format.
 std::optional<int> prepare_input_options(Options& o);

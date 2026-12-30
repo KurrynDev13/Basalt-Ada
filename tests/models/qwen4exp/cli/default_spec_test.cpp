@@ -22,8 +22,10 @@ namespace cli = basalt::models::qwen4exp::cli;
 namespace fs = std::filesystem;
 
 namespace {
-/// A pack with these sections, a few bytes each: enough for the plan, which asks only which ones there are.
-void write_pack(const fs::path& path, const std::vector<std::string>& names) {
+/// A pack with these sections, a few bytes each, and these layer and expert counts: what the plan's window asks for.
+void write_pack(const fs::path& path, const std::vector<std::string>& names, int layers, int experts) {
+    const std::string meta = R"({"format":"basalt","gguf_kv":{"general.architecture":"qwen4exp","qwen4exp.block_count":)" +
+                             std::to_string(layers) + R"(,"qwen4exp.expert_count":)" + std::to_string(experts) + R"(},"tensors":{}})";
     using namespace basalt::core;
     std::vector<char> file((size_t) kHeaderBytes, 0);
     FileHeader h{};
@@ -31,7 +33,7 @@ void write_pack(const fs::path& path, const std::vector<std::string>& names) {
     h.version = kModelVersion;
     h.n_sections = (uint32_t) names.size();
     for (size_t i = 0; i < names.size(); ++i) {
-        const std::string data = names[i] == "meta" ? R"({"format":"basalt","gguf_kv":{},"tensors":{}})" : "synthetic";
+        const std::string data = names[i] == "meta" ? meta : "synthetic";
         const uint64_t off = (file.size() + kSectionAlign - 1) / kSectionAlign * kSectionAlign;
         file.resize((size_t) off, 0);
         file.insert(file.end(), data.begin(), data.end());
@@ -50,13 +52,13 @@ void write_pack(const fs::path& path, const std::vector<std::string>& names) {
 int main() {
     constexpr int narrow = basalt::kernels::kGlueMaxT, wide = BASALT_CUDA_CC < 90 ? basalt::kernels::kVerifySegMaxT : narrow;
     int fail = 0;
-    const auto expect = [&](int want, const char* label, const std::function<void(Options&)>& set) {
+    const auto expect = [&](int want, const char* label, const std::function<void(Options&)>& set, const char* key = "qwen4exp-40x256") {
         Options o;
         o.serve = true;
         o.dflash2 = "pack";
         o.expert_profile = "ranked";
         set(o);
-        if (cli::resolve_model_options(o, false).has_value() || o.spec != want) {
+        if (cli::resolve_model_options(o, false, key).has_value() || o.spec != want) {
             std::fprintf(stderr, "FAIL %s: --spec %d, expected %d\n", label, o.spec, want);
             ++fail;
         }
@@ -64,6 +66,8 @@ int main() {
     expect(wide, "block drafter, one card, one slot", [](Options&) {});
     expect(wide, "--max-running 1", [](Options& o) { o.max_running = 1; });
     expect(wide, "--expert-cache auto", [](Options& o) { o.expert_cache = -1; });
+    expect(narrow, "another pack of the family", [](Options&) {}, "qwen4exp-48x512");
+    expect(narrow, "a pack that names no counts", [](Options&) {}, "");
     expect(narrow, "a given expert cache", [](Options& o) { o.expert_cache = 5120; });
     expect(narrow, "no experts", [](Options& o) { o.expert_profile.clear(); });
     expect(narrow, "no server", [](Options& o) { o.serve = false; });
@@ -72,6 +76,7 @@ int main() {
     expect(narrow, "no prompt lookup", [](Options& o) { o.suffix_draft = 0; });
     expect(narrow, "a separate MTP cap", [](Options& o) { o.mtp_max_t = 4; });
     expect(narrow, "an adapter", [](Options& o) { o.adapters.emplace_back(); });
+    expect(narrow, "the LPTune adapter", [](Options& o) { o.lptune = true; });
     expect(narrow, "looped layers", [](Options& o) { o.loop_path = "adapter"; });
     expect(narrow, "K/V resident in part", [](Options& o) { o.kv_resident = 32768; });
     expect(narrow, "K/V on disk", [](Options& o) { o.kv_disk = "dir"; });
@@ -144,10 +149,11 @@ int main() {
                          ("basalt-default-spec-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
     const auto adapter = basalt::models::qwen4exp::make_adapter();
-    const auto planned = [&](int want, const char* label, std::vector<std::string> sections, const std::function<void(Options&)>& set) {
+    const auto planned = [&](int want, const char* label, std::vector<std::string> sections, const std::function<void(Options&)>& set,
+                             int layers = 40, int experts = 256) {
         sections.insert(sections.begin(), "meta");
         const fs::path pack = dir / "plan.basalt";
-        write_pack(pack, sections);
+        write_pack(pack, sections, layers, experts);
         Options o;
         o.serve = true;
         o.model = pack.string();
@@ -166,6 +172,7 @@ int main() {
     const std::vector<std::string> both = with({"experts", "dflash2"}, mtp), all = with(both, {"dmtp"});
     planned(wide, "the block drafter", {"experts", "dflash2"}, [](Options&) {});
     planned(wide, "the block drafter beside an MTP", both, [](Options&) {});
+    planned(narrow, "another pack of the family", both, [](Options&) {}, 48, 512);
     planned(narrow, "no server", both, [](Options& o) { o.serve = false; });
     planned(narrow, "cards in peer mode", both, [](Options& o) { o.gpus.mode = GpuMode::Peer; });
     planned(narrow, "--drafter mtp", both, [](Options& o) { o.drafter = "mtp"; });

@@ -143,7 +143,8 @@ public:
         core::model_sources(file, srcs);
         const Options& q = static_cast<const Options&>(o);
         const cli::PackDrafter drafter = cli::pack_drafter(q, srcs);
-        return !srcs.dflash2.empty() || drafter.has_mtp ? cli::default_spec(q, drafter.block && !srcs.experts.empty()) : 0;
+        if (srcs.dflash2.empty() && !drafter.has_mtp) return 0;
+        return cli::default_spec(q, drafter.block && !srcs.experts.empty(), cli::profile_key(file.meta()));
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         return qwen4exp::finish_flags(static_cast<Options&>(o));

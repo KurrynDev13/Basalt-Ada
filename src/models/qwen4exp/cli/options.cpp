@@ -62,13 +62,15 @@ int solo_graph_rows(const Options& o, bool block_drafter) {
     return std::min(o.spec, segment ? basalt::kernels::kSegMaxT : basalt::kernels::kVerifySegMaxT);
 }
 
-int default_spec(const Options& o, bool block_drafter) {
-    const bool wide = BASALT_CUDA_CC < 90 && o.serve && wide_lookup(o, block_drafter) && o.mtp_max_t == 0 &&
-                      o.max_running <= 1 && o.loop_path.empty() && o.adapters.empty() && o.expert_cache <= 0;   // 0: none given, sized by the start
+int default_spec(const Options& o, bool block_drafter, const std::string& key) {
+    // an expert cache of 0: none given, sized by the start
+    const bool wide = BASALT_CUDA_CC < 90 && key == "qwen4exp-40x256" && o.serve && wide_lookup(o, block_drafter) &&
+                      o.mtp_max_t == 0 && o.max_running <= 1 && o.loop_path.empty() && o.adapters.empty() && !o.lptune &&
+                      o.expert_cache <= 0;
     return wide ? basalt::kernels::kVerifySegMaxT : basalt::kernels::kGlueMaxT;
 }
 
-std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
+std::optional<int> resolve_model_options(Options& o, bool multi_gpu, const std::string& key) {
     if (o.diag_tier_frozen || o.diag_tier_vram >= 0 || o.diag_tier_ram >= 0) {
         const char* flag = o.diag_tier_frozen ? "--diag-tier-frozen" : o.diag_tier_vram >= 0 ? "--diag-tier-vram" : "--diag-tier-ram";
         basalt::log::error("basalt generate", "%s does not apply to this expert cache; --expert-cache sets a total slot count, "
@@ -80,7 +82,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
     if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty()))
-        o.spec = default_spec(o, !o.dflash2.empty() && !o.expert_profile.empty());
+        o.spec = default_spec(o, !o.dflash2.empty() && !o.expert_profile.empty(), key);
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
         o.prefill_auto_max = 65536;
