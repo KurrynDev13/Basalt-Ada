@@ -110,7 +110,7 @@ __device__ __forceinline__ uint32_t e2m1x4_e4m3_half(uint32_t x) {
     return __byte_perm(0x34302800u, 0x44403C38u, sel) | ((x & 0x08080808u) << 4);
 }
 
-/// d += a b on mma.m16n8k32 with E4M3 operands and FP16 sums (2x FP16 MMA throughput on sm_89).
+/// d += a b on mma.m16n8k32 with E4M3 operands and FP16 sums.
 __device__ __forceinline__ void mma_e4m3_f16_acc(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                  : "+r"(d[0]), "+r"(d[1])
@@ -747,7 +747,13 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                                 d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
                             } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                                // Ada's FP8 MMA truncates low product bits even with FP32 output.
+                                // Widen exactly, then apply the same per-block scales.
+#if __CUDA_ARCH__ < 900
+                                kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
+#else
                                 kernels::mma_e4m3(d, af[mt], b0, b1);
+#endif
 #endif
                             }
                             acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);
