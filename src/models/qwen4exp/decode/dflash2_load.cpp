@@ -18,9 +18,9 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cstring>
 #include <optional>
@@ -32,7 +32,7 @@ namespace wg = basalt::kernels::wgemm;
 namespace {
 
 // A lane's buffers: tap and scratch rows, lane 0's also a draft of `draft_rows` rows.  act: bf16 values, the
-// widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
+// widest of a commit's staged taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
 // V) rows kv_layers' layers take at once, or a draft's.
 struct LaneSize {
     Dflash2Drafter::TapLayout taps;
@@ -53,16 +53,9 @@ uint64_t lane_bytes(const Dflash2Config& c, int64_t n_embd, const LaneSize& z, b
 }
 
 // An integer setting in int's range (a value outside it is refused, not truncated).
-int num(const Json& m, const char* k, bool& ok) {
+int num(const Json& m, const char* k, bool& ok, const char* legacy = nullptr) {
     const Json* v = m.get(k);
-    const bool whole = v != nullptr && v->type == Json::Type::Int && v->u <= (uint64_t) INT_MAX;
-    if (!whole) { ok = false; return 0; }
-    return v->neg ? -(int) v->u : (int) v->u;
-}
-
-int num2(const Json& m, const char* k1, const char* k2, bool& ok) {
-    const Json* v = m.get(k1);
-    if (v == nullptr) v = m.get(k2);
+    if (!v && legacy) v = m.get(legacy);
     const bool whole = v != nullptr && v->type == Json::Type::Int && v->u <= (uint64_t) INT_MAX;
     if (!whole) { ok = false; return 0; }
     return v->neg ? -(int) v->u : (int) v->u;
@@ -75,21 +68,24 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     const Json* d = meta.get("dflash2");
     if (d == nullptr || !d->is_object()) { err = "dflash2: the pack has no meta.dflash2"; return false; }
     bool ok = true;
-    c.layers = num2(*d, "layers", "n_layers", ok);
-    c.block = num2(*d, "block", "block_size", ok);
+    c.layers = num(*d, "layers", ok, "n_layers");
+    c.block = num(*d, "block", ok, "block_size");
     c.mask_id = num(*d, "mask_token_id", ok);
-    c.window = num2(*d, "window", "sliding_window", ok);
-    c.n_head = num2(*d, "heads", "n_head", ok);
-    c.n_kv = num2(*d, "kv_heads", "n_head_kv", ok);
+    c.window = num(*d, "window", ok, "sliding_window");
+    c.n_head = num(*d, "heads", ok, "n_head");
+    c.n_kv = num(*d, "kv_heads", ok, "n_head_kv");
     c.head_dim = num(*d, "head_dim", ok);
-    c.ff = num2(*d, "ff", "intermediate_size", ok);
-    c.conv_group = num2(*d, "conv_group", "conv_group_size", ok);
-    c.rank = num2(*d, "rank", "selector_rank", ok);
-    c.top_k = num2(*d, "top_k", "selector_top_k", ok);
+    c.ff = num(*d, "ff", ok, "intermediate_size");
+    c.conv_group = num(*d, "conv_group", ok, "conv_group_size");
+    c.rank = num(*d, "rank", ok, "selector_rank");
+    c.top_k = num(*d, "top_k", ok, "selector_top_k");
     const Json* th = d->get("rope_theta");
     const Json* eps = d->get("eps") ? d->get("eps") : d->get("rms_norm_eps");
     const Json* causal = d->get("causal") ? d->get("causal") : d->get("is_causal");
-    const Json* t = d->get("target_layers") ? d->get("target_layers") : d->get("target_layer_ids");
+    const Json* t = d->get("mean_layers");
+    c.hc_mean = t != nullptr;
+    if (!t) t = d->get("target_layers");
+    if (!t) t = d->get("target_layer_ids");
     if (!ok || th == nullptr || eps == nullptr || causal == nullptr || t == nullptr || !t->is_array()) {
         err = "dflash2: meta.dflash2 lacks a setting";
         return false;
@@ -101,9 +97,12 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     if (t->count != t->items.size()) { err = "dflash2: more target layers than the engine reads"; return false; }
     for (const Json& x : t->items) {
         if (!dflash2_target_ok(x, g.n_layers)) { err = "dflash2: a target layer outside the model"; return false; }
+        // the windows add the n-gram rows to layer 0's streams before the tap, the prompt chunks after it
+        if (c.hc_mean && x.u == 0) { err = "dflash2: layer 0 has no hc_mean"; return false; }
         c.targets.push_back((int) x.u);
     }
-    if (c.block < 2 || c.block > 16 || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
+    if (!c.hc_mean && dflash2_legacy_flash_mean(g.n_embd, g.n_layers, *causal, c.targets)) c.hc_mean = true;
+    if (c.block < 2 || c.block > Dflash2Config::kMaxBlock || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
         c.conv_group < 1 || g.n_embd % c.conv_group != 0 || c.top_k < 1 || c.top_k > kernels::kLogprobMaxTop ||
         c.rank < 1 || c.window < 1 || c.targets.empty()) {
         err = "dflash2: a drafter shape the engine does not run";
@@ -138,7 +137,9 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t solo = (uint64_t) (c.block - 1) * N * 4 + kernels::candidate_path_pair_floats(c.block - 1, c.top_k) * 4;
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
-    const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
+    const int64_t head_rows = (int64_t) (head_bytes / (uint64_t) g.n_embd);
+    const uint64_t topk = std::max(kernels::head_topk::scratch_bytes(head_rows, (int) rows),
+                                   kernels::head_topk::screen_scratch_bytes(head_rows, (int) rows));
     return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 
@@ -165,6 +166,27 @@ bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t
     succ_host_ = succ_host;
     pred_all_ = static_cast<const uint16_t*>(pred_device);
     succ_all_ = static_cast<const uint16_t*>(succ_device);
+    return true;
+}
+
+bool Dflash2Drafter::release_selector_pins() {
+    if (!pred_host_ || !succ_host_) return false;
+    const size_t bytes = (size_t) sel_rows_ * c_.rank * sizeof(uint16_t);
+    bool ok = true;
+    auto* tables = static_cast<uint16_t*>(dev(2 * bytes, ok));
+    if (!tables) return false;
+    auto* next = tables + bytes / sizeof(uint16_t);
+    if (cudaMemcpy(tables, pred_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(next, succ_host_, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    // Keep the listed rows. No graph has captured the unlisted rows' addresses yet.
+    pred_all_ = tables;
+    succ_all_ = next;
+    if (cudaFreeHost(pred_host_) != cudaSuccess) return false;
+    pred_host_ = nullptr;
+    if (cudaFreeHost(succ_host_) != cudaSuccess) return false;
+    succ_host_ = nullptr;
+    basalt::log::warn("basalt dflash2", "moved selector codebooks to the device to release %.1f MiB for verify staging",
+                      (double) (2 * bytes) / 1048576.0);
     return true;
 }
 
@@ -315,6 +337,10 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         uint64_t off = 0;
         std::string type;
         if (!err.empty() || !find_as(name, rows * K, off, type)) return m;
+        if (type == "F32") {
+            err = "dflash2: unsupported F32 projection " + name;
+            return m;
+        }
         const uint64_t bytes = type == "BF16" ? (uint64_t) (rows * K) * 2
                                : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
         uint8_t* w = at(name, off, bytes);
@@ -493,15 +519,15 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                 cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess && d != nullptr) {
                 std::memset(h, 0, tap_bytes);
                 lane1_taps_host_ = h;
-                ln.taps = (float*) d;
+                ln.taps = (uint16_t*) d;
             } else {
                 if (h != nullptr) cudaFreeHost(h);
                 (void) cudaGetLastError();
-                ln.taps = (float*) dev(tap_bytes, ok);
+                ln.taps = (uint16_t*) dev(tap_bytes, ok);
                 if (ok && cudaMemset(ln.taps, 0, tap_bytes) != cudaSuccess) ok = false;
             }
         } else {
-            ln.taps = (float*) dev(tap_bytes, ok);
+            ln.taps = (uint16_t*) dev(tap_bytes, ok);
             // zeroed: the start's warm commit reads row 0 before any window has written the taps (solo.cpp)
             if (ok && cudaMemset(ln.taps, 0, tap_bytes) != cudaSuccess) ok = false;
         }
@@ -574,6 +600,11 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         q_p_ = q_p_bank_[0];
     }
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
+    d_solo_draw_ = (kernels::CandidateDraw*) dev(sizeof(kernels::CandidateDraw), ok);
+    if (ok && (cudaHostAlloc((void**) &h_solo_, sizeof(SoloIo), cudaHostAllocMapped) != cudaSuccess ||
+               cudaHostGetDevicePointer((void**) &m_solo_, h_solo_, 0) != cudaSuccess))
+        ok = false;
+    if (ok) *h_solo_ = SoloIo{};
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
@@ -619,10 +650,6 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         ln.ws.partial_floats = need_p;
         ln.ws.tickets_n = need_t;
         if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
-    }
-    if (diagnostics().profile) {
-        gstamp_ = (unsigned long long*) dev(16, ok);
-        if (ok && gstamp_ != nullptr) cudaMemset(gstamp_, 0, 16);
     }
     if (!ok) { err = "dflash2: out of device memory for its workspace"; return false; }
     for (int k = 0; k < 2; ++k) {
