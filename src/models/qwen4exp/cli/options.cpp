@@ -64,7 +64,7 @@ int solo_graph_rows(const Options& o, bool block_drafter) {
 
 int default_spec(const Options& o, bool block_drafter) {
     const bool wide = BASALT_CUDA_CC < 90 && o.serve && wide_lookup(o, block_drafter) && o.mtp_max_t == 0 &&
-                      o.max_running <= 1 && o.loop_path.empty() && o.expert_cache <= 0;   // 0: none given, sized by the start
+                      o.max_running <= 1 && o.loop_path.empty() && o.adapters.empty() && o.expert_cache <= 0;   // 0: none given, sized by the start
     return wide ? basalt::kernels::kVerifySegMaxT : basalt::kernels::kGlueMaxT;
 }
 

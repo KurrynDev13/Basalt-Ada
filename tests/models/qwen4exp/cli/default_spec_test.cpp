@@ -71,6 +71,7 @@ int main() {
     expect(narrow, "two slots", [](Options& o) { o.max_running = 2; });
     expect(narrow, "no prompt lookup", [](Options& o) { o.suffix_draft = 0; });
     expect(narrow, "a separate MTP cap", [](Options& o) { o.mtp_max_t = 4; });
+    expect(narrow, "an adapter", [](Options& o) { o.adapters.emplace_back(); });
     expect(narrow, "looped layers", [](Options& o) { o.loop_path = "adapter"; });
     expect(narrow, "K/V resident in part", [](Options& o) { o.kv_resident = 32768; });
     expect(narrow, "K/V on disk", [](Options& o) { o.kv_disk = "dir"; });
