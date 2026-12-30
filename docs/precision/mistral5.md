@@ -49,6 +49,13 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   ([the model page](../models/mistral5.md#prompt-and-decode)). A prompt chunk's DeltaProduct scan sums a row's dot products of
   the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from the rows' inner
   products), so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of an FP64 reference.
+- **IQ prompt experts:** for a 768-wide latent and 4,096 hidden units, MMQ can read the original
+  IQ1_M, IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS matrices. Both projections must qualify.
+  The up product takes Q8_1 latent rows. The capped squared ReLU is evaluated in FP32 and
+  quantized to Q8_1 for the down product. Each result goes back to its original token and route
+  before the weighted sum. Rounding and the order of the dot products can differ from decode.
+  Blocks below 128 prompt rows, unsupported layouts and groups that cannot fit the scratch
+  buffers use the grouped decode products.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
   queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.

@@ -24,6 +24,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "models/mistral5/prompt_file_ring.hpp"
 #include "models/mistral5/prompt_iq.hpp"
 #include "models/mistral5/routed_split.hpp"
@@ -220,6 +221,7 @@ private:
     // With selective_ no text layer is MXFP4 and no pass stages whole layers: each layer copies in the experts its rows chose, a group in
     // each half of the staging, those only the file holds read ahead while the group before computes.
     void native_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    std::unique_ptr<basalt::prefill::mmq::Context> iq_mmq_;
     iq::Plan native_plan_;          // its groups, which queued copies may still read
     bool selective_ = false;
     uint8_t* chosen_pin_ = nullptr; // page-locked slots, a group's for each half, for the file's experts; null: from the mapped file
