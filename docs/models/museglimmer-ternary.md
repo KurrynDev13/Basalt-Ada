@@ -32,15 +32,12 @@ leaves room for the nvfp4 KV pool to 450K on a 12 GB card.
   activation read serves them all (one column and under 1,024 rows take the plain multi kernels). A column's bits do not
   depend on the pass width or the row group. The rotation and the two scales are three kernels beside the product:
   `tq1g_rot` (bf16 or fp32 rows, 512-point Sylvester-Hadamard in shared memory, one block a row block),
-  `quantize_q8_1_rows`, then the product, then `tq1g_row_scale`. Prompt products run W8A8 on the int8 tensor cores
-  where the card has them (compute capability 8.x, widths multiples of 128): `tq1g_to_i8` decodes a chunk's ternary
-  matrix to int8 rows (each row's scale is its largest magnitude / 127 with `out_scale` folded in, so no `tq1g_row_scale`
-  pass follows, and a trit's code is its factor's rounded code times -1, 0 or +1) and the rotated activation is rounded to
-  int8 rows for one int8 GEMM.
+  `quantize_q8_1_rows`, then the product, then `tq1g_row_scale`. Prompt products run `prefill::mmq` (the TQ1_G tile on
+  the int8 tensor cores: the trits times their integer gain as int8 codes, one scale per 32 values) and then
+  `tq1g_row_scale`.
 
 A decode token reads every ternary matrix through the TQ1_G mat-vec and the Q4_0 head through the plain Q4_0 mat-vec.
-On cards with the int8 tensor cores (compute capability 8.x) the prompt products run W8A8 instead, and decode and the
-greedy tokens stay as they are. The TQ1_G parity test is `museglimmer_tq1g_parity`; the per-step bench is
+Prompt products run through `prefill::mmq` on the int8 tensor cores; decode and the greedy tokens stay as they are. The TQ1_G parity test is `museglimmer_tq1g_parity`; the per-step bench is
 `museglimmer_tq1g_bench`, whose head is the converter's Q4_0 one.
 
 ## Drafter
