@@ -64,6 +64,14 @@ int main(int argc, char** argv) {
         p.spec = 16, p.spec_given = true, p.suffix_draft = 0;
         check(!a->finish_flags(p).has_value() && p.spec == 0 && a->planned_spec(p) == 0,
               "--spec 16 without a drafter and --suffix-draft 0 turns off");
+        program::CommonOptions n;   // --ngram-draft 24 --spec 8: the n-gram lookup opens the window without --suffix-draft
+        n.spec = 8, n.spec_given = true, n.suffix_draft = 0, n.ngram_draft = 24;
+        check(!a->finish_flags(n).has_value() && n.spec == 8 && a->planned_spec(n) == 8,
+              "--spec 8 with --ngram-draft 24 and no drafter keeps the lookup window without --suffix-draft");
+        program::CommonOptions n0;   // --ngram-draft 0 and --suffix-draft 0: no lookup, so --spec off
+        n0.spec = 8, n0.spec_given = true, n0.suffix_draft = 0, n0.ngram_draft = 0;
+        check(!a->finish_flags(n0).has_value() && n0.spec == 0 && a->planned_spec(n0) == 0,
+              "--spec 8 with --ngram-draft 0 and --suffix-draft 0 turns off");
         program::CommonOptions q;
         q.spec = 1, q.spec_given = true;
         check(!a->finish_flags(q).has_value() && q.spec == 1 && a->planned_spec(q) == 0,

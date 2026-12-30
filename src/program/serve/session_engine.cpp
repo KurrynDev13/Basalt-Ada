@@ -20,6 +20,10 @@ int SessionRuntime::init_before_input() {
     policy.emplace(lookup, 0.03, timed, off_card, stabilize);
     bpolicy.emplace(lookup, 0.03, timed, off_card, stabilize);
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
+    if (ngram_on()) {
+        ngram_table = std::make_shared<basalt::spec::NgramTable>();
+        ng.emplace(ngram_table, o.ngram_draft);
+    }
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);
@@ -168,9 +172,9 @@ void SessionRuntime::print_info() {
                                           : std::string();
     const std::string resident = o.resident_budget_given
         ? " resident_budget_requested_bytes=" + std::to_string(o.resident_budget) : std::string();
-    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
+    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d ngram=%d%s%s engine=" BASALT_VERSION "\n",
                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
-                slots.c_str(), resident.c_str());
+                ngram_on() ? o.ngram_draft : 0, slots.c_str(), resident.c_str());
 }
 
 bool SessionRuntime::prompt_window_ready() {

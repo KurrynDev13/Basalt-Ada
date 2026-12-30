@@ -16,6 +16,7 @@ namespace basalt::program::serve {
 struct SlotWin {
     int T = 1;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
+    bool from_ng = false;    // the lookup proposal came from the n-gram pool (--ngram-draft)
     bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
     int match = 0;
@@ -33,6 +34,7 @@ struct SlotWin {
     int want = 0;
     int sfx_skip = 0;        // the lookup match that skipped this round's drafter launch (0: not skipped)
     int sfx_skip_k = 0;      // and the proposals it held
+    int ng_k = 0;            // the proposals the n-gram pool carried into this window (0: none)
     bool drafting = false;
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)

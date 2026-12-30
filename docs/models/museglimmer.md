@@ -159,9 +159,9 @@ up to 32 rows of repeated text or up to 64 rows of a series in one pass. These c
 regular 16-row block would need. When a whole series window matches and the series fills another window, the engine
 skips the intervening DFlash pass. The target checks every proposal. Sampling and grammars keep the regular window.
 
-Prompt lookup (`--suffix-draft`, on by default) also opens a window on a pack that carries no drafter: an explicit
-`--spec N` with `--suffix-draft N` on (see [the ternary pack](museglimmer-ternary.md#drafter)) verifies lookup
-copies with no drafter loaded, and greedy output stays the `--spec 0` tokens.
+Prompt lookup (`--suffix-draft`, on by default, or `--ngram-draft`) also opens a window on a pack that carries no
+drafter: an explicit `--spec N` with either lookup on (see [the ternary pack](museglimmer-ternary.md#drafter)) verifies
+lookup copies with no drafter loaded, and greedy output stays the `--spec 0` tokens.
 
 ## Images and video
 
