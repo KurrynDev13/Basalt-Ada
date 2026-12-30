@@ -61,7 +61,7 @@ void PromptPath::native_experts(int l, const float* lat, const int32_t* ids, int
         for (int j = 0; j < h.n; ++j)
             blobs.push_back({m_.pack().experts_range.offset + layer.offset + (uint64_t) h.id[j] * layer.blob_bytes, layer.blob_bytes,
                              chosen_pin_ + (b * stage_n_ + j) * slot});
-        reader->start(blobs);
+        reader->start(blobs, /*bulk=*/true);
     };
     size_t first_file = 0;
     while (first_file < plan.groups.size() && plan.groups[first_file].home != iq::File) ++first_file;
