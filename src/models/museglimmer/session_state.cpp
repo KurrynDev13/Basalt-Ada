@@ -213,6 +213,8 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         restored_image_ = reinterpret_cast<uintptr_t>(kv.data());
         restored_tokens_ = positions;
     }
+    // the summaries and the recent rows' tags are still the conversation's before this one
+    if (g_.hierarchical) m_.hierarchy().rebuild(positions, stream_);
     return {};
 }
 
