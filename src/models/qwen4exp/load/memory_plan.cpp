@@ -635,7 +635,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     const bool a3b = shape_of(g) == kA3bShape && !platform::gpu_memory_pages();
     const program::VramReserve reserve = program::resolve_vram_reserve(
-        o.vram_reserve_given, o.vram_reserve_mib, a3b ? kQwen4A3bReserve.mib : kQwen4expReserve.mib, 0);
+        o.vram_reserve_given, o.vram_reserve_mib, a3b ? kQwen4A3bReserve.mib : kQwen4expReserve.mib,
+        program::serve::vram_floor_mib());   // a small one is raised as at the start (engine_run)
     c.reserve = (uint64_t) reserve.mib * kMiB;
 
     // the weights the start lays out before the cache (read_pack), and the adapters' factors
