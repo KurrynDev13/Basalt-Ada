@@ -136,7 +136,8 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
     const uint16_t* wr[RD_N / 8];
 #pragma unroll
     for (int j = 0; j < RD_N / 8; ++j) wr[j] = w + min(n0 + 8 * j + g, N - 1) * K + 2 * c;
-    float acc[RD_N / 8][4] = {};
+    // Sum the residual separately so it is not rounded away by the running high part.
+    float acc[RD_N / 8][4] = {}, low[RD_N / 8][4] = {};
     for (int64_t k = 0; k < K; k += 8) {
         const float2 fa = *reinterpret_cast<const float2*>(xa + k), fb = *reinterpret_cast<const float2*>(xb + k);
         const unsigned a0 = tf32_of(fa.x), a1 = tf32_of(fb.x), a2 = tf32_of(fa.y), a3 = tf32_of(fb.y);
@@ -146,7 +147,7 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
         for (int j = 0; j < RD_N / 8; ++j) {
             const unsigned wv = *reinterpret_cast<const unsigned*>(wr[j] + k);
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                         : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                         : "+f"(low[j][0]), "+f"(low[j][1]), "+f"(low[j][2]), "+f"(low[j][3])
                          : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
@@ -158,7 +159,7 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int64_t t = t0 + g + (i >> 1) * 8, n = n0 + 8 * j + 2 * c + (i & 1);
-            if (t < T && n < N) y[t * N + n] = acc[j][i];
+            if (t < T && n < N) y[t * N + n] = acc[j][i] + low[j][i];
         }
 }
 
@@ -191,7 +192,8 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    float acc[4] = {};
+    // Sum the residual separately so it is not rounded away by the running high part.
+    float acc[4] = {}, low[4] = {};
     load(0, 0);
     for (int kc = 0; kc < nkc; ++kc) {
         if (kc + 1 < nkc) {
@@ -214,7 +216,7 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
                 const unsigned l0 = tf32_of(fa.x - __uint_as_float(a0)), l1 = tf32_of(fb.x - __uint_as_float(a1));
                 const unsigned l2 = tf32_of(fa.y - __uint_as_float(a2)), l3 = tf32_of(fb.y - __uint_as_float(a3));
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                             : "+f"(low[0]), "+f"(low[1]), "+f"(low[2]), "+f"(low[3])
                              : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                              : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
@@ -227,28 +229,26 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int64_t t = t0 + g + (i >> 1) * 8, n = n0 + 2 * c + (i & 1);
-        if (t < T && n < N) y[t * N + n] = acc[i];
+        if (t < T && n < N) y[t * N + n] = acc[i] + low[i];
     }
 }
 
-// y[t][n] = sum_k x[t][k] w[n][k] in fp32: a block of 128 threads per 32 rows x 64 outputs, K in steps of 16 through shared
-// memory (both tiles k-major), each thread 4 rows x 4 outputs. Every output sums its products in k order, so a row's result
-// does not depend on the rows beside it.
-// Bitwise-identical 3-stage cp.async f32_rows_dot: loads row-major K=32 stages directly via 16B cp.async.cg (1 barrier/stage),
-// reads strided rows (stride 36 floats == 4 banks mod 32 -> conflict-free LDS.128), and accumulates fmaf in exact k=0..K-1 order.
-template <int BT, int BN, int BK, int ST, int THR_T, int THR_N, int MIN_BLK>
-__global__ void __launch_bounds__(THR_T * THR_N, MIN_BLK)
-f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
-                            int64_t T, int64_t N, int64_t K) {
-    constexpr int LD = BK + 4;
+// Each block computes BT rows x BN outputs, staging BK values at a time with 16-byte cp.async copies.
+// The row stride pads each shared row by 16 bytes. All tile shapes accumulate in k order so each
+// output stays bitwise independent of the length of the batch.
+template <int BT, int BN, int BK, int ST, int THR_T, int THR_N, typename W, bool N_FIRST = false>
+__device__ __forceinline__ void f32_rows_dot_cpasync_stage(const float* __restrict__ x, const W* __restrict__ w,
+                                                           float* __restrict__ y, int64_t T, int64_t N, int64_t K,
+                                                           float (&xs)[ST][BT][BK + 4],
+                                                           W (&ws)[ST][BN][BK + (sizeof(W) == 2 ? 8 : 4)]) {
     constexpr int RT = BT / THR_T, RN = BN / THR_N;
     constexpr int NTHR = THR_T * THR_N;
-    __shared__ __align__(16) float xs[ST][BT][LD];
-    __shared__ __align__(16) float ws[ST][BN][LD];
+    constexpr int W_PER_16 = (int) (16 / sizeof(W));
 
     const int tid = threadIdx.x;
     const int tr = tid / THR_N, tc = tid % THR_N;
-    const int64_t t0 = (int64_t) blockIdx.x * BT, n0 = (int64_t) blockIdx.y * BN;
+    const int64_t t0 = (int64_t) (N_FIRST ? blockIdx.y : blockIdx.x) * BT;
+    const int64_t n0 = (int64_t) (N_FIRST ? blockIdx.x : blockIdx.y) * BN;
     const int n_stages = (int) (K / BK);
 
     const auto issue_stage = [&](int s, int stg) {
@@ -259,9 +259,9 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
             rt_cp16(&xs[s][r][k4], x + min(t0 + r, T - 1) * K + k0 + k4);
         }
 #pragma unroll
-        for (int q = tid; q < BN * (BK / 4); q += NTHR) {
-            const int r = q / (BK / 4), k4 = (q % (BK / 4)) * 4;
-            rt_cp16(&ws[s][r][k4], w + min(n0 + r, N - 1) * K + k0 + k4);
+        for (int q = tid; q < BN * (BK / W_PER_16); q += NTHR) {
+            const int r = q / (BK / W_PER_16), kw = (q % (BK / W_PER_16)) * W_PER_16;
+            rt_cp16(&ws[s][r][kw], w + min(n0 + r, N - 1) * K + k0 + kw);
         }
     };
 
@@ -286,22 +286,55 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
             asm volatile("cp.async.commit_group;" ::: "memory");
         }
 
+        if constexpr (std::is_same_v<W, uint16_t>) {
 #pragma unroll
-        for (int k4 = 0; k4 < BK; k4 += 4) {
-            float4 av[RT], bv[RN];
+            for (int k8 = 0; k8 < BK; k8 += 8) {
+                uint4 bw[RN];
 #pragma unroll
-            for (int i = 0; i < RT; ++i) av[i] = *reinterpret_cast<const float4*>(&xs[cur][tr + i * THR_T][k4]);
+                for (int j = 0; j < RN; ++j)
+                    bw[j] = *reinterpret_cast<const uint4*>(&ws[cur][tc + j * THR_N][k8]);
 #pragma unroll
-            for (int j = 0; j < RN; ++j) bv[j] = *reinterpret_cast<const float4*>(&ws[cur][tc + j * THR_N][k4]);
+                for (int sub = 0; sub < 2; ++sub) {
+                    float4 av[RT];
 #pragma unroll
-            for (int i = 0; i < RT; ++i)
+                    for (int i = 0; i < RT; ++i)
+                        av[i] = *reinterpret_cast<const float4*>(&xs[cur][tr + i * THR_T][k8 + sub * 4]);
 #pragma unroll
-                for (int j = 0; j < RN; ++j) {
-                    acc[i][j] = fmaf(av[i].x, bv[j].x, acc[i][j]);
-                    acc[i][j] = fmaf(av[i].y, bv[j].y, acc[i][j]);
-                    acc[i][j] = fmaf(av[i].z, bv[j].z, acc[i][j]);
-                    acc[i][j] = fmaf(av[i].w, bv[j].w, acc[i][j]);
+                    for (int j = 0; j < RN; ++j) {
+                        const uint32_t w0 = sub ? bw[j].z : bw[j].x;
+                        const uint32_t w1 = sub ? bw[j].w : bw[j].y;
+                        const float b0 = __uint_as_float(w0 << 16);
+                        const float b1 = __uint_as_float(w0 & 0xffff0000u);
+                        const float b2 = __uint_as_float(w1 << 16);
+                        const float b3 = __uint_as_float(w1 & 0xffff0000u);
+#pragma unroll
+                        for (int i = 0; i < RT; ++i) {
+                            acc[i][j] = fmaf(av[i].x, b0, acc[i][j]);
+                            acc[i][j] = fmaf(av[i].y, b1, acc[i][j]);
+                            acc[i][j] = fmaf(av[i].z, b2, acc[i][j]);
+                            acc[i][j] = fmaf(av[i].w, b3, acc[i][j]);
+                        }
+                    }
                 }
+            }
+        } else {
+#pragma unroll
+            for (int k4 = 0; k4 < BK; k4 += 4) {
+                float4 av[RT], bv[RN];
+#pragma unroll
+                for (int i = 0; i < RT; ++i) av[i] = *reinterpret_cast<const float4*>(&xs[cur][tr + i * THR_T][k4]);
+#pragma unroll
+                for (int j = 0; j < RN; ++j) bv[j] = *reinterpret_cast<const float4*>(&ws[cur][tc + j * THR_N][k4]);
+#pragma unroll
+                for (int i = 0; i < RT; ++i)
+#pragma unroll
+                    for (int j = 0; j < RN; ++j) {
+                        acc[i][j] = fmaf(av[i].x, bv[j].x, acc[i][j]);
+                        acc[i][j] = fmaf(av[i].y, bv[j].y, acc[i][j]);
+                        acc[i][j] = fmaf(av[i].z, bv[j].z, acc[i][j]);
+                        acc[i][j] = fmaf(av[i].w, bv[j].w, acc[i][j]);
+                    }
+            }
         }
     }
 
@@ -318,8 +351,18 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
     }
 }
 
+template <int BT, int BN, int BK, int ST, int THR_T, int THR_N, int MIN_BLK, typename W = float, bool N_FIRST = false>
+__global__ void __launch_bounds__(THR_T * THR_N, MIN_BLK)
+f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const W* __restrict__ w, float* __restrict__ y,
+                            int64_t T, int64_t N, int64_t K) {
+    __shared__ __align__(16) float xs[ST][BT][BK + 4];
+    __shared__ __align__(16) W ws[ST][BN][BK + (sizeof(W) == 2 ? 8 : 4)];
+    f32_rows_dot_cpasync_stage<BT, BN, BK, ST, THR_T, THR_N, W, N_FIRST>(x, w, y, T, N, K, xs, ws);
+}
+
 constexpr int FD_T = 32, FD_N = 64, FD_K = 16;
-__global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restrict__ x, const float* __restrict__ w,
+template <typename W = float>
+__global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restrict__ x, const W* __restrict__ w,
                                                            float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
     __shared__ __align__(16) float xs[FD_K][FD_T + 4];
     __shared__ __align__(16) float ws[FD_K][FD_N + 4];
@@ -337,7 +380,14 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int n = r + h * FD_T;
-                const float4 u = *reinterpret_cast<const float4*>(w + min(n0 + n, N - 1) * K + k0 + kq);
+                float4 u;
+                if constexpr (std::is_same_v<W, uint16_t>) {
+                    const uint2 bits = *reinterpret_cast<const uint2*>(w + min(n0 + n, N - 1) * K + k0 + kq);
+                    u = make_float4(__uint_as_float(bits.x << 16), __uint_as_float(bits.x & 0xffff0000u),
+                                    __uint_as_float(bits.y << 16), __uint_as_float(bits.y & 0xffff0000u));
+                } else {
+                    u = *reinterpret_cast<const float4*>(w + min(n0 + n, N - 1) * K + k0 + kq);
+                }
                 ws[kq][n] = u.x;
                 ws[kq + 1][n] = u.y;
                 ws[kq + 2][n] = u.z;
@@ -379,7 +429,7 @@ constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_TT = 64;
 #if BASALT_CUDA_CC >= 90
 constexpr int GP_S = 8;
-// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
+// In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (32, 48 or 64)
 template <class In, int GP_HV>
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,

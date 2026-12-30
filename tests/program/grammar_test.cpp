@@ -2,10 +2,10 @@
 // the vocabulary mask against a token-by-token check. Ends with a timing line for allows() and fill_bitmask_view().
 #include "grammar_test_fixture.hpp"
 #include "tool_form_fixture.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -76,6 +76,24 @@ static void test_left_recursion_and_utf8() {
         CHECK(gq && full(gq, ""));
         auto gs_rep = Grammar::parse("root ::= (\"a\"{0,2000})*", err);
         CHECK(gs_rep && full(gs_rep, ""));
+    }
+    {   // equal unnamed rules are one: the second repetition adds none, and each keeps its own bounds
+        auto one = Grammar::parse("root ::= [ab]{0,50} \"c\"", err);
+        auto two = Grammar::parse("root ::= [ab]{0,50} \"c\" [ab]{0,20} (\"d\" | \"e\") (\"d\" | \"e\")", err);
+        CHECK(one && two && two->rule_count() == one->rule_count() + 1);
+        CHECK(full(two, std::string(50, 'a') + "c" + std::string(20, 'b') + "de"));
+        CHECK(!full(two, std::string(51, 'a') + "cde") && !full(two, "c" + std::string(21, 'b') + "de"));
+        auto none = Grammar::parse("root ::= (\"d\" | \"e\") (\"d\" | \"e\" x{0,0}) x (\"f\" | \"g\")\nx ::= \"x\"", err);
+        CHECK(none && full(none, "dexf") && !full(none, "dedf"));
+    }
+    {   // repetitions that add no rule, or are dropped, still count against the size limit
+        std::string many = "root ::= ";
+        for (int i = 0; i < 3000; ++i) many += "[a]{0,2000}";
+        for (const std::string& text : {many, "root ::= \"" + std::string(100000, 'a') + "\"{2000}{0,0}"}) {
+            err.clear();
+            CHECK(!Grammar::parse(text, err));
+            CHECK(err.find("size limit") != std::string::npos);
+        }
     }
     // Chained bounded repetitions that exceed kMaxRepetition must still be rejected
     for (const char* bad_rep : {

@@ -33,10 +33,18 @@ int stand_in(const std::string& mode) {
         for (std::string line; std::getline(std::cin, line);) {
             if (line == "QUIT") break;
             if (line.rfind("BGEN 0 ", 0) != 0) return 1;
-            std::printf("T 7\nDONE 1 3 2.0 1.0 length 0 0 0 4 5 0 0 0.0 3 1 1\n");
-            // A missed CRLF terminator must fail the test instead of waiting for a BDONE that never comes.
-            if (++run == 3) std::printf("BADM 0 0\r\nERR read past BADM\n");
-            else std::printf("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2%s\n", run == 1 ? " 27 30 4" : "");
+            std::printf("PP 2 3 0.5 2000\n");
+            if (run == 0) {
+                std::printf("DONE 0 3 2.0 0.0 length 0 0 1 0 0 0 0 0.0 2 0 0 1.5\nBADM 0 2\n"
+                            "BT 0 7\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2 27 30 4 0 0.75\n");
+            } else {
+                std::printf("T 7\n");
+                if (run == 2) std::printf("DONE 1 3 2.0 1.0 length 0 0 0 4 5 0 0 0.0 3 1 1\n");
+                // A missed CRLF terminator must fail the test instead of waiting for a BDONE that never comes.
+                if (run == 2) std::printf("BADM 0 0\r\nERR read past BADM\n");
+                else std::printf("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2\n");
+            }
+            ++run;
             std::fflush(stdout);
         }
         return 0;
@@ -89,6 +97,16 @@ int main(int argc, char** argv) {
         check(basalt::program::plan_takes_kv(answer, "int8") && basalt::program::plan_takes_kv(answer, "fp16"), "a plan's kv list takes its formats");
         check(!basalt::program::plan_takes_kv(answer, "k8v5") && !basalt::program::plan_takes_kv("{\"arch\":\"x\"}", "int8"),
               "a format outside the list, and a plan without one, are not taken");
+        const auto community = [](const char* named, const char* experimental) {
+            return basalt::program::plan_community_kv(std::string("{\"arch\":\"x\",\"community_kv\":\"") + named +
+                                                      "\",\"kv\":{\"supported\":[\"fp16\",\"fp8\",\"int8\"],\"default\":\"fp16\",\"experimental\":[" +
+                                                      experimental + "]},\"spec\":0}");
+        };
+        check(community("", "") == "int8" && community("", "\"k8v5\"") == "int8", "a community run takes int8 where the model offers it");
+        check(community("", "\"int8\",\"nvfp4\"").empty(), "an experimental int8 leaves the model's default");
+        check(community("int8", "\"int8\"") == "int8" && community("fp8", "\"int8\"") == "fp8", "the registry's format is taken over an experimental int8");
+        check(community("k8v4", "\"int8\"").empty() && basalt::program::plan_community_kv("{\"arch\":\"x\"}").empty(),
+              "a format the model does not take, and a plan without a list, pass none");
     }
 
     {
@@ -101,6 +119,12 @@ int main(int argc, char** argv) {
         check(parse_depth("9007199254740991k", n) && n == 9223372036854774784LL, "largest whole k depth");
         for (const char* s : {"9223372036854775808", "9007199254740992k", "0.0001K", "infk", "nank", "16x"})
             check(!parse_depth(s, n), "invalid depth", s);
+    }
+    {
+        std::vector<std::string> args = {"--kv", "fp16", "--adapter", "a.gguf"};
+        basalt::program::merge_args(args, {"--kv", "int8", "--adapter", "b.gguf,name=b", "--adapter", "c.gguf,name=c"});
+        check(args == std::vector<std::string>{"--kv", "int8", "--adapter", "a.gguf", "--adapter", "b.gguf,name=b", "--adapter", "c.gguf,name=c"},
+              "a flag takes its new value, every adapter is kept");
     }
     const std::string self = std::filesystem::absolute(argv[0]).string();
     const std::string dir = std::filesystem::temp_directory_path().string();
@@ -180,9 +204,11 @@ int main(int argc, char** argv) {
         if (up) {
             check(e.request("", 8, {1, 2, 3}, d) && d.hits == 27 && d.lookups == 30,
                   "BDONE gives the slot's expert counts", d.err);
-            check(e.request("", 8, {1, 2, 3}, d) && d.hits == 0 && d.lookups == 0,
+            check(d.prompt_ms == 2.75 && d.decode_ms == 20.0 && d.reused == 1 && d.read_n == 2,
+                  "DONE replaces partial PP and BDONE adds the deferred read once");
+            check(e.request("", 8, {1, 2, 3}, d) && d.hits == 0 && d.lookups == 0 && d.prompt_ms == 0.5,
                   "a short BDONE carries no expert counts", d.err);
-            check(e.request("", 1, {1, 2, 3}, d) && d.hits == 4 && d.lookups == 5,
+            check(e.request("", 1, {1, 2, 3}, d) && d.hits == 4 && d.lookups == 5 && d.prompt_ms == 2.0,
                   "CRLF admission end keeps DONE's expert counts", d.err);
         }
         e.stop();

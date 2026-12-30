@@ -623,12 +623,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     bp[r] = bs + warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group;
                     v = (unsigned) scales[0] | ((unsigned) scales[32] << 8) | ((unsigned) scales[64] << 16) |
                         ((unsigned) scales[96] << 24);
-                    v &= ~__vcmpeq4(v, 0xffffffffu);
                 } else if constexpr (CM) {   // the row's four scales, then its four blocks' 16 bytes of pairs
                     const uint8_t* p = bs + sr * kB4CmRowStride;
                     bp[r] = p + 4;
                     v = *reinterpret_cast<const uint32_t*>(p);
-                    v &= ~__vcmpeq4(v, 0xffffffffu);
                 } else if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51 (padded to 16B stride kB4RowStride)
                     const uint8_t* p = bs + sr * kB4RowStride + pad;
                     bp[r] = p;
@@ -714,7 +712,13 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                             d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
                         } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                            // Ada's FP8 MMA truncates low product bits even with FP32 output.
+                            // Widen exactly, then apply the same per-block scales.
+#if __CUDA_ARCH__ < 900
+                            kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
+#else
                             kernels::mma_e4m3(d, af[mt], b0, b1);
+#endif
 #endif
                         }
                         acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);
