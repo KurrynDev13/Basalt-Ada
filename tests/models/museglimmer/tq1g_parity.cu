@@ -6,6 +6,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -664,6 +665,93 @@ void to_i8_shared_case(int rows, int K, std::mt19937& g) {
     cudaFree(dy);
 }
 
+// The prompt path's TQ1_G product through prefill::mmq: random blocks against the double product of the host
+// dequantizer and the FP32 rows.  MMQ rounds the activation to int8 per 32 values, so the check is a relative RMS bound
+// (2e-2) and a worst-row bound (0.1), not equality.
+void mmq_case(int rows, int K, int T, std::mt19937& g) {
+    namespace mmq = basalt::prefill::mmq;
+    const int nb = K / 256;
+    std::vector<uint8_t> w((size_t) rows * nb * 58);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& v : w) v = (uint8_t) byte(g);
+    for (size_t b = 0; b < (size_t) rows * nb; ++b) {
+        w[b * 58 + 56] = (uint8_t) (120 + (g() % 16));
+        w[b * 58 + 57] = (uint8_t) (120 + (g() % 16));
+    }
+    std::vector<float> x((size_t) T * K);
+    std::normal_distribution<float> n;
+    for (auto& v : x) v = n(g);
+    uint8_t *dw = nullptr, *dxq = nullptr;
+    float *dx = nullptr, *dy = nullptr;
+    int32_t *dids = nullptr, *dbounds = nullptr;
+    const size_t qbytes = mmq::q8_bytes(T, K);
+    cudaMalloc(&dw, w.size());
+    cudaMalloc(&dx, x.size() * 4);
+    cudaMalloc(&dxq, qbytes);
+    cudaMalloc(&dids, (size_t) T * 4);
+    cudaMalloc(&dbounds, 2 * 4);
+    cudaMalloc(&dy, (size_t) T * rows * 4);
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    const int32_t bounds[2] = {0, T};
+    cudaMemcpy(dbounds, bounds, sizeof(bounds), cudaMemcpyHostToDevice);
+    mmq::iota(dids, T, nullptr);
+    mmq::quantize(dx, nullptr, dxq, 144, K, K, T, nullptr);
+    mmq::Product pr;
+    pr.w = dw;
+    pr.type = 144;
+    pr.w_rows = rows;
+    pr.w_cols = K;
+    pr.expert_bytes = mmq::matrix_bytes(144, rows, K);
+    pr.n = 1;
+    pr.xq = dxq;
+    pr.bounds = dbounds;
+    pr.ids = dids;
+    pr.total_rows = T;
+    pr.max_rows = T;
+    pr.dst = dy;
+    pr.ld_dst = rows;
+    mmq::Context ctx;
+    ctx.run(pr, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        check(false, "the TQ1_G MMQ product launches");
+        cudaGetLastError();
+        return;
+    }
+    std::vector<float> y((size_t) T * rows);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    std::vector<float> wf((size_t) K);
+    double num = 0.0, den = 0.0, worst = 0.0;
+    bool finite = true;
+    std::vector<double> rn((size_t) rows, 0.0), rd((size_t) rows, 0.0);
+    for (int o = 0; o < rows; ++o) {
+        for (int b = 0; b < nb; ++b)
+            basalt::dequantize_tq1_g(w.data() + ((size_t) o * nb + b) * 58, wf.data() + (size_t) b * 256);
+        for (int t = 0; t < T; ++t) {
+            double ref = 0.0;
+            for (int k = 0; k < K; ++k) ref += (double) wf[(size_t) k] * (double) x[(size_t) t * K + k];
+            const double v = (double) y[(size_t) t * rows + o];
+            if (!std::isfinite(v)) finite = false;
+            const double d = v - ref;
+            num += d * d;
+            den += ref * ref;
+            rn[(size_t) o] += d * d;
+            rd[(size_t) o] += ref * ref;
+        }
+    }
+    for (int o = 0; o < rows; ++o) worst = std::max(worst, std::sqrt(rn[(size_t) o] / std::max(rd[(size_t) o], 1e-30)));
+    const double rel_rms = std::sqrt(num / den);
+    std::printf("       mmq TQ1_G %d rows x %d, %d tokens: rel RMS %.3e, worst row %.3e, finite %s\n", rows, K, T, rel_rms,
+                worst, finite ? "yes" : "NO");
+    check(finite && rel_rms < 2e-2 && worst < 0.1, "the TQ1_G MMQ product against the host dequantizer");
+    cudaFree(dw);
+    cudaFree(dx);
+    cudaFree(dxq);
+    cudaFree(dids);
+    cudaFree(dbounds);
+    cudaFree(dy);
+}
+
 }  // namespace
 
 int main() {
@@ -705,6 +793,10 @@ int main() {
     old_vs_split_case(g);
     row_scale_case(6656, g);
     row_scale_case(19968, g);
+    mmq_case(64, 256, 8, g);     // a single block a row: the fallback tiles (64 rows)
+    mmq_case(128, 2048, 8, g);
+    mmq_case(256, 6656, 8, g);
+    mmq_case(4096, 6656, 8, g);   // the query projection's geometry
     std::printf("tq1g_parity: %s\n", fails ? "FAILED" : "OK");
     return fails ? 1 : 0;
 }

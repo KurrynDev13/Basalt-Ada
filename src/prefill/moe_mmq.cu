@@ -189,6 +189,7 @@ void with_type(ggml_type t, F&& f) {
         case GGML_TYPE_Q5_K: f(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{}); break;
         case GGML_TYPE_Q6_K: f(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}); break;
         case GGML_TYPE_NVFP4: f(std::integral_constant<ggml_type, GGML_TYPE_NVFP4>{}); break;
+        case GGML_TYPE_TQ1_G: f(std::integral_constant<ggml_type, GGML_TYPE_TQ1_G>{}); break;
         default:
             basalt::log::error("basalt", "prefill mmq: type %d is not covered", (int) t);
             std::exit(1);
@@ -213,6 +214,7 @@ bool supported(int t) {
         case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K:   // the UD packs' 2- and 3-bit K-quant layers
         case GGML_TYPE_Q6_K:   // the UD-Q5_K_XL and UD-Q6_K_XL gate/up
         case GGML_TYPE_NVFP4:  // the products leave out the per-expert tail scales (see swiglu)
+        case GGML_TYPE_TQ1_G:  // the Loyal Puli ternary experts, int8 codes on the Q8_0 layout
             return true;
         default:
             return false;

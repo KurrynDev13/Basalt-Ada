@@ -293,7 +293,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
         const uint64_t rb = ty == 2 ? bk::native_mmvq_weight_bytes(ty, (int) K, 1) : bk::iq_row_bytes(ty, K);
         if (!ok || K <= 0 || K % 256 || rows <= 0 || !rb || t->bytes != rb * rows || t->shape.size() != 2 ||
             t->shape[0] != (uint64_t) K || t->shape[1] != (uint64_t) rows ||
-            (!draft && !embed && name != "output" && ty != kTypeBF16 && ty != kTypeTq1G && !prefill::mmq::fits(ty, rows))) {
+            (!draft && !embed && name != "output" && ty != kTypeBF16 && !prefill::mmq::fits(ty, rows))) {
             err = "missing, invalid or unsupported GGUF matrix " + name;
             return false;
         }

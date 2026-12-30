@@ -9,6 +9,7 @@
 #include "mmq.cuh"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "../../kernels/cuda/tq1g_block.cuh"
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_0(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
@@ -1105,5 +1106,62 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const block_q6_K * bxi = (const block_q6_K *) x + kbx0 + i*stride;
 
         x_df[i*sram_stride + threadIdx.x % 16] = __half2float(bxi->d) * bxi->scales[threadIdx.x % 16];
+    }
+}
+
+// TQ1_G (Basalt, ggml type 144): 256 values in 58 bytes: 256 trits packed base-3 five to a byte, one 2-bit gain index
+// per 16 values and one 8-bit log scale per 128 values.  The gains {0.62, 0.86, 1.12, 1.48} are the integers
+// {31, 43, 56, 74} / 50 (the float quotient is the gain bit for bit), so a weight is its int8 code trit * g_int8 times
+// scale / 50: the codes go into x_qs in value order and one float per 32 values into x_df, the D4 layout
+// ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma reads.  The code is the trit times its chunk's integer gain, exact; scale/50 is
+// within one ulp of the block's gain * scale (the gain is folded in twice there), the only arithmetic difference from
+// the block's own product.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_tq1_g(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+
+    static_assert(MMQ_ITER_K == QK_TQ1_G && warp_size == 32, "one block per tile row, one warp per row");
+
+    constexpr int threads_per_row = 16;                    // one thread a 16-value chunk
+    constexpr int nrows           = warp_size / threads_per_row;
+    const int c = threadIdx.x % threads_per_row;           // the chunk (weights 16c .. 16c+15)
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_tq1_g * bxi = (const block_tq1_g *) x + kbx0 + i*stride;
+
+        int w[4];
+        basalt::kernels::tq1_g_chunk(bxi, c, w);
+
+        const int g = (bxi->g[c >> 2] >> (2 * (c & 3))) & 3;
+        const int gi = g == 0 ? 31 : g == 1 ? 43 : g == 2 ? 56 : 74;
+        const unsigned gi4 = (unsigned) gi * 0x01010101u;
+
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            // trit * gi in every byte: the trit word's bytes are 0xFF, 0x00, 0x01 (trit -1, 0, +1); (x ^ 0x80) - 0x7F is
+            // the base-3 digit 0, 1, 2 in every byte (no borrow, every byte is >= 0x7F), and digit * gi - gi is the signed
+            // code (2 * 74 < 256, the 16-bit lane multiply stays in its byte)
+            const unsigned d = ((unsigned) w[j] ^ 0x80808080u) - 0x7F7F7F7Fu;
+            const unsigned lo = ((d & 0x00FF00FFu) * (unsigned) gi) & 0x00FF00FFu;
+            const unsigned hi = (((d >> 8) & 0x00FF00FFu) * (unsigned) gi) & 0x00FF00FFu;
+            x_qs[i*sram_stride + 4*c + j] = (int) __vsub4(__byte_perm(lo, hi, 0x6240), gi4);
+        }
+
+        if ((c & 1) == 0) {   // the group's 32 values (chunks 2g, 2g + 1) share one log-scale byte
+            x_df[i*sram_stride + (c >> 1)] = basalt::kernels::tq1_g_scale(bxi->s[c >> 3]) * (1.0f / 50.0f);
+        }
     }
 }

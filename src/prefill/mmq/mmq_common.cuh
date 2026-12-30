@@ -213,6 +213,8 @@ MMQ_TYPE_TRAITS(GGML_TYPE_IQ4_NL, QK4_NL, QR4_NL, QI4_NL, block_iq4_nl);
 MMQ_TYPE_TRAITS(GGML_TYPE_MXFP4, QK_MXFP4, QR_MXFP4, QI_MXFP4, block_mxfp4);
 MMQ_TYPE_TRAITS(GGML_TYPE_IQ4_XS, QK_K, QR4_XS, QI4_XS, block_iq4_xs);
 MMQ_TYPE_TRAITS(GGML_TYPE_NVFP4, QK_NVFP4, QR_NVFP4, QI_NVFP4, block_nvfp4);
+// TQ1_G: only qk is read (the tile's K step); qr / qi are the int8-code tile's: four codes a 32-bit word.
+MMQ_TYPE_TRAITS(GGML_TYPE_TQ1_G, QK_TQ1_G, 1, 8, block_tq1_g);
 
 #undef MMQ_TYPE_TRAITS
 
