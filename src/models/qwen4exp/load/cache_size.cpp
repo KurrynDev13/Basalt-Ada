@@ -166,6 +166,7 @@ int cache_size(Context& context) {
         if (basalt::core::gpu_mem_info_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
             return fatal_start_error("cannot read free VRAM for the expert cache");
         size_t free_b = avail_b + (size_t) reserve_b;
+        const uint64_t paged_b = basalt::core::gpu_mem_full_loss((size_t) reserve_b);   // of it, gone once the card is full
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
@@ -215,6 +216,7 @@ int cache_size(Context& context) {
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
         la.solo_rows = cli::solo_graph_rows(o, *context.df_on);
+        la.slots = o.batch;
         la.gdn_fold = basalt::core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == basalt::program::GpuMode::One, slot_windows,
                                                         *context.mtp_on && !*context.df_on && !*context.dm_on, o.vision, o.spec);
         // the deferred checkpoint copy's spare device buffer: one running state of the first card's layers, its head
@@ -236,7 +238,7 @@ int cache_size(Context& context) {
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
                                           (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes,
-                                          room_after_rows(o, kv_unbacked, slot_windows, expert_total_bytes, bare.checkpoint));
+                                          room_after_rows(o, kv_unbacked, slot_windows, expert_total_bytes, bare.checkpoint, paged_b));
         o.window_rows = rows;
         // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
         // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)

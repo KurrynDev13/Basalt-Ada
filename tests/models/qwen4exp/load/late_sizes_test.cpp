@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/load/late_sizes_test.cpp - the sizes the start allocates after its expert cache, and the cache's
 // segments, computed from the geometry and the flags alone (late_bytes.hpp, ExpertCache::segments,
 // conversation_checkpoint_bytes): each equals what the allocator it stands for lays out (host only, no pack file).
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
@@ -185,15 +186,21 @@ int main() {
     la.gdn_fold = false;
 
     // ---- the solo windows' graphs: one a width, so windows past one glue tile add theirs to the room their rows take
-    const auto graphs = [&](int solo_rows, int rows) {
+    const auto graphs = [&](int solo_rows, int rows, int slots = 1) {
         la.solo_rows = solo_rows;
+        la.slots = slots;
         return generate::late_bytes(la, rows, 0, false).solo_graphs;
     };
-    constexpr uint64_t set = models::qwen4exp::serve::kSoloGraphBytes, wide = models::qwen4exp::serve::kWideGraphBytes;
-    check(graphs(8, 8) == 2 * set && graphs(8, 32) == 2 * set, "windows of one tile, beside a batch window of any rows");
-    check(graphs(32, 32) == 2 * (set + 24 * wide) && graphs(32, 16) == 2 * (set + 8 * wide), "the wider widths, as far as the rows go");
+    namespace serve = models::qwen4exp::serve;
+    constexpr uint64_t set = serve::kSoloGraphBytes, wide = serve::kWideGraphBytes, past = serve::kWideSetBytes;
+    check(serve::solo_graph_bytes(8) == set && serve::solo_graph_bytes(9) == set + past + wide, "a set of wider windows takes more once");
+    for (const int slots : {1, 4})
+        check(graphs(8, 8, slots) == 2 * set && graphs(8, 32, slots) == 2 * set, "windows of one tile, beside a batch window of any rows");
+    check(graphs(32, 32) == 2 * set + past + 24 * wide && graphs(32, 16) == 2 * set + past + 8 * wide,
+          "one slot: its own wider widths, as far as the rows go; the home session's stay within a tile");
+    check(graphs(32, 32, 4) == 2 * (set + past + 24 * wide), "several slots: the home session's wider widths too");
     la.slot0_is_solo = false;
-    check(graphs(32, 32) == set + 24 * wide, "one session, one set");
+    check(graphs(32, 32) == set + past + 24 * wide, "one session, one set");
     bool room = true;
     for (int rows : {8, 16, 24, 32})
         room = room && generate::late_bytes(la, rows, 0, false).held() == generate::late_bytes(la, 0, 0, false).held() + generate::window_room(la, rows);
@@ -206,10 +213,13 @@ int main() {
         o.resident_cpu_experts = o.resident_pin = true;
         const uint64_t running = sized.checkpoint, limit = (uint64_t) o.checkpoint_pool_mib << 20;
         const uint64_t pool = generate::checkpoint_topup(0, running, limit, o.prompt_cache, o.batch) + running;
-        const uint64_t later = kv + models::qwen4exp::serve::kGraphHeadroom + core::pin_mapping_bytes(experts + pool);
-        const auto taken = [&] { return (uint64_t) generate::room_after_rows(o, kv, true, experts, running); };
-        check(o.prompt_cache > 0 && taken() == later, "the K/V, the room its grows leave free and the locked memory's mapping");
-        check((uint64_t) generate::room_after_rows(o, 0, true, experts, running) == core::pin_mapping_bytes(experts + pool),
+        const uint64_t paged = 512 * MiB, past = models::qwen4exp::serve::kHomeSetPast;
+        const uint64_t later = kv + models::qwen4exp::serve::kGraphHeadroom + core::pin_mapping_bytes(experts + pool) + paged + past;
+        const auto taken = [&] { return (uint64_t) generate::room_after_rows(o, kv, true, experts, running, paged); };
+        check(o.prompt_cache > 0 && taken() == later,
+              "the K/V, the room its grows leave free, the locked memory's mapping and the graphs past their charge");
+        check((uint64_t) generate::room_after_rows(o, 0, true, experts, running, paged) ==
+                  core::pin_mapping_bytes(experts + pool) + paged + past,
               "a K/V backed at the start grows no more");
         // the pool as the start locks it: the solo chain's blocks, then the slots' top-up at the start's own size
         const uint64_t head = core::kRunningHeadBytes, chain = generate::checkpoint_blocks(running - head, {running - head}, limit, o.prompt_cache, 0).pinned;
@@ -224,7 +234,7 @@ int main() {
         check(kept && seen[8] && seen[16] && seen[24] && seen[32], "every width is taken only with room for all of it");
         o.resident_pin = false;
         o.prompt_cache = 0;
-        check(taken() == kv + models::qwen4exp::serve::kGraphHeadroom, "no locked memory, no mapping");
+        check(taken() == kv + models::qwen4exp::serve::kGraphHeadroom + paged + past, "no locked memory, no mapping");
         o.spec_given = true;
         check(taken() == 0, "a given width asks for the room at the start alone");
     }

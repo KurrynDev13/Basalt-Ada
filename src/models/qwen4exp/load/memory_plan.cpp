@@ -6,6 +6,7 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -735,6 +736,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.prompt_reads = r.prefill_chunk > 0;
     la.window_slots = slot_windows ? sessions : 0;
     la.solo_rows = cli::solo_graph_rows(r, k.dflash2);
+    la.slots = o.batch;
     // the start's DMTP drafter (engine_run's pick) runs the MTP beside its block: no fold
     const bool whole_stack = o.gpus.mode == program::GpuMode::One || o.gpus.mode == program::GpuMode::Peer;
     const bool dmtp_on = !k.srcs.dmtp.empty() && o.gpus.mode != program::GpuMode::Split &&
@@ -748,10 +750,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_room(la, rows); };
     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
+    const uint64_t paged = platform::gpu_memory_pages() ? core::paged_full_loss(c.free, c.free, c.total, c.reserve) : 0;
     const int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
                                                 (int64_t) experts_bytes, window_b, 0,
                                                 generate::room_after_rows(r, (c.kv_full - c.kv) * (uint64_t) sessions, slot_windows,
-                                                                          experts_bytes, bare.checkpoint));
+                                                                          experts_bytes, bare.checkpoint, paged));
     const int explicit_rows =
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
     const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;

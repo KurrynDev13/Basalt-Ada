@@ -530,8 +530,11 @@ int sessions(Context& context) {
                 if (k == 0) {
                     extra += context.cuda0_post_sessions_bytes + (uint64_t) n_vocab0 * sizeof(float);
                     if (o.serve) {
-                        if (stages.empty())
-                            extra += serve::solo_graph_bytes(cli::solo_graph_rows(o, !o.dflash2.empty())) * (slot0_is_solo ? 2ull : 1ull);
+                        if (stages.empty()) {
+                            const int lone = cli::solo_graph_rows(o, !o.dflash2.empty());
+                            extra += serve::solo_graph_bytes(lone);
+                            if (slot0_is_solo) extra += serve::solo_graph_bytes(serve::home_graph_rows(o.batch, lone));
+                        }
                         if (!o.mtp.empty() && o.spec >= 2) extra += serve::kDraftGraphBytes;
                         if (o.prompt_cache > 0)
                             extra += basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes;
@@ -741,6 +744,7 @@ int sessions(Context& context) {
         if (basalt::core::gpu_mem_info_after_reserve((size_t) std::max(o.vram_reserve_mib, 0) << 20, &avail, &all) == cudaSuccess &&
             avail < *context.expert_total_bytes) {
             o.spec = basalt::kernels::kGlueMaxT;
+            basalt::log::info("basalt generate", "batch windows: %d rows (some experts are out of VRAM)", o.spec);
             o.mtp_max_t = std::min(o.mtp_max_t, o.spec);
         }
     }

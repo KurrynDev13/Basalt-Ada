@@ -20,7 +20,9 @@ namespace {
 constexpr int64_t kGraphBytesPerCount = 22ll << 20;
 
 uint64_t solo_graphs(const LateAsk& a, int rows) {
-    return a.serve && a.one_card ? serve::solo_graph_bytes(std::min(rows, a.solo_rows)) * (a.slot0_is_solo ? 2 : 1) : 0;
+    if (!a.serve || !a.one_card) return 0;
+    return serve::solo_graph_bytes(std::min(rows, a.solo_rows)) +
+           (a.slot0_is_solo ? serve::solo_graph_bytes(std::min(rows, serve::home_graph_rows(a.slots, a.solo_rows))) : 0);
 }
 }  // namespace
 
@@ -32,14 +34,15 @@ uint64_t window_bytes(const LateAsk& a, int rows) {
 
 uint64_t window_room(const LateAsk& a, int rows) { return window_bytes(a, rows) + solo_graphs(a, rows) - solo_graphs(a, 0); }
 
-int64_t room_after_rows(const Options& o, uint64_t kv_unbacked, bool batch_kernels, uint64_t expert_bytes, uint64_t checkpoint) {
+int64_t room_after_rows(const Options& o, uint64_t kv_unbacked, bool batch_kernels, uint64_t expert_bytes, uint64_t checkpoint,
+                        uint64_t paged) {
     if (o.spec_given) return 0;
     const uint64_t grow = kv_unbacked > 0 ? kv_unbacked + serve::pool_graph_headroom(true, batch_kernels) : 0;
     const uint64_t copy = o.resident_cpu_experts && o.resident_pin ? expert_bytes : 0;
     // the start locks the pool in two parts, which may hold one checkpoint more than its count (checkpoint_topup)
     const uint64_t limit = (uint64_t) o.checkpoint_pool_mib << 20;
     const uint64_t pool = o.prompt_cache > 0 ? checkpoint_topup(0, checkpoint, limit, o.prompt_cache, o.batch) + checkpoint : 0;
-    return (int64_t) (grow + basalt::core::pin_mapping_bytes(copy + pool));
+    return (int64_t) (grow + basalt::core::pin_mapping_bytes(copy + pool) + paged + serve::kHomeSetPast);
 }
 
 uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows) {

@@ -25,6 +25,7 @@ struct LateAsk {
     bool prompt_reads = false;   ///< the prompt path reads in chunks (--prefill-chunk > 0)
     int window_slots = 0;        ///< the slots whose sessions run the batch windows (init_slots); 0: none
     int solo_rows = 0;           ///< a lone sequence's widest window (cli::solo_graph_rows): one graph a width
+    int slots = 0;               ///< the slots (Options::batch): with one, the home session's graphs stay within one glue tile
     bool gdn_fold = false;       ///< the batch windows fold the GDN commit (Verifier::fold_rule)
     int64_t checkpoint_layers = 0;   ///< the first card's layers with a prompt cache (its spare running state); 0: none
     uint64_t draft_bind = 0;     ///< the drafter's bind (MtpDrafter, Dflash2Drafter, DmtpDrafter::bind_bytes)
@@ -41,9 +42,12 @@ uint64_t window_room(const LateAsk& a, int rows);
 
 /// What the card still takes from the experts once the window's rows are chosen, for rows nobody asked for (0 for a given
 /// --spec, which asks for the room at the start alone): the K/V up to the end of the context (`kv_unbacked`), the graph room
-/// a grow leaves free beside the reserve (`batch_kernels`: the slots' windows run on them), and the mapping of the most host
-/// memory the start may lock, the RAM copy of the experts (`expert_bytes` whole) and the checkpoint pool (`checkpoint` each).
-int64_t room_after_rows(const Options& o, uint64_t kv_unbacked, bool batch_kernels, uint64_t expert_bytes, uint64_t checkpoint);
+/// a grow leaves free beside the reserve (`batch_kernels`: the slots' windows run on them), the mapping of the most host
+/// memory the start may lock, the RAM copy of the experts (`expert_bytes` whole) and the checkpoint pool (`checkpoint` each),
+/// what a paging driver withholds from a full card (`paged`: core::paged_full_loss at the reserve the start keeps) and what the
+/// home session's graphs take past their charge.
+int64_t room_after_rows(const Options& o, uint64_t kv_unbacked, bool batch_kernels, uint64_t expert_bytes, uint64_t checkpoint,
+                        uint64_t paged);
 
 /// The late allocations at `rows` window rows and a batch-graph budget of `graph_budget` bytes, item by item.
 struct LateBytes {

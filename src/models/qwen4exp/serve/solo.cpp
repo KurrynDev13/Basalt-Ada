@@ -57,12 +57,12 @@ bool Engine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            const uint64_t graphs = solo_graph_bytes(ver.solo_max_t());
+            const uint64_t need = solo_graph_bytes(ver.solo_max_t(*view));
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
-            // a slot without its first set may have no windows at all: wide widths do not hold it back
-            const int64_t least = (int64_t) (sets == 0 ? kSoloGraphBytes : graphs);
-            fresh = (kv_floor > 0 || (int64_t) fb >= keep + least) && graph_room(graphs, e);
+            // a K/V without batch kernels has no other windows to run: wide widths do not hold its first set back
+            const int64_t least = (int64_t) (sets == 0 && turns ? kSoloGraphBytes : need);
+            fresh = (kv_floor > 0 || (int64_t) fb >= keep + least) && graph_room(need, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
                 e = "no room for their graphs (" + std::to_string(fb >> 20) + " MiB of VRAM free, they take " +

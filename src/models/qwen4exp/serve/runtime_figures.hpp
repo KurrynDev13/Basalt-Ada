@@ -32,12 +32,21 @@ namespace serve {
 /// The reserve (MiB) that the pipelined batch's second chain takes beyond the model's spare, on the first card.
 inline constexpr int kPipeReserveMib = 280;
 /// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's) for windows
-/// of one glue tile's rows, and what each width past them adds to it.
+/// of one glue tile's rows, what a set with wider ones takes once more, and what each width past the tile adds to it.
 inline constexpr uint64_t kSoloGraphBytes = 48ull << 20;
+inline constexpr uint64_t kWideSetBytes = 32ull << 20;
 inline constexpr uint64_t kWideGraphBytes = 9ull << 20;
 /// That set's charge when its widest window holds `rows` rows.
 constexpr uint64_t solo_graph_bytes(int rows) {
-    return kSoloGraphBytes + (uint64_t) (rows > basalt::kernels::kGlueMaxT ? rows - basalt::kernels::kGlueMaxT : 0) * kWideGraphBytes;
+    const int wide = rows - basalt::kernels::kGlueMaxT;
+    return kSoloGraphBytes + (wide > 0 ? kWideSetBytes + (uint64_t) wide * kWideGraphBytes : 0);
+}
+/// What the home session's set takes past its charge, for windows nobody asked for: they leave the experts all their room.
+inline constexpr uint64_t kHomeSetPast = 48ull << 20;
+/// The rows of the widest window the home session holds a graph for, beside slots that run up to `rows`. One slot runs every
+/// lone window on a set of its own (Engine::solo_enter), so the home session keeps one glue tile's widths.
+constexpr int home_graph_rows(int slots, int rows) {
+    return slots == 1 && rows > basalt::kernels::kGlueMaxT ? basalt::kernels::kGlueMaxT : rows;
 }
 /// The device memory the draft layer's graphs take (MtpDrafter::prewarm: each draft-head tier's, every window width).
 inline constexpr uint64_t kDraftGraphBytes = 56ull << 20;
