@@ -44,6 +44,10 @@ CASES = [
     ("qwen4exp", ["--late-edit-checkpoint"], 2, "unknown argument: --late-edit-checkpoint"),
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),
+    ("museglimmer", ["--suffix-draft", "8"], None, "suffix_draft=8"),                 # the lookup flags Muse Glimmer takes
+    ("museglimmer", ["--ngram-draft", "24"], None, "ngram_draft=24"),
+    ("mistral5", ["--suffix-draft", "8"], 2, "unknown argument: --suffix-draft"),     # the models without prompt lookup
+    ("mistral5", ["--ngram-draft", "24"], 2, "unknown argument: --ngram-draft"),
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only
     ("-", ["--conversation-cache-slots", "7x"], 2, "--conversation-cache-slots needs a nonnegative integer within range"),
     ("-", ["--ram-reserve-mib", "9999999999999"], 2, "--ram-reserve-mib needs a nonnegative integer within range"),
