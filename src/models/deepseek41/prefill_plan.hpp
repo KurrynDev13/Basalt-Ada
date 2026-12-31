@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::deepseek41::prefillp {
@@ -31,6 +32,8 @@ constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the c
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
+constexpr int kStqAhead = 128;                     // experts of the next layer an STQ read on one card copies ahead of it
+constexpr int kStqAheadFrom = 1024;                // ... in chunks of at least this many tokens
 constexpr int kStqStages = 8;                      // expert blobs staged for the STQ/EXL3 path, in flight at once
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
@@ -238,6 +241,36 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
 }
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
+
+/// Device bytes of the buffer an all-STQ/EXL3 read on one card copies the next layer's experts ahead into. It is no part
+/// of workspace_bytes: no plan counts on it, a long prompt asks the tier to lend it too, and a workspace takes it only
+/// when it fits beside the margin (prefill_ffn.cpp), so it never costs a chunk its size.
+inline uint64_t stq_ahead_bytes(const Dims& d, int chunk) {
+    return d.native_experts || d.stq_dq_bytes == 0 || chunk < kStqAheadFrom ? 0 : (uint64_t) kStqAhead * d.expert_blob_bytes;
+}
+
+/// The experts of a layer to copy ahead, at most `cap`, in the order they are copied: those the last chunk had rows for
+/// there (`rows_seen[e]`), most rows first and a tie to the lower id, then the rest in the tier's order of use
+/// (`ranked(r)`, r < n_expert). Only experts `ram_only(e)` holds are taken: one a card holds needs no copy and one on
+/// the file is read by the layer itself.
+template <class RamOnly, class Ranked>
+inline std::vector<int> stq_ahead_pick(const std::vector<uint32_t>& rows_seen, int cap, RamOnly&& ram_only, Ranked&& ranked) {
+    const int n_expert = (int) rows_seen.size();
+    std::vector<int> want;
+    std::vector<uint8_t> taken((size_t) n_expert, 0);
+    auto take = [&](int e) {
+        if ((int) want.size() >= cap || e < 0 || e >= n_expert || taken[(size_t) e]) return;
+        taken[(size_t) e] = 1;
+        if (ram_only(e)) want.push_back(e);
+    };
+    std::vector<std::pair<uint32_t, int>> seen;
+    for (int e = 0; e < n_expert; ++e)
+        if (rows_seen[(size_t) e]) seen.emplace_back(rows_seen[(size_t) e], e);
+    std::stable_sort(seen.begin(), seen.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& s : seen) take(s.second);
+    for (int r = 0; r < n_expert; ++r) take(ranked(r));
+    return want;
+}
 
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products. A pack with STQ/EXL3 layers does
 /// not run the MMQ read-ahead ring, so it takes none.

@@ -387,6 +387,11 @@ public:
 
     int capacity() const override { return cap_; }
 
+    void forget_rows() override {
+        for (int c = 0; c < nc_; ++c)
+            if (cd_[c].ffn) cd_[c].ffn->forget_rows();
+    }
+
     void detach() override {
         sync_streams();
         close_split_shares();

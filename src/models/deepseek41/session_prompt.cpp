@@ -398,7 +398,8 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     if (const int ride = ride_chunk(tokens)) c = ride;
-    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
+    // one card's long STQ read asks for its copy-ahead buffer too; a workspace takes it only when it fits
+    return prefillp::chunk_bytes(d, c, tokens) + (nc_ == 1 ? prefillp::stq_ahead_bytes(d, c) : 0) + prefillp::kMargin + (256ull << 20);
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
@@ -494,6 +495,7 @@ void Session::settle_tier() {
 // again (core::ExpertTier::forget_use; the slots keep their experts).
 void Session::forget_tier_use() {
     std::string e;
+    if (prefill_) prefill_->forget_rows();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use();
