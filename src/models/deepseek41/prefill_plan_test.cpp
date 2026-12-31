@@ -187,10 +187,18 @@ int main() {
     CHECK(engram_scratch_rows(kMinChunk) == 5 * kMinChunk);
     CHECK(engram_scratch_rows(kGridChunk) == 5120);
     CHECK(engram_scratch_rows(kMaxChunk) == kMaxChunk);
-    // a rest of at most kRideRows is spread over the full chunks; a longer one, or no full chunk, keeps the plan
-    CHECK(ride_chunk(16384 + 100) == 16484 && ride_chunk(16384 + kRideRows) == 16384 + kRideRows);
-    CHECK(ride_chunk(16384 + kRideRows + 1) == 0 && ride_chunk(16384) == 0 && ride_chunk(9000) == 0);
-    CHECK(ride_chunk(3 * 16384 + 100) == 16384 + 34);
+    // over kMaxChunk: the fewest chunks of at most kLongChunk, spread evenly
+    CHECK(ride_chunk(16384) == 0 && ride_chunk(9000) == 0 && ride_chunk(16385) == 16385);
+    CHECK(ride_chunk(kLongChunk) == kLongChunk && ride_chunk(kLongChunk + 1) == kLongChunk / 2 + 1);
+    CHECK(ride_chunk(61665) == 30833 && ride_chunk(4 * kLongChunk) == kLongChunk);
+    {
+        const uint64_t all = ~0ull, two = chunk_bytes(d, 30833, 61665) + kLongMargin;
+        CHECK(long_chunk(d, 32768, 1 << 30, all, 0) == 32768 && long_chunk(d, 16384, 1 << 30, all, 0) == kMaxChunk);
+        CHECK(long_chunk(d, 61665, 1 << 30, two, kLongMargin) == 30833);
+        CHECK(long_chunk(d, 61665, 1 << 30, two - 1, kLongMargin) == 20555);
+        CHECK(long_chunk(d, 61665, 30833, all, 0) == 20555 && long_chunk(d, 61665, 20555, all, 0) == kMaxChunk);
+        CHECK(long_chunk(d, 61665, 1 << 30, 0, kLongMargin) == kMaxChunk);
+    }
     CHECK(engram_stripe(kMinChunk) == kMinChunk);
     CHECK(engram_stripe(kHomeChunk) == 1024);
     CHECK(engram_stripe(kMaxChunk) == 3072);

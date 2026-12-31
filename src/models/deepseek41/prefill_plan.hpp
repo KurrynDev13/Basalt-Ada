@@ -21,11 +21,13 @@ constexpr int engram_stripe(int cap) {
 constexpr int engram_scratch_rows(int cap) { return std::max(cap, 5 * engram_stripe(cap)); }
 
 constexpr int kMaxChunk = 16384;
-constexpr int kRideRows = 4096;   // the longest rest a long read's full chunks take with them (ride_chunk)
+constexpr int kLongChunk = 32768;   // the longest chunk of a long read, where the free memory carries it (ride_chunk)
+constexpr int kRideRows = kLongChunk - kMaxChunk;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
+constexpr uint64_t kLongMargin = 896ull << 20;      // ... and after a chunk over kMaxChunk's, which the free memory chooses (long_chunk)
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
@@ -203,11 +205,12 @@ inline uint64_t per_token_bytes(const Dims& d) {
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
-/// The chunk that reads `tokens` in as many chunks as it has full ones of kMaxChunk, the rest spread over them; 0 when
-/// there is no full chunk, no rest, or the rest is over kRideRows (then the usual plan stands).
+/// The chunk that reads `tokens` over kMaxChunk in the fewest chunks of at most kLongChunk, spread evenly; 0 when one
+/// kMaxChunk holds the prompt (then the usual plan stands).  Each expert is copied and decoded once a chunk.
 inline int ride_chunk(int tokens) {
-    const int k = tokens / kMaxChunk, r = tokens % kMaxChunk;
-    return k >= 1 && r > 0 && r <= kRideRows ? kMaxChunk + (r + k - 1) / k : 0;
+    if (tokens <= kMaxChunk) return 0;
+    const int k = (tokens + kLongChunk - 1) / kLongChunk;
+    return (tokens + k - 1) / k;
 }
 
 /// (token, slot) rows one expert launch of a chunk handles.
@@ -254,6 +257,16 @@ struct Fit {
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+}
+
+/// The longest chunk over kMaxChunk and under `below` that a read of `tokens` spreads evenly over and whose chunk_bytes and
+/// `margin` fit in `free_bytes`; kMaxChunk when none does.
+inline int long_chunk(const Dims& d, int tokens, int below, uint64_t free_bytes, uint64_t margin) {
+    for (int k = (tokens + kLongChunk - 1) / kLongChunk; k * (int64_t) kMaxChunk < tokens; ++k) {
+        const int size = (tokens + k - 1) / k;
+        if (size < below && chunk_bytes(d, size, tokens) + margin <= free_bytes) return size;
+    }
+    return kMaxChunk;
 }
 
 /// The KV pool's budget on a card: `free_bytes` less `keep` and one prompt chunk's workspaces. The chunk is the grid's, or

@@ -90,7 +90,7 @@ slots beside them adapt. The engine logs which at the start; no flag.
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file
   reads (only when experts may stay in the file, at most 240 experts), the staging of a short read, a peer card's prompt
-  rows, and a chunk's Engram reads (for 16,384 tokens at start; the first longer chunk of a long read grows them once). A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
+  rows, and a chunk's Engram reads (for 16,384 tokens at start; on one card the first longer chunk of a long read grows them once, to at most 32,768). A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest — the
   plan still charges the vision room, because a request's pictures can open the encoder, while `--vision off` takes it back (see
   **VRAM** below). The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
@@ -150,9 +150,9 @@ modes it runs.
 
 ## Long prompts
 
-- Chunks are 16,384 tokens, halved down to 256 to fit memory. A rest of at most 4,096 tokens after the full chunks is
-  spread over them (a call of 16,484 tokens reads as one chunk) when the larger workspace fits. Not for a call of at most 16,384
-  tokens, on a split run or beside a second card's experts.
+- Chunks are 16,384 tokens, halved down to 256 to fit memory. A call of more than 16,384 tokens reads in the fewest chunks
+  of at most 32,768 whose workspace fits, spread evenly (61,665 tokens read as two, or three where two do not fit): each expert is copied and
+  decoded once a chunk. A long chunk leaves 896 MiB of card memory free, or `--vram-reserve-mib` when larger. Not on a split run or beside a second card's experts.
 - A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
   order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and

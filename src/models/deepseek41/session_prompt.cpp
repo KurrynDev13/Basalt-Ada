@@ -38,10 +38,15 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
+            // a workspace that an earlier, shorter call opened is planned again for a long one
+            if (prefill_ && opened_short_ && ride_chunk(plan_tokens)) {
+                prefill_->cancel_ahead();
+                close_prompt_path(/*reset_prompt=*/false);
+            }
             const bool kept = open_prompt_path(plan_tokens);
-            if (!kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            if (!prefill_ && !kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
-            if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
+            if (!ensure_positions(r.pos + (ride_chunk(plan_tokens) ? std::max(r.total_tokens, r.n_tokens) : r.n_tokens), err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -257,6 +262,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
+    call_tokens_ = n_rows;
     open_prompt_path(n_rows);
     if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
     if (!prefill_ && !make_prefill_fit(n_rows, err)) {
@@ -349,24 +355,39 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    // the rest of a long read rides with its full chunks when one workspace that much larger fits
-    if (const int ride = ride_chunk(tokens);
-        ride && fit.chunk == prefillp::kMaxChunk && prefillp::chunk_bytes(d, ride, tokens) + margin <= free_b &&
-        m_.prompt_host().reserve_engram(prefillp::kMaxChunk + prefillp::kRideRows))
-        fit.chunk = ride;
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = cap > prefillp::kMaxChunk ? prefillp::kMaxChunk : cap / 2) {
+    const uint64_t long_margin = std::max(prefillp::kLongMargin, floor_b);
+    // a call over kMaxChunk reads in the longest chunks that fit: a card too full for the longest still copies each
+    // expert less often with more, shorter ones
+    const int ride = ride_chunk(tokens), span = std::min(tokens, call_tokens_);
+    if (ride && fit.chunk == prefillp::kMaxChunk) {
+        fit.chunk = prefillp::long_chunk(d, span, std::numeric_limits<int>::max(), free_b, long_margin);
+        if (fit.chunk > prefillp::kMaxChunk && !m_.prompt_host().reserve_engram(fit.chunk)) fit.chunk = prefillp::kMaxChunk;
+    }
+    // the size after `cap`: the next shorter long chunk, then kMaxChunk, then halves
+    const auto narrower = [&](int cap) {
+        return cap > prefillp::kMaxChunk ? prefillp::long_chunk(d, span, cap, ~0ull, 0) : cap / 2;
+    };
+    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = narrower(cap)) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
         prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) +
+                               (cap > prefillp::kMaxChunk ? long_margin : margin);
         bool fits = prefill_ != nullptr;
+        uint64_t left = 0;   // the least any card has free beside the workspaces
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
             std::string w;
             fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            left = f;
         }
         if (fits) {
+            opened_short_ = call_tokens_ <= prefillp::kMaxChunk;
+            if (ride && cap != ride)
+                basalt::log::info("basalt deepseek41", "long call of %d tokens: chunks of %d, not %d (%zu MiB free at planning, %zu MiB wanted)",
+                                  span, cap, ride, (size_t) (free_b >> 20),
+                                  (size_t) ((prefillp::chunk_bytes(d, ride, span) + long_margin) >> 20));
             cudaGetLastError();   // a larger size that did not fit left its error behind
             if (short_prompt_) {
                 m_.shared_prefill() = prefill_;
@@ -377,6 +398,9 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         prefill_.reset();
         cudaGetLastError();   // nor is its error the next size's: the first kernel launched there would end the engine with it
         if (!e.empty()) err = e;
+        if (cap > prefillp::kMaxChunk)
+            basalt::log::info("basalt deepseek41", "chunks of %d did not open (%s; %zu MiB free beside them, %zu MiB wanted): trying %d",
+                              cap, e.empty() ? "too little left" : e.c_str(), (size_t) (left >> 20), (size_t) (after >> 20), narrower(cap));
         if (retained && cap <= prefillp::kMaxChunk) return false;
     }
     cudaGetLastError();   // decode windows may follow on this thread
@@ -387,10 +411,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
 // prefillp::ride_chunk for this session: none for a call that holds no chunk over kMaxChunk, for a split run, nor
 // beside a second card's experts (its buffers hold kMaxChunk rows).
 int Session::ride_chunk(int tokens) const {
-    if (split_ || call_tokens_ <= prefillp::kMaxChunk) return 0;
+    if (split_ || m_.tiers().gpus.cards.size() > 1) return 0;
     std::string e;
     const core::ExpertTier* t = ops_->expert_tier(e);
-    return t && t->peer() ? 0 : prefillp::ride_chunk(tokens);
+    return t && t->peer() ? 0 : prefillp::ride_chunk(std::min(tokens, call_tokens_));
 }
 
 uint64_t Session::prefill_lend_bytes(int tokens) const {
