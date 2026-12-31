@@ -11,10 +11,9 @@ an MTP block and a Pixtral vision tower) straight from Mistral's consolidated re
                           from BF16
                         - GDP projections and the output head: MXFP8 with the smallest power-of-two scale per 32
                           values, one rounding from BF16
-                        - vision tower matrices (layers, merger, adapters): Q8_0 (type 8), blocks of 32 with an fp16
-                          scale, one rounding from BF16; the loader still reads the older packs' BF16
                         - routers, latent projections, GDP decay/beta, indexer k and head weights, token embedding,
-                          the patch embedding: BF16 as stored
+                          vision tower: BF16 as stored (Ada packs up to v0.11 hold the tower's matrices Q8_0; the loader
+                          reads both)
                         - norms, convolutions, decays, residual logits, router biases: F32
   tokenizer/*, meta   from params.json and tekken.json (tiktoken ranks as byte-level BPE merges)
 
@@ -200,7 +199,7 @@ def _bf16_raw(ck, name, shape=None):
 class Plan:
     """The gguf section: (name, type, shape [rows, cols] or [n], byte producer)."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool, vision_type: str = "Q8_0"):
+    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool, vision_type: str = "BF16"):
         if vision_type not in ("Q8_0", "BF16"):
             raise S.ConvertError(f"vision matrices: {vision_type!r}, expected Q8_0 or BF16")
         self.ck, self.g = ck, g
@@ -337,7 +336,7 @@ class Plan:
         ps = int(ve["patch_size"])
         self.bf16("v.patch_embd", "vision_encoder.patch_conv.weight", [W, 3, ps, ps])
         self.f32("v.ln_pre", "vision_encoder.ln_pre.weight", [W])
-        # a pack made before the tower was quantized holds its matrices BF16; --verify follows the pack's type
+        # Ada packs up to v0.11 hold the matrices Q8_0: --verify follows the pack's type
         mat = self.q8_0_cat if self.vision_type == "Q8_0" else self.bf16_cat
         for l in range(int(ve["num_hidden_layers"])):
             p, b = f"vision_encoder.transformer.layers.{l}.", f"v.blk.{l}."
@@ -468,6 +467,10 @@ def tekken_bpe(tekken: dict) -> tuple[list[bytes], list[tuple[int, int]]]:
     cfg = tekken["config"]
     n_vocab = int(cfg["default_vocab_size"]) - int(cfg["default_num_special_tokens"])
     toks = [base64.b64decode(v["token_bytes"]) for v in tekken["vocab"][:n_vocab]]
+    return ranked_bpe(toks)
+
+
+def ranked_bpe(toks):
     rank = {t: i for i, t in enumerate(toks)}
     if len(rank) != len(toks):
         raise S.ConvertError("tekken.json: duplicate token bytes")
@@ -525,7 +528,7 @@ def tokenizer_kv(ck: Checkpoint) -> dict:
     return kv
 
 
-def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
+def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool, tokenizer=None) -> dict:
     prm = ck.params
     A = ARCH + "."
     moe, gdp, dsa = prm["moe"], prm["gdp"], prm["dsa"]
@@ -583,7 +586,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
             A + "vision.image_break_token_id": int(ve["image_break_token_id"]),
             A + "vision.image_end_token_id": int(ve["image_end_token_id"]),
         })
-    kv.update(tokenizer_kv(ck))
+    kv.update(tokenizer_kv(ck) if tokenizer is None else tokenizer)
     return kv
 
 
@@ -596,7 +599,10 @@ def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
     try:
         if gguf_paths:
             import mistral5_gguf as G
-            ck, plan, experts, name, kv = G.prepare(gguf_paths, pathlib.Path(a.hf_dir), vision, a.name)
+            if a.hf_dir:
+                ck, plan, experts, name, kv = G.prepare(gguf_paths, pathlib.Path(a.hf_dir), vision, a.name)
+            else:
+                ck, plan, experts, name, kv = G.direct(gguf_paths, a.mmproj, a.drafter, a.name)
         else:
             ck = Checkpoint(a.checkpoint)
             g = Geometry(ck.params)
@@ -656,7 +662,7 @@ def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
                 "tensors": tens,
                 "license": {"name": "Mistral 5 Ecosystem Open-Weight License"},
                 "params": ck.params,
-                "checkpoint": {
+                "checkpoint": ck.provenance if gguf_paths and not a.hf_dir else {
                     "dir": ck.dir.name,
                     "params_sha256": hashlib.sha256((ck.dir / "params.json").read_bytes()).hexdigest(),
                     "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),
