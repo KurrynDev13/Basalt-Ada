@@ -177,8 +177,8 @@ modes it runs.
   small-row rule. Read-ahead and decode use their own schedules.
 - On one card with a pack whose experts are all STQ, a prompt chunk below the prefetch size keeps experts with up to 24 rows
   on the CPU (`prefillp::stq_cpu_take`): the pool computes them while the card copies and computes the others. For
-  the same experts on the card, row counts and the worker count decide, not timings. The rule's constant fits 16 workers beside
-  a PCIe 4 x16 card.
+  the same experts on the card, row counts and the worker count decide, not timings. The rule's constant was measured with 16 and 32
+  workers beside a PCIe 4 x16 card.
 - When the short-prompt workspace does not fit beside the expert tier (a long context), a prompt under 48 tokens runs through
   decode windows without lending the tier; a longer one borrows the tier's memory and is read as a chunk. With STQ or EXL3
   experts in the pack the limit is 128, except where the CPU shares the experts (the item above). The last tail of a long

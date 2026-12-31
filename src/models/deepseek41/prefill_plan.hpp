@@ -321,7 +321,7 @@ struct StqPeerItem {
 /// `off_card` that are not on the card. It stops where the pool's work would outlast the copies of those left. A job of up
 /// to `job_rows` rows costs one decode of the weights plus a little a row; kStqStagedWork is what one worker does of that
 /// while one expert is staged and computed on the card.
-constexpr double kStqRowWork = 0.15, kStqStagedWork = 0.06;
+constexpr double kStqRowWork = 0.15, kStqStagedWork = 0.04;
 inline size_t stq_cpu_take(const std::vector<int>& rows, int off_card, int workers, int job_rows, int max_rows) {
     double work = 0;
     int total = 0;
