@@ -151,7 +151,8 @@ struct CommonOptions {
     /// The n-gram pool lookup (--ngram-draft): the length of the context window hashed as the key (0 = off). It opens
     /// the lookup window on its own (--spec N with --ngram-draft on; no --suffix-draft needed, and beside a drafter)
     /// and proposes from a flat table of the n-gram windows of its history, competing with the suffix drafter through
-    /// the draft policy (basalt/spec/ngram_pool.hpp).
+    /// the draft policy (basalt/spec/ngram_pool.hpp). Muse Glimmer: a positive value (like an explicit positive
+    /// --suffix-draft) replaces its drafter with lookup-only windows, and runs only with --serve.
     int ngram_draft = model::flag_default::ngram_draft;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     /// Read by the models with an MTP; the serve INFO line reports it for every model.
