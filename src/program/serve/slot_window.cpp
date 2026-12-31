@@ -570,12 +570,14 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
             !(sp.greedy || sp.temperature <= 0.0f) || (sl.guard && sl.guard->on()))
             sl.wide_copy.observe(s.max_window(), s.max_lookup_window(), w.from_sfx, w.match, T, a);
+        // the pool's acceptance streak learns every verified n-gram round, a concurrent group's included (the timing
+        // feedback below skips those rounds)
+        if (w.from_sfx && w.from_ng && !w.from_grammar && sl.ng) sl.ng->note_acceptance(T - 1, a);   // the drafts the window verified
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));
                 else bpolicy->observe_window(w.chance, T, a, ms);
-                if (w.from_sfx && w.from_ng && sl.ng) sl.ng->note_acceptance(T - 1, a);   // the drafts the window verified
             } else {
                 if (T <= basalt::spec::DraftPolicy::kMaxT) bpolicy->observe_cost(T, ms);   // a longer series says nothing about its cost
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
