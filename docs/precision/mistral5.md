@@ -45,7 +45,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   `tanhf` followed by `quantize_tokens`). In a routed
   read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
   FP32 latent rows as in decode, so their pairs round as decoded rows do. Which reads are routed ones depends on measured
-  times, as the split of the experts does. Short reads run as decode windows, how short depends on the placement
+  times, as the split of the experts does. Where the card has room only for staging halves of 64 experts, more of a routed
+  read's experts are the CPU's: on an 8 GB card, prompts of 2,450 to 3,000 tokens read that way against the same prompts read as
+  sliced passes (1,651 scored tokens) gave a mean KL of 0.0075 to 0.0081 where two runs of the passes gave 0.0037, the true
+  token's log-prob within 0.006 either way, and the same top token in 97.0% of positions (97.9% between the two runs). Short reads run as decode windows, how short depends on the placement
   ([the model page](../models/mistral5.md#prompt-and-decode)). A prompt chunk's DeltaProduct scan sums a row's dot products of
   the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from the rows' inner
   products), so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of an FP64 reference.
