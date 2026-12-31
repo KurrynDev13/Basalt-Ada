@@ -104,12 +104,13 @@ basalt::prefill::iq::Geom PrefillFfnImpl::iq_geom(int il, const ExpertLayer& el,
 void PrefillFfnImpl::take_ahead() {
     nx_tried_ = true;
     // not with a peer card: its planner prices the RAM experts, and one copied ahead would leave its list unpriced
-    if (!all_stq_ || m_.cards() != 1 || tier_->peer() || file_stride_ || cap_ < prefillp::kStqAheadFrom) return;
+    if (!tier_ || !all_stq_ || m_.cards() != 1 || tier_->peer() || file_stride_ || cap_ < prefillp::kStqAheadFrom) return;
     const size_t bytes = slot_ * (size_t) prefillp::kStqAhead;
     const uint64_t margin = std::max<uint64_t>(prefillp::kMargin, tier_->free_floor());
     size_t free_b = 0, total_b = 0;
     const bool known = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
-    const bool on = known && free_b >= bytes + margin && dev(nx_buf_, bytes) &&
+    const bool room = known && free_b >= bytes + margin;
+    const bool on = room && dev(nx_buf_, bytes) &&
                     cudaEventCreateWithFlags(&nx_ready_, cudaEventDisableTiming) == cudaSuccess &&
                     cudaEventCreateWithFlags(&nx_free_, cudaEventDisableTiming) == cudaSuccess;
     if (on) {
@@ -121,8 +122,8 @@ void PrefillFfnImpl::take_ahead() {
         nx_buf_ = nullptr;   // one that was allocated is freed with the other buffers
         basalt::log::info("basalt deepseek41", "prompt chunks of %d: no copies ahead: %zu MiB free, they need %zu MiB beside %zu MiB",
                           cap_, free_b >> 20, bytes >> 20, (size_t) (margin >> 20));
+        if (!known || room) cudaGetLastError();   // a call of ours failed: the read goes on without the buffer
     }
-    cudaGetLastError();
 }
 
 bool PrefillFfnImpl::init(std::string& err) {

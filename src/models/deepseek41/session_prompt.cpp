@@ -399,11 +399,12 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     if (const int ride = ride_chunk(tokens)) c = ride;
     // one card's long STQ read asks for its copy-ahead buffer too, where take_ahead() would take it: not beside a peer card and
-    // not where experts are read from the file (the pinned ring is theirs); a workspace takes it only when it fits
+    // not where experts are read from the file (the pinned ring is theirs), and not for a prompt shorter than the chunks that
+    // copy ahead, whatever the workspace's size; a workspace takes it only when it fits
     std::string e;
     const core::ExpertTier* const t = ops_->expert_tier(e);
     const bool ahead = nc_ == 1 && !(t && t->peer()) && !m_.prompt_host().ring;
-    return prefillp::chunk_bytes(d, c, tokens) + (ahead ? prefillp::stq_ahead_bytes(d, c) : 0) + prefillp::kMargin + (256ull << 20);
+    return prefillp::chunk_bytes(d, c, tokens) + (ahead ? prefillp::stq_ahead_bytes(d, std::min(c, tokens)) : 0) + prefillp::kMargin + (256ull << 20);
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
