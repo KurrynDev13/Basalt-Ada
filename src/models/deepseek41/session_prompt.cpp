@@ -359,9 +359,9 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     // a call over kMaxChunk reads in the longest chunks that fit: a card too full for the longest still copies each
     // expert less often with more, shorter ones
     const int ride = ride_chunk(tokens), span = std::min(tokens, call_tokens_);
-    if (ride && fit.chunk == prefillp::kMaxChunk) {
-        fit.chunk = prefillp::long_chunk(d, span, std::numeric_limits<int>::max(), free_b, long_margin);
-        if (fit.chunk > prefillp::kMaxChunk && !m_.prompt_host().reserve_engram(fit.chunk)) fit.chunk = prefillp::kMaxChunk;
+    if (ride) {   // asked for whatever the plan above fitted: a long chunk leaves less free, so it can fit where that one halved
+        const int longer = prefillp::long_chunk(d, span, std::numeric_limits<int>::max(), free_b, long_margin);
+        if (longer > prefillp::kMaxChunk && m_.prompt_host().reserve_engram(longer)) fit.chunk = longer;
     }
     // the size after `cap`: the next shorter long chunk, then kMaxChunk, then halves
     const auto narrower = [&](int cap) {
