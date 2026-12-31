@@ -76,10 +76,18 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"zha", true}}; }
     bool kv_resident_host() const override { return true; }
     bool kv_resident_auto() const override { return true; }
-    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
+    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode);
+    // an explicit lookup flag (--ngram-draft N, or --suffix-draft N above 0) drops the drafter and runs lookup-only
+    // windows when the pack carries one, and --spec N opens the window on a pack without a drafter when either is on
+    static bool lookup_only(const program::CommonOptions& o) {
+        return o.ngram_draft > 0 || (o.suffix_draft_given && o.suffix_draft > 0);
+    }
+    bool loads_drafter(const program::CommonOptions& o) const override { return !lookup_only(o); }
     int planned_spec(const program::CommonOptions& o) const override {
-        if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
-        return o.kv == "zha" ? 0 : draft_block(o.model, true);
+        if (o.spec_given)
+            return o.spec >= 2 && (draft_block(o.model) || o.suffix_draft > 0 || o.ngram_draft > 0) ? o.spec : 0;
+        if (o.kv == "zha") return 0;
+        return draft_block(o.model, true);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
@@ -97,6 +105,7 @@ public:
             }
             o.lossy.push_back({"--kv=zha", "--kv zha approximates distant attention using chunk summaries"});
             o.suffix_draft = 0;
+            o.ngram_draft = 0;
             o.spec = 0;
             return std::nullopt;
         }
@@ -116,8 +125,11 @@ public:
             return 2;
         }
         if (!o.spec_given) o.spec = block;
-        if (o.spec >= 2 && block == 0) {
-            basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
+        // a pack with no drafter verifies lookup rows when --suffix-draft or --ngram-draft is on; without either the
+        // window turns off
+        if (o.spec >= 2 && block == 0 && o.suffix_draft <= 0 && o.ngram_draft <= 0) {
+            basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter and --suffix-draft and --ngram-draft are 0",
+                              o.spec);
             o.spec = 0;
         }
         return std::nullopt;

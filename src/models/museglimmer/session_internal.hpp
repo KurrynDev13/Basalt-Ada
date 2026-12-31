@@ -224,8 +224,10 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     int max_verify_window() const override { return kRows; }
-    // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
-    int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    // a window's rows verify drafts once the model holds a drafter or prompt lookup can fill them (--spec N: N rows a window, at most kRows)
+    int max_window() const override {
+        return m_.has_drafter() || m_.flags().spec >= 2 ? std::clamp(m_.flags().spec, 1, kRows) : 1;
+    }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
     // A short series can displace a longer exact copy or a full block of neural drafts.
     bool full_series_only() const override { return m_.cut().split(); }

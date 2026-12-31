@@ -761,6 +761,9 @@ public:
     virtual bool kv_resident_auto() const { return false; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
+    /// Whether the drafter the pack carries is loaded. A model whose explicit lookup flags replace the drafter turns it
+    /// off there: the verify window then runs on copied proposals alone, with no drafter weights or rings.
+    virtual bool loads_drafter(const program::CommonOptions& o) const { (void) o; return true; }
     /// False when --route-tail-skip cannot run on more than one card.
     virtual bool route_tail_skip_multi_card() const { return true; }
     virtual bool checkpoints_inside() const { return false; }
