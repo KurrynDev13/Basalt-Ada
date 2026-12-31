@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
         check(!a->finish_flags(p).has_value() && p.spec == 0 && a->planned_spec(p) == 0,
               "--spec 16 without a drafter and both lookups 0 turns off");
         program::CommonOptions n;   // --ngram-draft 24 --spec 8: the n-gram lookup opens the window without --suffix-draft
-        n.spec = 8, n.spec_given = true, n.suffix_draft = 0, n.ngram_draft = 24;
+        n.spec = 8, n.spec_given = true, n.suffix_draft = 0, n.ngram_draft = 24, n.serve = true;
         check(!a->finish_flags(n).has_value() && n.spec == 8 && a->planned_spec(n) == 8,
               "--spec 8 with --ngram-draft 24 and no drafter keeps the lookup window without --suffix-draft");
         program::CommonOptions q;
@@ -101,6 +101,21 @@ int main(int argc, char** argv) {
         program::CommonOptions d3;
         d3.spec = 16, d3.spec_given = true, d3.suffix_draft_given = true, d3.suffix_draft = 0;
         check(a->loads_drafter(d3), "--suffix-draft 0 keeps the pack's drafter");
+    }
+    {
+        // direct generation has no lookup producer: the lookup-only flags are refused without --serve
+        program::CommonOptions g;
+        g.spec = 16, g.spec_given = true, g.ngram_draft = 24;
+        check(a->finish_flags(g).value_or(0) == 2, "--ngram-draft without --serve is refused");
+        program::CommonOptions g2;
+        g2.spec = 16, g2.spec_given = true, g2.suffix_draft_given = true, g2.suffix_draft = 3;
+        check(a->finish_flags(g2).value_or(0) == 2, "an explicit --suffix-draft without --serve is refused");
+        program::CommonOptions g3;
+        g3.spec = 16, g3.spec_given = true, g3.ngram_draft = 24, g3.gpu_plan = true;
+        check(!a->finish_flags(g3).has_value(), "a --gpu-plan dry run takes the lookup flags without --serve");
+        program::CommonOptions g4;
+        g4.spec = 16, g4.spec_given = true, g4.ngram_draft = 24, g4.serve = true;
+        check(!a->finish_flags(g4).has_value() && g4.spec == 16, "--ngram-draft 24 with --serve is accepted");
     }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";

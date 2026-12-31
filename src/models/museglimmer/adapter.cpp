@@ -109,6 +109,12 @@ public:
             o.spec = 0;
             return std::nullopt;
         }
+        // direct generation has no lookup producer: the lookup flags run only with --serve (or a dry-run plan)
+        if (!o.serve && !o.gpu_plan && lookup_only(o)) {
+            basalt::log::error("basalt museglimmer", "--ngram-draft and an explicit --suffix-draft need --serve: "
+                                                      "direct generation has no lookup producer");
+            return 2;
+        }
         // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
         if (o.prompt_cache_every % kCheckpointGrid != 0) {
             basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kCheckpointGrid);
