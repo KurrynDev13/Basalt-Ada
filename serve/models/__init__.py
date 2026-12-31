@@ -140,6 +140,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "ernie55":
         from serve.models.ernie55 import Ernie55
         return Ernie55()
+    if arch == "bailingmoe3":
+        from serve.models.bailingmoe3 import MoonBeam
+        return MoonBeam()
     if arch in ("glm5next", "glm5-next"):
         from serve.models.glm5next import Glm5Next
         return Glm5Next()

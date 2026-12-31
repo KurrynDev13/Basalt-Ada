@@ -30,6 +30,7 @@ public:
     /// one type per id (3 control, 4 user-defined). False with `err` on a malformed table.
     /// The rule that splits text into pieces: byte offsets of the pieces' ends. Set before encode().
     using PreTokenize = void (*)(const char* text, size_t size, std::vector<size_t>& ends);
+    void set_nfc(bool on) { nfc_ = on; }
     void set_pretokenize(PreTokenize fn) { pretokenize_ = fn; }
     /// A piece that is itself a vocabulary entry becomes that token whole, not merged from its bytes (Hugging Face
     /// BPE's ignore_merges). Set before load().
@@ -136,6 +137,7 @@ private:
 
     PreTokenize pretokenize_ = nullptr;
     bool ignore_merges_ = false;
+    bool nfc_ = false;
     bool spm_ = false;
     StringIdMap chars_;   // sentencepiece: a one-character entry's bytes (in raw_) -> its id
     StringIdMap whole_;   // with ignore_merges: a plain entry's bytes (in raw_) -> its id
@@ -149,4 +151,8 @@ private:
     std::vector<Span> plain_spans_;
 };
 
+namespace tokenizer {
+std::string nfc(std::string_view input);
+void pretok_single_digit(const char* text, size_t size, std::vector<size_t>& ends);
+}
 }  // namespace basalt::program

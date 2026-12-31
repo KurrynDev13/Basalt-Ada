@@ -26,8 +26,10 @@ def load_reference(tdir: pathlib.Path):
         tokens[i] = k
     merges = (tdir / "merges.txt").read_text(encoding="utf-8").split("\n")
     types = json.loads((tdir / "token_type.json").read_text())
-    pre = json.loads((tdir / "tokenizer.json").read_text(encoding="utf-8")).get("pre", "qwen35")
-    return ST.Tokenizer(tokens, merges, types, pre=pre)
+    cfg = json.loads((tdir / "tokenizer.json").read_text(encoding="utf-8"))
+    pre = cfg.get("pre", "qwen35")
+    normalizer = (cfg.get("normalizer") or {}).get("type")
+    return ST.Tokenizer(tokens, merges, types, pre=pre, normalizer=normalizer)
 
 
 def corpus(tk, big):
@@ -49,6 +51,11 @@ def corpus(tk, big):
         add("base%d" % i, s)
         add("base%d_sp" % i, s, True)
     specials = sorted(tk.special_tokens)
+    if tk.normalizer == "NFC":
+        add("nfc_order", "A\u030A\u0301 \u1100\u1161\u11a8 q\u0315\u0300 \u212B e\u0301")
+        add("nfc_offsets", "a\u0301e\u0301bc12345", cuts=[1, 2, 3, 5, 7])
+        for n, lit in enumerate(specials[:8]):
+            add("nfc_plain_%d" % n, "e\u0301" + lit + "bc" + lit, True, [(2,2+len(lit))], [2,3+len(lit)])
     for lit in specials:
         add("lit_%s" % lit, "x" + lit + "y")
         add("lit_%s_sp" % lit, "x" + lit + "y", True)

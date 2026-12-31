@@ -60,6 +60,10 @@ class Arch:
         """Layers of the source that are the drafter's: written to mtp/* sections instead of the main ones."""
         return []
 
+    def expert_layers(self, kv: dict, model):
+        """Routed-expert layers, or None for the source's default contiguous range."""
+        return None
+
     def hf_meta(self, hf_dir) -> dict:
         """Meta keys read from the Hugging Face directory (--hf-dir): the license text and the config."""
         return {}
@@ -91,5 +95,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp, deepseek41, hy4flash, glm5next  # noqa: F401  (register themselves)
+    from . import qwen4exp, deepseek41, hy4flash, glm5next, bailingmoe3  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]

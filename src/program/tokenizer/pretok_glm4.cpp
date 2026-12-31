@@ -16,7 +16,8 @@
 
 namespace basalt::program::tokenizer {
 
-void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
+template<int Digits>
+static void split_letters(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (size == 0) return;
     if (ends.capacity() < size / 4 + 16) ends.reserve(size / 4 + 16);
@@ -37,6 +38,12 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
 
         // (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
         if (cur.cp == '\'' && cur.next < size) {
+            // Unicode case folding of the single-letter contraction also matches long s.
+            if (Digits == 1 && cur.next + 1 < size && s[cur.next] == 0xc5 && s[cur.next+1] == 0xbf) {
+                pos = cur.next + 2;
+                add(pos);
+                continue;
+            }
             const uint32_t c1 = ascii_lower(s[cur.next]);
             if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
                 pos = cur.next + 1;
@@ -77,7 +84,7 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
         // \p{N}{1,3}
         if (cur.fl & kNumber) {
             pos = cur.next;
-            for (int run = 1; run < 3 && pos < size; ++run) {
+            for (int run = 1; run < Digits && pos < size; ++run) {
                 size_t next = 0;
                 if (!(peek_flags(s, size, table, pos, next) & kNumber)) break;
                 pos = next;
@@ -142,4 +149,10 @@ void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
     }
 }
 
+void pretok_glm4(const char* text, size_t size, std::vector<size_t>& ends) {
+    split_letters<3>(text, size, ends);
+}
+void pretok_single_digit(const char* text, size_t size, std::vector<size_t>& ends) {
+    split_letters<1>(text, size, ends);
+}
 }  // namespace basalt::program::tokenizer

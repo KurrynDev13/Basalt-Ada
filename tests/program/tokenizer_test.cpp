@@ -589,7 +589,10 @@ int parity(const std::string& dir, const std::string& golden) {
     const auto t0 = std::chrono::steady_clock::now();
     // the rule the pack names
     const std::string cfg = read_all(dir + "/tokenizer.json");
-    const PreTok pre = cfg.find("\"pre\": \"joyai-llm\"") != std::string::npos   ? kJoyai
+    const bool normalize = cfg.find("\"type\": \"NFC\"") != std::string::npos;
+    t.set_nfc(normalize);
+    const PreTok pre = cfg.find("\"pre\": \"bailingmoe2\"") != std::string::npos ? basalt::program::tokenizer::pretok_single_digit
+                       : cfg.find("\"pre\": \"joyai-llm\"") != std::string::npos   ? kJoyai
                        : cfg.find("\"pre\": \"hy_v4\"") != std::string::npos      ? kJoyai
                        : cfg.find("\"pre\": \"glm4\"") != std::string::npos       ? kGlm4
                        : cfg.find("\"pre\": \"glm5\"") != std::string::npos       ? kGlm4
@@ -664,7 +667,7 @@ int parity(const std::string& dir, const std::string& golden) {
         const bool ok = t.encode(text, special != 0, plain, cuts, got, err);
         std::string back;
         for (int32_t id : got) back += t.token_bytes(id);
-        if (!ok || got != want || back != text) {
+        if (!ok || got != want || back != (normalize ? basalt::program::tokenizer::nfc(text) : text)) {
             ++bad;
             size_t d = 0;
             while (d < got.size() && d < want.size() && got[d] == want[d]) ++d;

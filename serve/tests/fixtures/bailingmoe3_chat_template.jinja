@@ -1,0 +1,10 @@
+{# Minimal text fixture for the thinking toggle and role boundaries. #}
+{%- set thinking = enable_thinking | default(true) -%}
+<role>SYSTEM</role>detailed thinking {{ 'on' if thinking else 'off' }}<|role_end|>
+{%- for message in messages -%}
+<role>{{ 'HUMAN' if message.role == 'user' else message.role | upper }}</role>{{ message.content }}<|role_end|>
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+<role>ASSISTANT</role>
+<think>{% if not thinking %}</think>{% endif %}
+{%- endif -%}

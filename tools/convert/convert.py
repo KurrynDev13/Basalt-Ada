@@ -353,7 +353,8 @@ def convert(a) -> None:
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
-            experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
+            expert_layers = arch.expert_layers(kv, model)
+            experts = S.Experts(model, expert_layers) if any(n.endswith("_exps.weight") for n in model.where) else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
@@ -562,12 +563,15 @@ def convert(a) -> None:
                                            "down_type_id": m_experts.layout[0][2], "bytes": m_experts.total}}
             if hf_dir is not None:
                 lic = meta["license"]
-                meta.update(hf_meta)
+                extra_geometry = hf_meta.get("geometry")
+                meta.update({k: v for k, v in hf_meta.items() if k != "geometry"})
+                if extra_geometry is not None:
+                    meta["geometry"] = {**meta.get("geometry", {}), **extra_geometry}
                 if "license" in hf_meta:
                     meta["license"] = {**lic, **hf_meta["license"]}
                 meta["sources"] += [{"path": f"hf/{n}", "size": (hf_dir / n).stat().st_size,
                                      "sha256": hashlib.sha256((hf_dir / n).read_bytes()).hexdigest()}
-                                    for n in ("config.json", "LICENSE")]
+                                    for n in ("config.json", "LICENSE") if (hf_dir / n).is_file()]
             if base is not None:
                 meta["sections_from"] = {"path": Path(a.sections_from).name, "size": Path(a.sections_from).stat().st_size,
                                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(Path(a.sections_from)),

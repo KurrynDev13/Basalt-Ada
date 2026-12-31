@@ -351,9 +351,14 @@ int Runtime::init_protocol() {
             basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, terr) &&
             basalt::core::read_range(model_file.range("tokenizer/tokenizer.json"), cj, terr) &&
             [&] {   // the pre-tokenizer the pack's tokenizer.json names (the adapter's first one when it lists none)
-                const std::string_view json((const char*) cj.data(), cj.size());
+                core::Json cfg;
+                if (!core::parse_json((const char*) cj.data(), cj.size(), cfg, terr)) return false;
+                const auto* pre = cfg.get("pre");
+                const auto* normalizer = cfg.get("normalizer");
+                const auto* kind = normalizer ? normalizer->get("type") : nullptr;
+                text_tokenizer.set_nfc(kind && kind->s == "NFC");
                 auto named = [&](const basalt::model::ModelAdapter::PreTokenizer& p) {
-                    return json.find("\"pre\": \"" + std::string(p.name) + "\"") != std::string_view::npos;
+                    return pre && pre->s == p.name;
                 };
                 for (const auto& p : pres_)
                     if (named(p)) { pre_ = p; return true; }
