@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 #include <stdexcept>
 
 namespace basalt::models::mistral5 {
@@ -46,6 +47,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         prompt_->windows_ran();
         if (prompt_->began() && m_.tier()->ext_lent_bytes() > 0 && !prompt_end(err)) return false;
         rows = std::min(kRows, rows);
+        if (mark_ > pos0) rows = (int) std::min<int64_t>(rows, mark_ - pos0);   // windows stop at the mark
+        // and at the grid line after it: past a mark the windows no longer land there, and that is where a call beside other
+        // slots asks for the buffers again
+        if (m_.slots() > 1) rows = (int) std::min<int64_t>(rows, (pos0 / kGridRows + 1) * kGridRows - pos0);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
             return false;
@@ -76,6 +81,12 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (grouped) return text_stream(s) ? text->tokens : nullptr;
         return tokens ? tokens + (size_t) s * R : nullptr;
     };
+    // a chunk's rows up to the mark, where it lies in the chunk or at its end
+    const auto marked = [&](int s) { return mark_ > at(s) && mark_ <= at(s) + n_of(s) ? (int) (mark_ - at(s)) : 0; };
+    struct MarkScope {
+        int& rows;
+        ~MarkScope() { rows = 0; }
+    } mark_scope{mark_rows_};
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
@@ -110,6 +121,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (!grouped) prompt_->set_kv_pass(pos0 + rows);
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
+            mark_rows_ = marked(0);
             body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
         }
         bool stopped = false;
@@ -131,6 +143,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     prompt_->hold(s + 1 < S);
                     if (grouped) prompt_->set_kv_pass(at(s) + n_of(s));
                     prompt_->set_kv_chunk(at(s) + n_of(s));
+                    mark_rows_ = marked(s);
                     body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s), {}, half);
                 }
             };
@@ -159,6 +172,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
             if (!m_.mtp()) continue;
+            if (const int cut = marked(s))
+                cudaMemcpyAsync(tap_, w.hn + (size_t) (cut - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
             std::vector<int32_t> next((size_t) n);
             for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
             if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
@@ -266,6 +281,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         ~StopScope() { p = nullptr; }
     } stop_scope{stop_};
     stop_ = r.stop ? &r.stop : nullptr;
+    struct MarkScope {
+        int64_t& at;
+        ~MarkScope() { at = -1; }
+    } mark_scope{mark_};
+    const bool inside = r.checkpoint && r.checkpoint_at >= 0;
+    mark_ = inside && r.checkpoint_at > r.pos && r.checkpoint_at < r.pos + r.n_tokens ? r.checkpoint_at : -1;
+    const auto take = [&](bool marked) {   // the state at the mark: kept by the pass that ran over it, or the state now
+        core::RunningState st;
+        running_view(st, marked);
+        return r.checkpoint(std::exchange(mark_, -1), st, err);
+    };
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
@@ -302,20 +328,22 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
+        if (at == mark_ && !take(false)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, gridded ? n : bulk, at, windows, err, r, t0)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
+        if (mark_ > at && mark_ < at + n && !take(true)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
         done = t0;
         // A full pass has settled the recurrent state and left the last row for the next MTP input.
         // Windows still owe rows, and the final boundary already has the caller's own checkpoint.
-        if (r.checkpoint && !windows && n > kRows && t0 < r.n_tokens && win_rows_ == 0 &&
+        if (r.checkpoint && !inside && !windows && n > kRows && t0 < r.n_tokens && win_rows_ == 0 &&
             win_pos_ == r.pos + t0 && (!m_.mtp() || mtp_next_ == win_pos_ - 1)) {
             core::RunningState st;
             running_view(st);
             if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
         }
-        if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
+        if (r.progress && (n > kRows || t0 / (64 * kRows) != (t0 - n) / (64 * kRows) || t0 == r.n_tokens)) {
             if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess) {
                 head_rows_ = 0;
                 return {model::Status::Error, "mistral5: the prompt failed before reporting progress: " + core::cuda_error_text(e)};

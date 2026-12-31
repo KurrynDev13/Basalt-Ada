@@ -483,11 +483,11 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 // The caller has settled the window or completed a whole prompt pass on this stream.
-void Session::running_view(core::RunningState& st) const {
+void Session::running_view(core::RunningState& st, bool marked) const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
-    st.regions.push_back({gs_, gs_floats_ * 4});
-    st.regions.push_back({gconv_, conv});
-    if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
+    st.regions.push_back({marked ? gs_win_ : gs_, gs_floats_ * 4});
+    st.regions.push_back({marked ? rec_in_ : gconv_, conv});
+    if (m_.mtp()) st.regions.push_back({marked ? tap_ : h_last_, (size_t) g_.n_embd * 4});
     st.stream = stream_;
     if (m_.tp2()) {
         st.head = {'T', 'P', '2', 1};
