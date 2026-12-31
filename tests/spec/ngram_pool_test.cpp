@@ -100,6 +100,18 @@ void unit_tests() {
         for (int i = 0; i < 4; ++i) p->note_acceptance(4, 0);
         check(p->propose(8, out) == 8, "a quarter-accept round is not low");
     }
+    {   // a new conversation's sync starts its own streak: the earlier conversation's low rounds leave the table
+        auto p = make_pool(64, 3, 0, 8);
+        const int32_t doc[] = {1, 2, 3, 9, 1, 2, 3, 9, 1, 2, 3};
+        int32_t out[8] = {};
+        for (int i = 0; i < 4; ++i) p->note_acceptance(4, 0);
+        p->sync(doc, sizeof doc / sizeof doc[0]);
+        check(p->propose(8, out) == 8, "sync indexes the new conversation's history");
+        p->note_acceptance(4, 0);
+        check(p->propose(8, out) == 8, "the new conversation's first low round keeps the shared table");
+        for (int i = 0; i < 4; ++i) p->note_acceptance(4, 0);
+        check(p->propose(8, out) == 0 && p->last_match() == 0, "five low rounds of the new conversation empty the table");
+    }
     {   // reset clears the conversation's window and match, the shared table stays
         auto p = make_pool(64, 2, 0, 4);
         const int32_t doc[] = {7, 8, 9, 10, 7, 8, 9, 10};

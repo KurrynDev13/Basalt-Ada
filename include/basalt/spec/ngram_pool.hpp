@@ -61,7 +61,8 @@ public:
 
     /// Forget this conversation's rolling window and match (the shared table stays).
     void reset();
-    /// Index `tokens[0..n)` (the conversation's history) and keep its last n_match tokens as the rolling window.
+    /// Index `tokens[0..n)` (a conversation's history), keep its last n_match tokens as the rolling window and start
+    /// a fresh acceptance streak for it.
     void sync(const int32_t* tokens, size_t n);
     /// Feed the next history token: it becomes the continuation of the window before it.
     void append(int32_t token);

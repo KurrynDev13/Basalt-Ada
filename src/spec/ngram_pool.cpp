@@ -46,6 +46,7 @@ size_t NgramPool::index_of(const int32_t* window) const {
 void NgramPool::sync(const int32_t* tokens, size_t n) {
     hist_.clear();
     last_match_ = 0;
+    low_ = 0;
     // Every window of the history maps to the token that followed it.
     for (size_t i = (size_t) n_match_; i < n; ++i) table_->add(index_of(tokens + (i - (size_t) n_match_)), tokens[i]);
     const size_t have = std::min(n, (size_t) n_match_);
