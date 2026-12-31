@@ -57,12 +57,16 @@ bool Engine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            const uint64_t need = solo_graph_bytes(ver.solo_max_t(*view));
+            // The first set's views and runtime take a little more than one graph's bytes: ask for that
+            // headroom too, not just the graph; the charge of a set with wider windows holds it already. (The window
+            // arena is already allocated by init_verify.)
+            const int64_t first = sets == 0 ? (int64_t) kSoloGraphBytes + (32ll << 20) : 0;
+            const int64_t need = std::max((int64_t) solo_graph_bytes(ver.solo_max_t(*view)), first);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
             // a K/V without batch kernels has no other windows to run: wide widths do not hold its first set back
-            const int64_t least = (int64_t) (sets == 0 && turns ? kSoloGraphBytes : need);
-            fresh = (kv_floor > 0 || (int64_t) fb >= keep + least) && graph_room(need, e);
+            const int64_t least = sets == 0 && turns ? first : need;
+            fresh = (kv_floor > 0 || (int64_t) fb >= keep + least) && graph_room((uint64_t) need, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
                 e = "no room for their graphs (" + std::to_string(fb >> 20) + " MiB of VRAM free, they take " +
