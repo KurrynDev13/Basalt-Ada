@@ -187,11 +187,13 @@ Flow Runtime::dispatch() {
             const BusyClock busy(busy_s, busy_on, busy_from);
             const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
             if (bs.size() == 1) {
+                basalt::core::progress_at("batch window: conversation prefault");
                 const auto& sl = bs.front();
                 if (!sl.swapped && sl.pend.empty() && !sl.stop) prefault_during_decode(sl.p);
                 else finish_park_prefault(true);
             }
             if (!next_batch_window()) return Flow::error;
+            basalt::core::progress_at("batch window: after the round (parked conversations, statistics)");
             if (park_pool_active()) shed_if_low();
             // a slot that ended its request has its last figures out with its BDONE
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
@@ -210,6 +212,10 @@ Flow Runtime::dispatch() {
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
         if (!asleep) {
+            {
+                const BusyScope busy_scope("idle VRAM commit");
+                vram_commit_sweep();
+            }
             const BusyScope busy_scope("idle KV ceiling");
             kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
         }
@@ -230,6 +236,7 @@ Flow Runtime::dispatch() {
                 if (spill_to_disk(false, 1) == 0) break;
             }
             if (got) break;
+            shed_if_low();   // RAM fell below the guard while idle: trim now, not when the next request waits on it
             if (parking || park_wait_ms > 0) {
                 park_wait_ms = 0;
                 finish_park_prefault(true);
@@ -286,6 +293,20 @@ Flow Runtime::dispatch() {
     }
     if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
         clear_conversation_cache();
+        return Flow::next;
+    }
+    // TRIM, between requests (the server's POST /v1/trim): parked and live conversations go to the disk tier and the
+    // engine gives back the RAM it can without a reload. Reply: TRIM before_mib=<free> after_mib=<free>.
+    if (line == "TRIM") {
+        if (batch_on()) {
+            std::printf("ERR TRIM: not while batch slots are decoding\n");
+        } else {
+            const BusyScope busy_scope("trim");
+            const auto [before, after] = trim(true, "command");
+            std::printf("TRIM before_mib=%lld after_mib=%lld\n", before, after);
+        }
+        std::fflush(stdout);
+        stats_tick(true);
         return Flow::next;
     }
     if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)

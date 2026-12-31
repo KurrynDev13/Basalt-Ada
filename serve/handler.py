@@ -79,6 +79,7 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/trim": "the engine's memory can be trimmed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
     "/api/salty/propose": "a config change can be proposed",
@@ -112,7 +113,7 @@ WEB_PATHS = frozenset({
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
-    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
+    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trim", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
 BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
@@ -321,7 +322,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix, forced=forced)
+                                    prefix=prefix, forced=forced, request_id=live.id if live else None)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -340,7 +341,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def _split_page(self, origin) -> bool:
             """On the API listener of split ports: `origin` is this server's own page, on the web port."""
-            return surface == "api" and page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
+            return surface == "api" and web_port is not None and page_origin(origin, self.headers.get("Host"), shared.host_names, web_port)
 
         def _cors(self):
             """CORS headers, only for /v1/* and a listed origin or, with split ports, the server's own page."""
@@ -761,6 +762,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     except AnswerNowRefused as e:
                         self._json(e.status, e.body())
                     return
+                if path == "/v1/trim":                       # move conversations to disk, give RAM back
+                    try:
+                        out = router.trim()
+                        self._json(409 if out.get("status") == "busy" else 200, out)
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     r = req.get("reserve_mib")
                     if r is not None and (isinstance(r, bool) or not isinstance(r, int) or r < 0):
@@ -905,6 +913,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     return Handler
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None, sock=None):
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None, sock=None,
+          no_ui=False):
     return serve_http(target, make_handler=make_handler, api_origin_script=api_origin_script,
-                      host=host, port=port, web_host=web_host, web_port=web_port, sock=sock)
+                      host=host, port=port, web_host=web_host, web_port=web_port, sock=sock, no_ui=no_ui)

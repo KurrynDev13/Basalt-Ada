@@ -353,14 +353,17 @@ void pair_case(int n_out, int n_in, int max_cols, bool bench) {
     cudaStreamDestroy(s);
 }
 
-void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
+// frozen_sm89: the hash of every grouped call's output as the kernels before 16 warps gave it on sm_89.
+void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench, uint64_t frozen_sm89 = 0) {
     if (bench) max_cols = std::max(max_cols, 16);
     const Matrix m = make_matrix(46, n_groups * n_out, n_in, 100 + n_groups * 17 + n_out);
     std::mt19937 rng(70 + n_in + n_groups);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     const int total_in = n_groups * n_in, total_out = n_groups * n_out;
     std::vector<float> x((size_t) max_cols * total_in);
-    for (float& f : x) f = nd(rng);
+    // The frozen case uses exact binary fractions, as native_case does.
+    for (float& f : x) f = frozen_sm89 ? (int(rng() % 2049) - 1024) * (1.0f / 512) : nd(rng);
+    uint64_t hash = 14695981039346656037ULL;
     uint8_t* d_w = dev(m.bytes);
     float* d_x = dev(x);
     const size_t qgrp = basalt::kernels::native_q8_1_bytes(n_in, 1);
@@ -398,6 +401,11 @@ void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
         if (T > max_cols) continue;
         native_mxfp8_mmvq_grouped(d_w, d_q, d_y, n_in, n_out, n_groups, T, s);
         const std::vector<float> y = host(d_y, (size_t) total_out * T);
+        for (float f : y) {
+            uint32_t word;
+            std::memcpy(&word, &f, sizeof word);
+            hash = (hash ^ word) * 1099511628211ULL;
+        }
         for (int c = 0; c < T; ++c) {
             const float* yc = y.data() + (size_t) c * total_out;
             if (std::memcmp(yc, single[c].data(), 4 * (size_t) total_out) != 0) same = false;
@@ -436,6 +444,15 @@ void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
                   "MXFP8 grouped %dx[%d x %d] vs fp64 CPU (max abs %.2e, rel %.2e)",
                   n_groups, n_out, n_in, cpu_max_abs, cpu_max_rel);
     check(cpu_max_rel < std::ldexp(1.0, -20), what);
+#if BASALT_CUDA_CC == 89
+    if (frozen_sm89) {
+        std::snprintf(what, sizeof what, "MXFP8 grouped %dx[%d x %d]: frozen output (hash %llu)", n_groups, n_out, n_in,
+                      (unsigned long long) hash);
+        check(hash == frozen_sm89, what);
+    }
+#else
+    (void) frozen_sm89;
+#endif
     if (bench) {
         for (int T : {1, 2, 4, 6, 8, 16}) {
             if (T > max_cols) continue;
@@ -610,15 +627,18 @@ int main(int argc, char** argv) {
     // o_b [5120 x 8192], and multi-wave long-K [6144 x 5120] covering 8/16/32-warp and 8/16-row dispatches.
     edge_scale_case();
     // Mistral 5 Nano's shared up projection. Nine columns also exercise the general two-tile loop.
-    native_case(make_matrix(46, 4096, 3072, 16), 9, false, 0xbd55a2ab3fcffc45ULL);
+    // Pin Ada to the original generic projection (67cd58df6^), before the
+    // K=3072 specialization and 8-row tiles. Keep the newer GPU references.
+    constexpr bool ada = BASALT_CUDA_CC == 89;
+    native_case(make_matrix(46, 4096, 3072, 16), 9, false, ada ? 0xe6457130d936a96fULL : 0xbd55a2ab3fcffc45ULL);
     // The mixer output and the down projections. K=1536 uses 16 warps (frozen hash) when 192 blocks fit in 3*sms;
     // K=4096 and K=6144 switch from 8-row to 16-row tiles past four columns.
     cudaDeviceProp prop{};
     const bool k1536_16w = cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.multiProcessorCount >= 64;
-    native_case(make_matrix(46, 3072, 1536, 15), 9, false, k1536_16w ? 0x88ee3991b5bb9a72ULL : 0ULL);
-    native_case(make_matrix(46, 3072, 4096, 17), 9, false, 0x28cd5b5d19cbc9c3ULL);
+    native_case(make_matrix(46, 3072, 1536, 15), 9, false, ada ? 0xe0a7aea43e14fe54ULL : (k1536_16w ? 0x88ee3991b5bb9a72ULL : 0ULL));
+    native_case(make_matrix(46, 3072, 4096, 17), 9, false, ada ? 0x7a917579b0e380c3ULL : 0x28cd5b5d19cbc9c3ULL);
     native_case(make_matrix(46, 3072, 6144, 22), 9, false);
-    native_case(make_matrix(46, 3072, 12288, 20), 9, false, 0x4e87363ef64baf9dULL);
+    native_case(make_matrix(46, 3072, 12288, 20), 9, false, ada ? 0x0e155b397fb260f9ULL : 0x4e87363ef64baf9dULL);
     ext_parity_cases();
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);
@@ -639,7 +659,7 @@ int main(int argc, char** argv) {
     pair_case(2304, 5120, 40, bench);                             // shared-expert gate + up (16-warp CT<=2, 8-warp CT=4)
     pair_case(512, 256, 33, false);                               // 8-warp pair path across CT=1,2,4
     grouped_case(3, 64, 256, 40, false);
-    grouped_case(8, 1024, 4096, 33, bench);
+    grouped_case(8, 1024, 4096, 33, bench, 18123734588602835749ULL);
     if (bench) {
         native_case(make_matrix(46, 32768, 1280, 5), 1, true);
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);

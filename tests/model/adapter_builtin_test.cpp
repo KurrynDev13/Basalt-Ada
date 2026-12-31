@@ -262,6 +262,11 @@ int main(int argc, char** argv) {
         check(take_flag(*m, argv, i, *o) && o->route.tail_skip == 3, "--route-tail-skip 3 is taken");
         check(m->finish_flags(*o).value_or(0) == 2, "--route-tail-skip without the pack's experts per token is refused");
     }
+    if (const model::ModelAdapter* m = model::find_adapter("mistral5")) {   // the flag stays on once taken: no flag first
+        check(lossy_of(*m, {}).empty(), "mistral5 with no flag is not lossy");
+        const auto p = lossy_of(*m, {"--prompt-tight-staging"});
+        check(p.size() == 1 && p[0].flag == "--prompt-tight-staging", "mistral5 --prompt-tight-staging is lossy");
+    }
     check(model::find_flag("--route-prior", "qwen35") == nullptr && model::find_flag("--route-prior", "hy4flash") != nullptr,
           "a dense model does not take the routing flags");
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
@@ -315,12 +320,12 @@ int main(int argc, char** argv) {
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "int8", "nvfp4", "f32"}, {"int8", "nvfp4"}},
-        {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
+        {"inkling2", {"fp16", "fp8", "int8", "nvfp4", "zha"}, {"zha"}},
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8", "nvfp4"}, {}},
         {"glm5next", {}, {}},
         {"mistral5", {"fp8", "int8"}, {}},
-        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},
+        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4", "zha"}, {"zha"}},
     };
     const auto names_of = [](const model::KvFormats& f, bool experimental_only) {
         std::vector<std::string> out;

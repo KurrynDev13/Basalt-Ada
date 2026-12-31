@@ -158,8 +158,6 @@ protected:
     int64_t fresh{};
     int64_t read_n{};
     bool ram_out{};
-    // "12288 of 98179" when cancelled mid-read, the rate from what was read
-    char read_txt[64]{};
     /// DONE's tier fields.
     struct DoneCounts { int64_t hits = 0, lookups = 0, ram_blobs = 0, file_blobs = 0; double file_mb = 0; int64_t offloaded = 0; };
     int64_t yielded_at{};
@@ -245,8 +243,7 @@ protected:
     virtual void prompt_sfx_end() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
-    /// The slot's LPTune edit marker, and a replay of the edit at a position; both false/empty off LPTune.
-    virtual bool lptune_marker() const { return false; }
+    /// A replay of the LPTune edit at a position; empty off LPTune.
     virtual basalt::model::Result replay_lptune_at(int64_t) { return {}; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
