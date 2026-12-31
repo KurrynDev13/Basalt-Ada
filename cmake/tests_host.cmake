@@ -683,6 +683,13 @@ add_executable(loader_test
 target_link_libraries(loader_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(loader_test)
 basalt_cpu_test(NAME loader_test COMMAND loader_test)
+# hy4flash: the predicate that picks the matrices a pack stores quantized where the engine reads f32, and fails
+# closed on a type the loader cannot dequantize; the header is the one model.cpp includes
+add_executable(f32_read_predicate_test tests/hy4flash/f32_read_predicate_test.cpp)
+target_include_directories(f32_read_predicate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(f32_read_predicate_test PRIVATE core)
+basalt_embed_manifest(f32_read_predicate_test)
+basalt_cpu_test(NAME f32_read_predicate_test COMMAND f32_read_predicate_test)
 add_executable(load_progress_tests
   tests/core/load_progress_suite_main.cpp
   tests/core/load_progress_test.cpp
