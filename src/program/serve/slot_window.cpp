@@ -34,7 +34,6 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.from_grammar = false;
         w.n_neural = 0;
         w.match = 0;
-        w.ng_k = 0;
         w.T = (int) std::min<int64_t>({(int64_t) sl.gate_t, remaining, (int64_t) s.max_window(),
                                        (int64_t) (slot_context(b) - sl.p)});
         if (w.T < 1) w.T = 1;
@@ -58,7 +57,6 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.from_grammar = false;
         w.n_neural = 0;
         w.match = 0;
-        w.ng_k = 0;
         w.win.assign((size_t) w.T, 0);
         w.out.assign((size_t) w.T, -1);
         w.win[0] = sl.x;
@@ -90,7 +88,6 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
-    w.ng_k = 0;
     const bool sampled = sampled_copies(b);
     if ((sl.sfx || sl.ng) && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
@@ -151,7 +148,6 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
                         std::copy_n(sl.nbuf.data(), nk, sl.sbuf.data());
                         w.match = nmatch;
                         w.from_ng = true;
-                        w.ng_k = nk;
                         win_t = pk.t;
                     }
                 }
@@ -579,7 +575,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));
                 else bpolicy->observe_window(w.chance, T, a, ms);
-                if (w.from_sfx && w.from_ng && sl.ng) sl.ng->note_acceptance(w.ng_k, a);
+                if (w.from_sfx && w.from_ng && sl.ng) sl.ng->note_acceptance(T - 1, a);   // the drafts the window verified
             } else {
                 if (T <= basalt::spec::DraftPolicy::kMaxT) bpolicy->observe_cost(T, ms);   // a longer series says nothing about its cost
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));

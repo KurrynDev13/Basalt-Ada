@@ -330,7 +330,6 @@ public:
     int accept_drafts(int T);
     int tree_acc_ = -1;
     bool ng_used_ = false;   ///< the window's lookup proposal came from the n-gram pool
-    int ng_k_ = 0;           ///< the proposals the pool carried into that window
     bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e);
     bool copy_logits(int row, float* out) { return rt_.session().copy_logits(row, out).ok(); }

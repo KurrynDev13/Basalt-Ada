@@ -20,7 +20,6 @@ void SessionRequest::decode_state_begin() {
     sbuf_.assign((size_t) max_lookup_window(), 0);
     nbuf_.assign((size_t) max_lookup_window(), 0);
     ng_used_ = false;
-    ng_k_ = 0;
     wide_copy_ = basalt::spec::WideCopy();
     if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
         rt_.sfx->sync(ids32.data(), ids32.size());
@@ -59,7 +58,6 @@ int64_t SessionRequest::most_rows() const {
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     ng_used_ = false;
-    ng_k_ = 0;
     if (!rt_.lookup_on() || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room), widest = max_lookup_window();
@@ -125,7 +123,6 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
                 sfx_match = nmatch;
                 win_t = pk.t;
                 ng_used_ = true;
-                ng_k_ = nk;
             }
         }
     }
@@ -266,7 +263,7 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms, sampled_copies());
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
-        if (from_sfx && ng_used_ && rt_.ng) rt_.ng->note_acceptance(ng_k_, a);
+        if (from_sfx && ng_used_ && rt_.ng) rt_.ng->note_acceptance(T - 1, a);   // the drafts the window verified
     } else {
         if (T <= basalt::spec::DraftPolicy::kMaxT) rt_.policy->observe_cost(T, ms);   // a longer series says nothing about its cost
         if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural)
