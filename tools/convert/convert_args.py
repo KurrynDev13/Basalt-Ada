@@ -48,6 +48,12 @@ def parse_args(description):
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
+    ap.add_argument("--lora", metavar="DIR", action="append", default=[],
+                    help="with a qwen4exp --gguf: merge this PEFT LoRA directory into its attention/GDN "
+                         "projections while converting (default Q8_0; not runtime LoRA). Repeatable: deltas are summed")
+    ap.add_argument("--lora-bf16", action="store_true",
+                    help="with --lora: store merged targets as BF16 (more faithful for small LoRA deltas; native BF16 "
+                         "projections need --short-read on basalt serve because the batched prompt path rejects them)")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--no-checkpoint-mtp", action="store_true",
                     help="omit the embedded draft layer from a standalone Qwen4 MoE checkpoint")

@@ -385,11 +385,13 @@ class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
         `index_text` is the `dense.index`."""
 
-    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None):
-        """`only`: a predicate on tensor names; the tensors it rejects are not in this pool."""
+    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None, overrides=None):
+        """`only`: a predicate on tensor names; the tensors it rejects are not in this pool.
+        `overrides`: name -> already-converted bytes for a dense tensor (used for BF16 LoRA K/V)."""
         self.model = model
         self.arch = arch
         self.compat_bf16 = compat_bf16
+        self.overrides = overrides or {}
         self.todo = []
         self.rows: list[list[str]] = []
         self.records: list[dict] = []
@@ -397,6 +399,9 @@ class Dense:
         problems = []
         for name, (g, t, p) in model.where.items():
             if is_expert(name) or name in arch.not_in_dense or (only is not None and not only(name)):
+                continue
+            if name in self.overrides:
+                self.todo.append((name, t, p, "override"))
                 continue
             form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16);
@@ -417,6 +422,18 @@ class Dense:
         for name, t, p, native in self.todo:
             ne0 = int(t.shape[0])
             ne1 = math.prod(int(d) for d in t.shape[1:]) if len(t.shape) > 1 else 0
+            if native == "override":
+                data = self.overrides[name]
+                self.records.append({"name": name, "shard": p.name, "src_type": t.type_name,
+                                     "dst_type": "BF16", "method": "PEFT LoRA merge into BF16 (dense)"})
+                self.rows.append([name, "0", "4", str(at), str(len(data)), "0", str(len(data)),
+                                  str(ne0), str(ne1), "0", "0", "1"] + ["0"] * 7)
+                yield data
+                pad = (-len(data)) % ALIGN
+                if pad:
+                    yield b"\0" * pad
+                at += len(data) + pad
+                continue
             if native:
                 self.rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                 continue

@@ -206,6 +206,7 @@ from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_recor
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
+from lora_merge import LoraAdapter, LoraStack  # noqa: E402
 
 
 def json_safe(v):
@@ -336,6 +337,20 @@ def convert(a) -> None:
         if not arch.side_sections:
             arch.check(kv, own)
         arch.check_tensors({n: t for n, _, _, _, t in tensors}, kv)
+        lora = None
+        if getattr(a, "lora", None):
+            if arch.name != "qwen4exp":
+                raise S.ConvertError("--lora supports qwen4exp GGUF conversions only")
+            adapters = [LoraAdapter(p, set(model.where)) for p in a.lora]
+            lora = LoraStack(adapters) if len(adapters) > 1 else adapters[0]
+            print(f"lora: {len(lora.targets)} target tensors, {len(adapters)} adapter(s)", flush=True)
+        lora_bf16 = bool(getattr(a, "lora_bf16", False))
+        lora_dense = {}
+        if lora is not None and lora_bf16:
+            for name in lora.targets:
+                if name.endswith((".attn_k.weight", ".attn_v.weight")):
+                    _, t, _ = model.where[name]
+                    lora_dense[name] = lora.apply(name, model.bytes(name), t.type_name, list(t.shape), store="BF16")
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
@@ -347,11 +362,11 @@ def convert(a) -> None:
             # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
             # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
             tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n), overrides=lora_dense)
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
-            dense = S.Dense(model, a.compat_bf16, arch)
+            dense = S.Dense(model, a.compat_bf16, arch, overrides=lora_dense)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
@@ -402,8 +417,48 @@ def convert(a) -> None:
             gguf_parts = []
             gguf_meta = []
             q8_records = []
+            lora_records = []
             for name, src, off, size, tensor in tensors:
-                if a.compat_bf16 and arch.needs_q8_proj(name, tensor.type_name, tensor.shape):
+                if lora is not None and name in lora.targets:
+                    if lora_bf16:
+                        bf16_nb = tensor.elements * 2
+                        if dry:
+                            gguf_parts.append((src, 0, bf16_nb))
+                            gguf_meta.append(("BF16", 30, bf16_nb))
+                        else:
+                            try:
+                                data = lora.apply(name, model.bytes(name), tensor.type_name, list(tensor.shape), store="BF16")
+                            except S.ConvertError as e:
+                                die(str(e))
+                            p = Path(tmp) / f"lora_{len(lora_records)}.bin"
+                            p.write_bytes(data)
+                            gguf_parts.append((p, 0, len(data)))
+                            lora_records.append({
+                                "name": name, "shard": Path(src).name, "src_type": tensor.type_name,
+                                "dst_type": "BF16", "method": f"PEFT LoRA merge into BF16 (rank {lora.r}, alpha {lora.alpha:g})",
+                                "adapter": ", ".join(str(Path(p).resolve()) for p in a.lora),
+                            })
+                            gguf_meta.append(("BF16", 30, len(data)))
+                    else:
+                        q8_nb = (tensor.elements // 32) * 34
+                        if dry:
+                            gguf_parts.append((src, 0, q8_nb))
+                            gguf_meta.append(("Q8_0", 8, q8_nb))
+                        else:
+                            try:
+                                data = lora.apply(name, model.bytes(name), tensor.type_name, list(tensor.shape))
+                            except S.ConvertError as e:
+                                die(str(e))
+                            p = Path(tmp) / f"lora_{len(lora_records)}.bin"
+                            p.write_bytes(data)
+                            gguf_parts.append((p, 0, len(data)))
+                            lora_records.append({
+                                "name": name, "shard": Path(src).name, "src_type": tensor.type_name,
+                                "dst_type": "Q8_0", "method": f"PEFT LoRA merge into Q8_0 (rank {lora.r}, alpha {lora.alpha:g})",
+                                "adapter": ", ".join(str(Path(p).resolve()) for p in a.lora),
+                            })
+                            gguf_meta.append(("Q8_0", 8, len(data)))
+                elif a.compat_bf16 and arch.needs_q8_proj(name, tensor.type_name, tensor.shape):
                     q8_nb = (tensor.elements // 32) * 34
                     if dry:
                         gguf_parts.append((src, 0, q8_nb))
@@ -537,7 +592,7 @@ def convert(a) -> None:
                 "tensors": {**{n: {"type": tensor_meta[n][0], "type_id": tensor_meta[n][1], "shape": [int(d) for d in t.shape],
                                    "bytes": tensor_meta[n][2], "offset": tensor_offsets[n]}
                                for n, _, _, _, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records + q8_records},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records + q8_records + lora_records},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
