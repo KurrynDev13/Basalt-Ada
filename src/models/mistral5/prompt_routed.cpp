@@ -191,7 +191,7 @@ bool PromptPath::routed_pays(int rows) {
         for (int e = 0; e < g.n_expert; ++e)
             if ((off[(size_t) e] = tier->locate(l, e).dev == nullptr)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
         const double copy_ms = copy_ms_.of(locked);
-        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, sliced_ ? stage_n_ : kRoutedStage), bk::cpu::MAXT, copy_ms, job_ms_);
+        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, began_ && sliced_ ? stage_n_ : kRoutedStage), bk::cpu::MAXT, copy_ms, job_ms_);
         split += routed_layer_ms(s, copy_ms, job_ms_);
         copies += n * copy_ms;
     }

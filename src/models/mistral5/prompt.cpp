@@ -819,7 +819,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     fit_ = std::min(fit_, cap_), cap_ = kMaxChunk;   // (a retry's width holds for this read)
     ext_guard.active = false;
     tier_epoch_ = tier->backing_epoch();
-    began_ = short_room_ = true;
+    began_ = true;
+    if (!sliced_) short_room_ = true;   // slices show room for their own narrow staging only, not for a routed read's
     // what a pass held for want of room, until a pass holds as many chunks again as were asked for
     room_rows_ = room_after(room_rows_, pass_cap() * rows_, asked_ * rows_, kMaxChunk, pass_limit() * kMaxChunk);
     return true;

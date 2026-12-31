@@ -91,7 +91,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   A read of 320 rows or fewer that would be a routed one does not wait for the decode windows either: it runs as a chunk above 900 rows
   times the share of the experts on the card, at least 64 rows, as the windows slow down with every expert the card lacks. It stays in
   windows while other slots decode, whose expert copies it would borrow, behind a longer read whose buffers are still open, and after
-  a short read found no room for its buffers, until a longer read finds room.
+  a short read found no room for its buffers, until a longer read that is not in slices finds room.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
   hands the read over a pass at a time rather than a chunk at a time, so its chunks share passes as with one slot.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
@@ -103,7 +103,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   in slices of up to 64, and a pass takes up to 48 narrow chunks: every chunk of a block chooses its experts, each slice is
   copied once and multiplied for all the chunks' rows in one product, then every chunk merges its own. The plan is the one
   with the fewest passes over the read, then the widest slice (64, 32 or 16), then the widest chunk (steps of 512 rows).
-  A card that starts without room for two layers' staging reads up to 1,024 rows as windows then: a sweep over the experts costs more.
+  A card that starts without room for two layers' staging reads up to 1,024 rows as windows then, but for a short routed read (320 rows or fewer, above): a sweep over the experts costs more.
 - **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
   in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
