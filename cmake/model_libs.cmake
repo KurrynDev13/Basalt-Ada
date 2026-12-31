@@ -598,6 +598,45 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_GLM5NEXT OR BASALT_MODEL_BAILINGMOE3)
+  # Both hybrid models use the same gated delta scan, front and output norm.
+  add_library(kda_common STATIC src/models/glm5next/kernels/kda.cu
+              src/models/glm5next/kernels/kda_front.cu src/models/glm5next/kernels/kda_norm.cu)
+  target_include_directories(kda_common PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(kda_common PUBLIC kernels ${_gpu_runtime_target} warnings)
+  if(BUILD_TESTING)
+  # the recurrent KDA step against a CPU oracle at the model's head geometry (GPU)
+  add_executable(kda_parity tests/models/glm5next/kernels/kda_parity.cpp)
+  target_include_directories(kda_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(kda_parity PRIVATE kda_common ${_gpu_runtime_target})
+  basalt_gpu_test(NAME kda_parity COMMAND kda_parity)
+  # the KDA front (conv+SiLU, L2 norm, decay, beta) against an operation-identical CPU oracle (GPU)
+  add_executable(kda_front_parity tests/models/glm5next/kernels/kda_front_parity.cpp)
+  target_include_directories(kda_front_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(kda_front_parity PRIVATE kda_common ${_gpu_runtime_target})
+  basalt_gpu_test(NAME kda_front_parity COMMAND kda_front_parity)
+  # the KDA gated output norm (sigmoid-gated RMS norm) against the same oracle discipline (GPU)
+  add_executable(kda_norm_parity tests/models/glm5next/kernels/kda_norm_parity.cpp)
+  target_include_directories(kda_norm_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(kda_norm_parity PRIVATE kda_common ${_gpu_runtime_target})
+  basalt_gpu_test(NAME kda_norm_parity COMMAND kda_norm_parity)
+  endif()
+endif()
+
+if(BASALT_MODEL_BAILINGMOE3)
+  add_library(model_bailingmoe3 STATIC src/models/bailingmoe3/adapter.cpp
+              src/models/bailingmoe3/forward.cu)
+  target_include_directories(model_bailingmoe3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+  target_link_libraries(model_bailingmoe3 PUBLIC model tokenizer core kernels kda_common mmq cublas_library ${_gpu_runtime_target} warnings)
+  if(BUILD_TESTING)
+    add_executable(bailingmoe3_parity tests/models/bailingmoe3/parity.cu)
+    target_include_directories(bailingmoe3_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+    target_link_libraries(bailingmoe3_parity PRIVATE kda_common artifact core mmq cublas_library ${_gpu_runtime_target})
+    basalt_gpu_test(NAME bailingmoe3_parity COMMAND bailingmoe3_parity)
+    set_tests_properties(bailingmoe3_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+endif()
+
 if(BASALT_MODEL_GLM5NEXT)
 # GLM-5.3-Flash (glm5next): the model directory, ported bottom-up. The registry answers the architecture: the adapter
 # validates and describes the file and loads it into a GlmModel; the experts are resident, so the model runs on one card.
@@ -610,31 +649,14 @@ add_library(model_glm5next STATIC src/models/glm5next/adapter.cpp src/models/glm
                                   src/models/glm5next/forward_attn.cpp
                                   src/models/glm5next/forward_mlp.cpp
                                   src/models/glm5next/forward_proj.cpp
-                                  src/models/glm5next/kernels/kda.cu
-                                  src/models/glm5next/kernels/kda_front.cu src/models/glm5next/kernels/kda_norm.cu
                                   src/models/glm5next/kernels/kpool.cu src/models/glm5next/kernels/idx_score.cu
                                   src/models/glm5next/kernels/idx_select.cu src/models/glm5next/kernels/mla_sparse.cu
                                   src/models/glm5next/kernels/cell_expand.cu
                                   src/models/glm5next/kernels/head_transpose.cu
                                   src/models/glm5next/kernels/expert_sum.cu)
 target_include_directories(model_glm5next PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_glm5next PUBLIC model tokenizer core kernels expert_tier ${_gpu_runtime_target} warnings)
+target_link_libraries(model_glm5next PUBLIC kda_common model tokenizer core kernels expert_tier ${_gpu_runtime_target} warnings)
 if(BUILD_TESTING)
-  # the recurrent KDA step against a CPU oracle at the model's head geometry (GPU)
-  add_executable(kda_parity tests/models/glm5next/kernels/kda_parity.cpp)
-  target_include_directories(kda_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-  target_link_libraries(kda_parity PRIVATE model_glm5next ${_gpu_runtime_target})
-  basalt_gpu_test(NAME kda_parity COMMAND kda_parity)
-  # the KDA front (conv+SiLU, L2 norm, decay, beta) against an operation-identical CPU oracle (GPU)
-  add_executable(kda_front_parity tests/models/glm5next/kernels/kda_front_parity.cpp)
-  target_include_directories(kda_front_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-  target_link_libraries(kda_front_parity PRIVATE model_glm5next ${_gpu_runtime_target})
-  basalt_gpu_test(NAME kda_front_parity COMMAND kda_front_parity)
-  # the KDA gated output norm (sigmoid-gated RMS norm) against the same oracle discipline (GPU)
-  add_executable(kda_norm_parity tests/models/glm5next/kernels/kda_norm_parity.cpp)
-  target_include_directories(kda_norm_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-  target_link_libraries(kda_norm_parity PRIVATE model_glm5next ${_gpu_runtime_target})
-  basalt_gpu_test(NAME kda_norm_parity COMMAND kda_norm_parity)
   # the DSA key pooling (softmax-pooled indexer keys) against the same oracle discipline (GPU)
   add_executable(kpool_parity tests/models/glm5next/kernels/kpool_parity.cpp)
   target_include_directories(kpool_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

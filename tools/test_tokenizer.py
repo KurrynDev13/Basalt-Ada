@@ -67,8 +67,8 @@ def synthetic(texts, n_merges=300, extra=("<think>", "</think>", "<tool_call>", 
     return tokens, merges, types
 
 
-def make(tokens, merges, types, cap=None):
-    tk = T.Tokenizer(tokens, merges, types)
+def make(tokens, merges, types, cap=None, pre="qwen35", normalizer=None):
+    tk = T.Tokenizer(tokens, merges, types, pre=pre, normalizer=normalizer)
     if cap is not None:
         tk.PIECE_CACHE_MAX = cap
     return tk
@@ -86,12 +86,19 @@ class PieceMemo(unittest.TestCase):
             toks = [None] * len(vocab)
             for t, i in vocab.items():
                 toks[i] = t
+            cfg = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
+            normalizer = (cfg.get("normalizer") or {}).get("type")
             cls.real = (toks, (d / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                        json.loads((d / "token_type.json").read_text(encoding="utf-8")))
+                        json.loads((d / "token_type.json").read_text(encoding="utf-8")),
+                        cfg.get("pre", "qwen35"), normalizer)
 
     def check_identical(self, data):
-        plain = make(*data, cap=0)          # a full memo: nothing is remembered
-        memo = make(*data)
+        if len(data) == 3:
+            plain = make(*data, cap=0)      # a full memo: nothing is remembered
+            memo = make(*data)
+        else:
+            plain = make(*data[:3], cap=0, pre=data[3], normalizer=data[4])
+            memo = make(*data[:3], pre=data[3], normalizer=data[4])
         for rounds in range(2):             # cold, then warm
             for s in CORPUS + ["".join(CORPUS)]:
                 for special in (False, True):
@@ -99,7 +106,7 @@ class PieceMemo(unittest.TestCase):
         self.assertEqual(plain._piece_ids, {})
         self.assertGreater(len(memo._piece_ids), 0)
         for s in CORPUS:
-            self.assertEqual(memo.decode(memo.encode(s)), s)
+            self.assertEqual(memo.decode(memo.encode(s)), memo.normalize(s))
 
     def test_identical_synthetic(self):
         self.check_identical(self.data)
@@ -289,6 +296,53 @@ class PreTokenizer(unittest.TestCase):
         self.assertNotIn("QWEN35", cfg["pre_pattern_source"])
 
 
+class Normalizer(unittest.TestCase):
+    def fixture(self):
+        spell = lambda raw: "".join(T.BYTE_TO_UNICODE[b] for b in raw)
+        tokens = [T.BYTE_TO_UNICODE[b] for b in range(256)]
+        tokens.append(spell("é".encode()))
+        merges = [[spell(bytes([0xC3])), spell(bytes([0xA9]))]]
+        types = [1] * len(tokens)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens,
+              "tokenizer.ggml.merges": ["%s %s" % tuple(m) for m in merges],
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "bailingmoe2",
+              "tokenizer.ggml.normalizer.nfc": True}
+        return tokens, merges, types, md
+
+    def test_nfc_matches_huggingface(self):
+        try:
+            from tokenizers import Tokenizer as HfTokenizer
+        except ImportError:
+            self.skipTest("the tokenizers library is not installed")
+        tokens, merges, _types, md = self.fixture()
+        ours = T.Tokenizer.from_metadata(md)
+        vocab = {t: i for i, t in enumerate(tokens)}
+        document = {
+            "version": "1.0", "added_tokens": [], "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": T.BAILINGMOE2_PATTERN},
+                 "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+            ]},
+            "post_processor": None,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
+            "model": {"type": "BPE", "ignore_merges": False, "vocab": vocab, "merges": merges},
+        }
+        reference = HfTokenizer.from_str(json.dumps(document)).compile()
+        for text in ("e\u0301\u0301 combining", "e\u0301", "é", "hello world", "a\u030a"):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(ours.encode(text), reference.encode(text).ids)
+                self.assertEqual(ours.decode(ours.encode(text)), ours.normalize(text))
+        without_nfc = T.Tokenizer(tokens, md["tokenizer.ggml.merges"], _types, pre="bailingmoe2")
+        self.assertNotEqual(without_nfc.encode("e\u0301\u0301 combining"), reference.encode("e\u0301\u0301 combining").ids)
+
+    def test_extract_preserves_nfc(self):
+        _tokens, _merges, _types, md = self.fixture()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["normalizer"], {"type": "NFC"})
+
+
 class Qwen4PreTokenizer(unittest.TestCase):
     """`qwen4`: Qwen3.5's split with ignore_merges (the checkpoint is tiktoken-encoded). Compared with the `tokenizers` library, the
     reference of the checkpoint's own tokenizer.json, on a vocabulary that holds whole words its merges cannot build."""
@@ -319,14 +373,22 @@ class Qwen4PreTokenizer(unittest.TestCase):
 
     def test_ids_equal_the_tokenizers_library(self):
         try:
-            from tokenizers import Regex, Tokenizer, pre_tokenizers
-            from tokenizers.models import BPE
+            from tokenizers import Tokenizer as HfTokenizer
         except ImportError:
             self.skipTest("the tokenizers library is not installed")
         vocab = {t: i for i, t in enumerate(self.tokens)}
-        ref = Tokenizer(BPE(vocab=vocab, merges=[tuple(m.split(" ")) for m in self.merges], ignore_merges=True))
-        ref.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.Split(Regex(T.QWEN35_PATTERN), "isolated"),
-                                                     pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)])
+        document = {
+            "version": "1.0", "added_tokens": [], "normalizer": None,
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": T.QWEN35_PATTERN}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+            ]},
+            "post_processor": None,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
+            "model": {"type": "BPE", "ignore_merges": True, "vocab": vocab,
+                      "merges": [m.split(" ") for m in self.merges]},
+        }
+        ref = HfTokenizer.from_str(json.dumps(document)).compile()
         ours = T.Tokenizer(self.tokens, self.merges, self.types, pre="qwen4")
         for s in self.TEXTS:
             self.assertEqual(ours.encode(s), ref.encode(s).ids, s[:30])

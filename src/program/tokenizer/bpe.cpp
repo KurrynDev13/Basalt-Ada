@@ -647,11 +647,38 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
     return true;
 }
 
-bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vector<Span>& plain,
-                       const std::vector<size_t>& cuts, std::vector<int32_t>& out, std::string& err) {
+bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vector<Span>& plain_input,
+                       const std::vector<size_t>& cuts_input, std::vector<int32_t>& out, std::string& err) {
     out.clear();
     err.clear();
     if (!loaded()) { err = "the tokenizer is not loaded"; return false; }
+    std::string normalized;
+    std::vector<Span> remapped;
+    std::vector<size_t> boundaries;
+    bool changed = false;
+    if (nfc_ && std::any_of(text.begin(), text.end(), [](unsigned char c) { return c >= 128; })) {
+        normalized = tokenizer::nfc(text);
+        changed = normalized != text;
+        if (changed && (!cuts_input.empty() || !plain_input.empty())) {
+            // The protocol uses byte offsets. Map prefix character counts back onto the final NFC string.
+            std::vector<size_t> offsets;
+            for (size_t i = 0; i < normalized.size(); ++i)
+                if ((normalized[i] & 192) != 128) offsets.push_back(i);
+            offsets.push_back(normalized.size());
+            auto mapped = [&](size_t end) {
+                if (end >= text.size()) return normalized.size();
+                auto prefix = tokenizer::nfc(text.substr(0, end));
+                size_t count = 0;
+                for (unsigned char c : prefix) count += (c & 192) != 128;
+                return offsets[std::min(count, offsets.size()-1)];
+            };
+            for (auto span : plain_input) remapped.push_back({mapped(span.begin), mapped(span.end)});
+            for (size_t cut : cuts_input) boundaries.push_back(mapped(cut));
+        }
+        text = normalized;
+    }
+    const auto& plain = changed ? remapped : plain_input;
+    const auto& cuts = changed ? boundaries : cuts_input;
     out.reserve(text.size() / 3 + 16);
     const LiteralSet& set = parse_special ? all_ : always_;
     size_t pos = 0, scan = 0;

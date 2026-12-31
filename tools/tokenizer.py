@@ -2,7 +2,7 @@
 
 The GGUF metadata carries the whole tokenizer (gpt2 model, tokens, merges, token types, `qwen35` pre-tokenizer,
 chat template), so no weights are needed. Any byte maps to a printable character, so there is no UNK token, and
-`decode(encode(s)) == s` is the check that catches byte-offset, merge-order and pre-tokenizer mistakes.
+`decode(encode(s)) == normalize(s)` is the check that catches byte-offset, merge-order and pre-tokenizer mistakes.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import bisect
 import json
 import pathlib
 import sys
+import unicodedata
 
 import regex
 
@@ -84,6 +85,17 @@ GLM4_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
+# `bailingmoe2` (Moon-Beam's tokenizer.json): the checkpoint's own Split regex,
+# including its single-digit and single-newline pieces and possessive quantifiers.
+BAILINGMOE2_PATTERN = (
+    r"'(?i:[sdmt]|ll|ve|re)"
+    r"|[^\r\n\p{L}\p{N}]?+\p{L}+"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]++[\r\n]*"
+    r"|\s*[\r\n]"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
 # `mistral5` (Tekken v15, tekken.json's own pattern): the GPT-4o letter classes, digits in right-aligned runs of three,
 # applied by tiktoken (a piece that is an entry is that token)
 MISTRAL5_PATTERNS = [
@@ -97,6 +109,7 @@ MISTRAL5_PATTERNS = [
     r"|\s+",
 ]
 PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "ernie55": ERNIE55_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "tekken": MISTRAL5_PATTERNS, "hy_v4": JOYAI_PATTERNS,
+                "bailingmoe2": [BAILINGMOE2_PATTERN],
                 "deepseek3": JOYAI_PATTERNS, "deepseek-v3": JOYAI_PATTERNS,
                 "inkling2": INKLING2_PATTERNS, "gpt-4o": INKLING2_PATTERNS, "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS, "museglimmer": INKLING2_PATTERNS}
 PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "mistral5": "TEKKEN", "tekken": "TEKKEN", "hy_v4": "HY_V4", "deepseek3": "JOYAI_LLM", "deepseek-v3": "JOYAI_LLM", "inkling2": "GPT4O",
@@ -124,11 +137,15 @@ def _one_character(spelled: str) -> bool:
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None,
+                 normalizer: str | None = None):
+        if normalizer not in (None, "NFC"):
+            raise ValueError("unsupported tokenizer normalizer: %r" % normalizer)
         self.tokens = tokens
         self.pre = pre
         self.token_types = token_types
         self.special_ids = special_ids or {}
+        self.normalizer = normalizer
         self.ids = {t: i for i, t in enumerate(tokens)}
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
@@ -197,9 +214,13 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+        nfc = md.get("tokenizer.ggml.normalizer.nfc", False)
+        if not isinstance(nfc, bool):
+            raise ValueError("tokenizer.ggml.normalizer.nfc must be boolean")
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+                   md.get("tokenizer.ggml.pre", "qwen35"), special,
+                   normalizer="NFC" if nfc else None)
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
@@ -365,10 +386,25 @@ class Tokenizer:
             out.extend(self._encode_run(text, pos, len(text), cuts))
         return out
 
+    def normalize(self, text: str) -> str:
+        """Apply the checkpoint's normalizer; token ids are for this normalized form, not the input's original bytes."""
+        return unicodedata.normalize(self.normalizer, text) if self.normalizer else text
+
     def encode(self, text: str, parse_special: bool = False, plain=(), cuts=()) -> list[int]:
         """Tokenize `text`. `parse_special` governs only type-3 CONTROL literals; type-4 USER_DEFINED ones always match.
         `plain`: (start, end) spans that stay ordinary text even where they spell a literal. `cuts`: offsets where
-        pre-tokenizing starts afresh, as if the text on each side were tokenized on its own (an encoder's segments)."""
+        pre-tokenizing starts afresh, as if the text on each side were tokenized on its own (an encoder's segments).
+        NFC runs before splitting, as in Hugging Face; offsets are mapped through normalized prefixes when it changes length."""
+        if self.normalizer:
+            normalized = self.normalize(text)
+            if normalized != text:
+                def map_offset(offset: int) -> int:
+                    return len(self.normalize(text[:offset]))
+                if plain:
+                    plain = [(map_offset(a), map_offset(b)) for a, b in plain]
+                if cuts:
+                    cuts = [map_offset(c) for c in cuts]
+                text = normalized
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, cuts)
 
     def token_bytes(self, i: int) -> bytes:
@@ -423,6 +459,8 @@ def extract_metadata(md: dict, out_dir) -> dict:
         "add_bos_token": False,
         # shipped rather than re-derived by readers, so a port cannot lose the `\p{M}` classes
     }
+    if tk.normalizer:
+        cfg["normalizer"] = {"type": tk.normalizer}
     if tk.pre in PRE_PATTERNS:
         cfg["pre_patterns"] = PRE_PATTERNS[tk.pre]
         if tk.pre in SENTENCEPIECE:
@@ -469,8 +507,9 @@ def main() -> int:
         for s in corpus:
             ids = tk.encode(s)
             back = tk.decode(ids)
-            if back != s:
-                print("  *** ROUND TRIP FAILED *** %r -> %d ids -> %r" % (s[:40], len(ids), back[:40]))
+            want = tk.normalize(s)
+            if back != want:
+                print("  *** ROUND TRIP FAILED *** %r -> %d ids -> %r (wanted %r)" % (s[:40], len(ids), back[:40], want[:40]))
                 bad += 1
         print("round trip: %d strings, %d failed" % (len(corpus), bad))
         return 0 if bad == 0 else 1
