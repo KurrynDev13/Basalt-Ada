@@ -282,8 +282,8 @@ bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, s
         return false;
     }
 
-    if (json_passes < 2 || json_passes > 3) {
-        error = "loop adapter num_passes must be 2 or 3";
+    if (json_passes < 2 || json_passes > 6) {
+        error = "loop adapter num_passes must be in 2..6";
         return false;
     }
     int num_passes = (int) json_passes;
