@@ -33,7 +33,7 @@ constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the res
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kStqAhead = 128;                     // experts of the next layer an STQ read on one card copies ahead of it, at most
-constexpr int kStqAheadFrom = 1024;                // ... in chunks of at least this many tokens
+constexpr int kStqAheadFrom = 2048;                // ... in chunks of at least this many tokens: at 1,024 the copies cost more than they save
 constexpr int kStqStages = 8;                      // expert blobs staged for the STQ/EXL3 path, in flight at once
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
@@ -254,7 +254,7 @@ inline uint64_t stq_ahead_bytes(const Dims& d, int chunk) {
 /// pick goes by its rows), half of that on a prompt's first chunk, where the pick is the tier's order of use alone and fewer
 /// of the copies are used; never more than an expert for every 32 rows, which a short chunk's time holds.
 inline int stq_ahead_count(int rows, bool history) {
-    return std::min(history ? kStqAhead : kStqAhead / 2, std::max(rows / 32, 16));
+    return std::min(history ? kStqAhead : kStqAhead / 2, rows / 32);
 }
 
 /// The experts of a layer to copy ahead, at most `cap`, in the order they are copied: those the last chunk had rows for
