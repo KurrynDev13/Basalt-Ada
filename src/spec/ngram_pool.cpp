@@ -24,7 +24,7 @@ void NgramTable::add(size_t index, int32_t token) {
 }
 
 NgramPool::NgramPool(std::shared_ptr<NgramTable> table, int n_match, int n_min, int n_max)
-    : table_(std::move(table)), n_match_(std::max(1, n_match)), n_max_(std::max(1, n_max)), n_min_(std::max(0, n_min)) {
+    : table_(std::move(table)), n_match_(std::max(1, n_match)), n_min_(std::max(0, n_min)), n_max_(std::max(1, n_max)) {
     hist_.reserve((size_t) n_match_);
     key_.assign((size_t) n_match_, 0);
     win_.reserve((size_t) n_match_);
