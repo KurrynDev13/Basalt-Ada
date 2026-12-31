@@ -104,8 +104,10 @@ void test_concurrent_group_reports_acceptance() {
     bool alive = run_window(rt, true, false, false, true, 5, 0);
     CHECK(!alive);   // five low concurrent rounds empty the shared table
     rt.bs[0].ng->append(kDoc, (int) (sizeof kDoc / sizeof kDoc[0]));
-    // a good concurrent round breaks the streak: four more low rounds then leave the table
+    // four low rounds build a nonzero streak (the table survives), then a good concurrent round breaks it
+    for (int i = 0; i < 4; ++i) CHECK(run_window(rt, true, false, false, true, 5, 0));
     CHECK(run_window(rt, true, false, false, true, 5, 4));
+    // the broken streak starts over: four low rounds survive, a fifth clears it
     for (int i = 0; i < 4; ++i) CHECK(run_window(rt, true, false, false, true, 5, 0));
     // a window that was not an n-gram lookup never touches the streak
     for (int i = 0; i < 6; ++i) CHECK(run_window(rt, false, false, false, true, 5, 0));
@@ -124,8 +126,9 @@ void test_count_is_the_verified_drafts() {
     rt.bs.resize(1);
     rt.slot_sampling.resize(1);
     make_runtime(rt);
-    // T = 2 proves one draft (T - 1 = 1): a = 1 is a full accept (ratio 1.0, never low) even though a / T is a half
-    for (int i = 0; i < 6; ++i) CHECK(run_window(rt, true, false, false, true, 2, 1));
+    // T = 5, a = 1: one draft of four accepted (1/4 = 0.25) is not low, so the table survives; passing T instead of
+    // T - 1 would give 1/5 = 0.20 and five rounds would clear the table
+    for (int i = 0; i < 6; ++i) CHECK(run_window(rt, true, false, false, true, 5, 1));
     // T = 5 proves four drafts: a = 0 is a low round, five of them clear the table
     for (int i = 0; i < 4; ++i) CHECK(run_window(rt, true, false, false, true, 5, 0));
     CHECK(!run_window(rt, true, false, false, true, 5, 0));
