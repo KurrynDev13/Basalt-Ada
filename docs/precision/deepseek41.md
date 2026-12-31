@@ -106,10 +106,10 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. Each laye
 
 - The math is the same. With one common start for the layers after 20, an 8K read matched a full read bit for bit in the layer outputs, the
   last prompt token and 60 generated tokens.
-- In a real read the rounding moves. The reply's first token against a full read, for 48 texts of 265 to 3,094 tokens and a second message
-  of 127 to 1,886 on each (STQ 1.75, 24 GB card, frozen placement): mean KL 0.0070 and 0.0154, where a second full read gives 0.0068 and
-  0.0572. With one common start, the last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
-  chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
+- In a real read the rounding moves. Scored logits against a full read, 12 prompts of 16.5K to 20K tokens with 128 scored tokens each
+  (STQ 1.75, 24 GB card, automatic placement): mean KL 0.0032 with the skip on, where a second full read gives 0.0037; the same top
+  token in 97.9% of positions in both. With one common start, the last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at
+  8K, 32K and 64K. Another chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
 - After skipping rows toward a read's end, state can be saved and a reply decoded from 128 positions before that end onward. A read
   that gave way sooner can go on only to that end or a later one.
 
