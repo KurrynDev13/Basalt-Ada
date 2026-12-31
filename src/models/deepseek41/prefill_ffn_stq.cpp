@@ -669,15 +669,21 @@ void PrefillFfnImpl::stq_copy_ahead(int il, cudaStream_t st) {
         [&](int r) { return tier_->ranked(tl, r); });
     std::fill(nx_slot_.begin(), nx_slot_.end(), (int16_t) -1);
     if (want.empty()) return;
-    cudaEventRecord(nx_free_, st);   // this layer's products have read the buffer
-    cudaStreamWaitEvent(copy_, nx_free_, 0);
+    // A call that fails leaves the layer without copies ahead: it stages its experts itself, as before.
+    // this layer's products have read the buffer
+    bool ok = cudaEventRecord(nx_free_, st) == cudaSuccess && cudaStreamWaitEvent(copy_, nx_free_, 0) == cudaSuccess;
     const ExpertLayer& next = m_.pack().experts[(size_t) il + 1];
-    for (size_t i = 0; i < want.size(); ++i) {
+    for (size_t i = 0; ok && i < want.size(); ++i) {
         const int e = want[i];
-        cudaMemcpyAsync(nx_buf_ + slot_ * i, tier_->locate(tl, e).pinned, (size_t) next.blob_size(e), cudaMemcpyHostToDevice, copy_);
+        ok = cudaMemcpyAsync(nx_buf_ + slot_ * i, tier_->locate(tl, e).pinned, (size_t) next.blob_size(e), cudaMemcpyHostToDevice,
+                             copy_) == cudaSuccess;
         nx_slot_[(size_t) e] = (int16_t) i;
     }
-    cudaEventRecord(nx_ready_, copy_);
+    if (!ok || cudaEventRecord(nx_ready_, copy_) != cudaSuccess) {
+        cudaGetLastError();
+        std::fill(nx_slot_.begin(), nx_slot_.end(), (int16_t) -1);
+        return;
+    }
     nx_layer_ = il + 1;
 }
 

@@ -398,10 +398,11 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
     if (const int ride = ride_chunk(tokens)) c = ride;
-    // one card's long STQ read asks for its copy-ahead buffer too (not beside a peer card); a workspace takes it only when it fits
+    // one card's long STQ read asks for its copy-ahead buffer too, where take_ahead() would take it: not beside a peer card and
+    // not where experts are read from the file (the pinned ring is theirs); a workspace takes it only when it fits
     std::string e;
     const core::ExpertTier* const t = ops_->expert_tier(e);
-    const bool ahead = nc_ == 1 && !(t && t->peer());
+    const bool ahead = nc_ == 1 && !(t && t->peer()) && !m_.prompt_host().ring;
     return prefillp::chunk_bytes(d, c, tokens) + (ahead ? prefillp::stq_ahead_bytes(d, c) : 0) + prefillp::kMargin + (256ull << 20);
 }
 
