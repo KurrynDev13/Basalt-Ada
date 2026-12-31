@@ -32,7 +32,7 @@ constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the c
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
-constexpr int kStqAhead = 128;                     // experts of the next layer an STQ read on one card copies ahead of it
+constexpr int kStqAhead = 128;                     // experts of the next layer an STQ read on one card copies ahead of it, at most
 constexpr int kStqAheadFrom = 1024;                // ... in chunks of at least this many tokens
 constexpr int kStqStages = 8;                      // expert blobs staged for the STQ/EXL3 path, in flight at once
 constexpr int kRing = 5;                           // layers of file experts read ahead
@@ -247,6 +247,14 @@ inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d
 /// when it fits beside the margin (prefill_ffn.cpp), so it never costs a chunk its size.
 inline uint64_t stq_ahead_bytes(const Dims& d, int chunk) {
     return d.native_experts || d.stq_dq_bytes == 0 || chunk < kStqAheadFrom ? 0 : (uint64_t) kStqAhead * d.expert_blob_bytes;
+}
+
+/// How many experts of a layer of `rows` tokens to copy ahead. The layer waits for all of them, so the count is what the
+/// time before it holds and what the pick is worth: kStqAhead where the prompt's last chunk ran the layer (`history`: the
+/// pick goes by its rows), half of that on a prompt's first chunk, where the pick is the tier's order of use alone and fewer
+/// of the copies are used; never more than an expert for every 32 rows, which a short chunk's time holds.
+inline int stq_ahead_count(int rows, bool history) {
+    return std::min(history ? kStqAhead : kStqAhead / 2, std::max(rows / 32, 16));
 }
 
 /// The experts of a layer to copy ahead, at most `cap`, in the order they are copied: those the last chunk had rows for

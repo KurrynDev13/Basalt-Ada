@@ -657,8 +657,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
 void PrefillFfnImpl::stq_copy_ahead(int il, cudaStream_t st) {
     const int tl = il + 1 - tier_lo_;
     if (!tier_ || tl >= run_layers_ || (size_t) il + 1 >= m_.pack().experts.size()) return;
+    const std::vector<uint32_t>& seen = rows_seen_[(size_t) tl];
+    const bool history = std::any_of(seen.begin(), seen.end(), [](uint32_t r) { return r != 0; });
+    const int rows = (size_t) tl < layer_tokens_.size() ? layer_tokens_[(size_t) tl] : 0;
     const std::vector<int> want = prefillp::stq_ahead_pick(
-        rows_seen_[(size_t) tl], prefillp::kStqAhead,
+        seen, prefillp::stq_ahead_count(rows, history),
         [&](int e) {
             const core::ExpertTier::Source s = tier_->locate(tl, e);
             return !s.dev && !s.peer && s.pinned;

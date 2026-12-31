@@ -581,6 +581,10 @@ int main() {
         const std::vector<uint32_t> none(8, 0);                                            // a first chunk: the tier's order alone
         CHECK((stq_ahead_pick(none, 3, ram_only, ranked) == std::vector<int>{7, 6, 4}));
         CHECK((stq_ahead_pick(rows, 8, ram_only, [](int) { return 99; }) == std::vector<int>{1, 3, 6}));   // an id out of range is left
+        // the count: half the buffer on a prompt's first chunk, all of it after, an expert for every 32 rows at most
+        CHECK(stq_ahead_count(4096, false) == kStqAhead / 2 && stq_ahead_count(16384, false) == kStqAhead / 2);
+        CHECK(stq_ahead_count(16384, true) == kStqAhead && stq_ahead_count(4096, true) == kStqAhead);
+        CHECK(stq_ahead_count(kStqAheadFrom, false) == 32 && stq_ahead_count(2048, true) == 64 && stq_ahead_count(100, true) == 16);
         Dims sd;
         sd.native_experts = false;
         sd.stq_dq_bytes = 1;
