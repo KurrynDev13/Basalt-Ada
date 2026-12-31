@@ -103,7 +103,8 @@ basalt::prefill::iq::Geom PrefillFfnImpl::iq_geom(int il, const ExpertLayer& el,
 // what really is left beside the margin, and never costs a prompt its chunk size.  Without it the read is as before.
 void PrefillFfnImpl::take_ahead() {
     nx_tried_ = true;
-    if (!all_stq_ || m_.cards() != 1 || file_stride_ || cap_ < prefillp::kStqAheadFrom) return;
+    // not with a peer card: its planner prices the RAM experts, and one copied ahead would leave its list unpriced
+    if (!all_stq_ || m_.cards() != 1 || tier_->peer() || file_stride_ || cap_ < prefillp::kStqAheadFrom) return;
     const size_t bytes = slot_ * (size_t) prefillp::kStqAhead;
     const uint64_t margin = std::max<uint64_t>(prefillp::kMargin, tier_->free_floor());
     size_t free_b = 0, total_b = 0;
@@ -310,6 +311,7 @@ void PrefillFfnImpl::detach() {
         stq_reads_.wait(ignored);
     }
     primed_.clear();
+    forget_rows();   // the next prompt bound to this workspace may be another slot's
     if (copy_) cudaStreamSynchronize(copy_);
     for (auto ev : file_free_)
         if (ev) cudaEventSynchronize(ev);
