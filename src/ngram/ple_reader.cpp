@@ -198,11 +198,6 @@ struct Miss {
 
 constexpr size_t LANES = 3;          // readers beside this one for a wide ticket
 constexpr size_t WIDE_ROWS = 4000;   // missed rows from which a ticket is wide
-#ifdef _WIN32
-constexpr int LANE_WORKERS = 16;     // a lane's issuing threads: this platform's default
-#else
-constexpr int LANE_WORKERS = 64;     // the same without io_uring: a wide ticket has the threads of a lone reader
-#endif
 
 struct TicketState {
     uint32_t pending = 0;  // jobs not yet completed
@@ -600,7 +595,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
     // the table is a section of the model file, which the expert source maps and the loaders read
-    if (impl_->home ? !impl_->file.open_again(impl_->home->file, path, err, LANE_WORKERS)
+    if (impl_->home ? !impl_->file.open_again(impl_->home->file, path, err)
                     : !impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd))
         return false;
     impl_->path = path;

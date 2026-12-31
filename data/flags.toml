@@ -59,7 +59,7 @@ ple-row-cache.flag = {value = "N", type = "i64", default = 1048576, models = ["q
 ple-row-cache.help = "bounded cache of fetched n-gram rows (default {default}; 0 = off)"
 ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwen4-35B-A3B and DeepSeek V4.1. Bounded cache of fetched n-gram rows with `--ple-io direct`. Row size depends on the pack. The index uses 8 bytes per slot up front; row data is allocated as the cache fills. `--ple-io ram` loads the table instead."}
 ple-inflight.flag = {value = "N", type = "int", default = 256, models = ["qwen4exp"]}
-ple-inflight.help = "outstanding SSD reads a reader (default {default})"
+ple-inflight.help = "outstanding SSD reads per reader (default {default})"
 ple-inflight.doc = {type = "integer, at least 1", default = "256", text = "Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`, for each reader: a wide ticket is read by four, so up to four times as many can be out."}
 ple-delay-us.flag = {value = "U", type = "f64", default = 0.0, models = ["qwen4exp"], by_hand = true}
 ple-delay-us.help = "fault injection: each row read completes no earlier than U us"

@@ -571,7 +571,9 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
 
 bool DirectFile::open_again(const DirectFile& other, const std::string& path, std::string& err, int workers) {
     if (!other.is_open()) { err = "DirectFile: not open: " + path; return false; }
-    return open(path, err, workers, other.impl_->no_buffering ? FileCache::Bypass : FileCache::Use, other.impl_->fd);
+    // without io_uring a lone file has 256 issuing threads; one of several on the same file has a quarter of them
+    const FileCache cache = other.impl_->no_buffering ? FileCache::Bypass : FileCache::Use;
+    return open(path, err, workers == 0 ? 64 : workers, cache, other.impl_->fd);
 }
 
 bool DirectFile::finish_open(const std::string& path, std::string& err, int workers) {
