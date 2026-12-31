@@ -430,6 +430,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
+    if (routed_stage_ != kRoutedStage) routed_stage_ = kRoutedStage, judge_routed();   // the read before may have narrowed it
     routed_ = most > 0 && rows <= rows_ && routed_pays(rows);
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
     // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
@@ -495,7 +496,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // without partial_lend (homes on the card, or non-VMM copies), borrow only the needed tail of ext_ as
         // temporary scratch first; fall back to shrinking all ext_ slots if even the full ext_ tail is not enough.
         if (ext_eligible && !skip_shrink) {
-            if (tier->lend_ext(own + loan_extra, NL, slot, routed_ ? kRoutedStage : sliced_ ? slice_ : selective_ ? iq::kGroup : 0)) {
+            if (tier->lend_ext(own + loan_extra, NL, slot, routed_ ? routed_stage_ : sliced_ ? slice_ : selective_ ? iq::kGroup : 0)) {
                 ext_lent = true;
                 ext_guard.active = true;
                 extra = loan_extra;
@@ -548,6 +549,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             tail_rows = 0;              // a rider asks: its first pass is the first of the passes the chunks spread over evenly
             const int total = (total_rows + rows_ - 1) / rows_, passes = (total + pass_limit() - 1) / pass_limit();
             extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (total + passes - 1) / passes) - 1) * rows_ * pass_row_bytes(g) : 0;
+            round = -1;
+            continue;
+        }
+        if (!lent && routed_ && routed_stage_ > kRoutedStageMin) {
+            // No room for the routed read's staging beside its buffers: half the staging first, where the estimate still has the
+            // read pay with the pool computing what the narrower halves no longer hold. A sliced pass copies every expert in.
+            routed_stage_ = kRoutedStageMin, judge_routed();
+            routed_ = routed_pays(rows);
             round = -1;
             continue;
         }
@@ -624,6 +633,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // streams above the floor), the allocations fit outside it. Protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
     const uint64_t sav = saved();   // (slices spent the savings on their width)
+    // a read that was narrowed and is a pass after all leaves no narrow stage behind: these buffers may serve a later read
+    if (!routed_ && routed_stage_ != kRoutedStage) routed_stage_ = kRoutedStage, judge_routed();
     stage_n_ = stage_of(most);
     small_ = routed_;   // neither its staging nor its tables hold what a pass needs
     uint64_t free_out_b = 0, need_outside = 1;

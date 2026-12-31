@@ -191,6 +191,7 @@ public:
     // copies. A read goes this way when the measured link, pool and card say it takes less than copying all of them in
     // (routed_split.hpp), so a fast link keeps it to short reads or to none.
     static constexpr int kRoutedStage = 128;    // the experts a staging half holds then: a layer copies in up to two halves
+    static constexpr int kRoutedStageMin = 64;  // and the half a card without room for that is asked for before the read is given up
     /// Whether a read of `rows` rows pays as a routed one.
     bool routed_pays(int rows);
     /// Before a read: its pieces are judged by what is measured and off the card now.
@@ -277,6 +278,7 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;       // the experts a bank holds
+    int routed_stage_ = kRoutedStage;   // the experts a routed read's staging half holds in this read
     // With --prompt-tight-staging and no room for two layers' staging, a layer is staged and multiplied in slices of at most
     // slice_ experts off the card, one bank a slice. A layer's experts are then never all on the card, so the chunks of a pass
     // cannot run them in turn: every chunk chooses its experts first, then each slice serves all their rows (experts_pass).
