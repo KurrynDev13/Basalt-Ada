@@ -54,11 +54,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("engine")
     ap.add_argument("model")
-    ap.add_argument("--grid", type=int, choices=(4096, 8192), default=8192, help="expected solo admission grid size")
+    ap.add_argument("--grid", type=int, choices=(4096, 8192, 16384), default=16384, help="expected solo admission grid size")
     args, extra = ap.parse_known_args()
     if extra and extra[0] == "--":
         extra = extra[1:]
-    prompt = [5] * 4096 + [9, 12] + [6] * 28672 + [9, 13, 5]
+    prompt = [5] * 4096 + [9, 12] + [6] * 32768 + [9, 13, 5]
     short = [10] * 200 + [9, 13, 5]
     with tempfile.TemporaryDirectory(prefix="deepseek_admission_") as tmp:
         log = Path(tmp) / "engine.log"
@@ -71,7 +71,7 @@ def main():
             asked, at = False, -1
             while True:
                 f = eng.read().split()
-                if f[0] == "PP" and int(f[1]) >= 8192 and not asked:
+                if f[0] == "PP" and int(f[1]) >= args.grid and not asked:
                     eng.send("BYIELD 1")
                     asked = True
                 elif f[0] == "YIELDED":
@@ -80,7 +80,7 @@ def main():
                 elif f[0] in ("T", "BT"):
                     raise AssertionError("long admission answered before yielding")
                 elif f[0] == "BADM":
-                    assert f[1:] == ["1", "0"] and asked and 8192 <= at < len(prompt) - 1, (f, at)
+                    assert f[1:] == ["1", "0"] and asked and args.grid <= at < len(prompt) - 1, (f, at)
                     assert at % args.grid == 0, at
                     break
             print(f"secondary admission yielded at {at}", flush=True)
