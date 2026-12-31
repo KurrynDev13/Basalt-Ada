@@ -153,8 +153,6 @@ struct CommonOptions {
     /// and proposes from a flat table of the n-gram windows of its history, competing with the suffix drafter through
     /// the draft policy (basalt/spec/ngram_pool.hpp).
     int ngram_draft = model::flag_default::ngram_draft;
-    /// --ngram-draft on the command line.
-    bool ngram_draft_given = false;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     /// Read by the models with an MTP; the serve INFO line reports it for every model.
     int mtp_max_t = model::flag_default::mtp_max_t;
