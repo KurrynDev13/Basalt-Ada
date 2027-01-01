@@ -250,7 +250,7 @@ uint64_t Session::prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens
         const uint64_t avail_pool = pool_free + m_.idle_kept_bytes(this);
         if (grow > avail_pool && (!have_idle || idle_pool > 0)) return grow - avail_pool;
     }
-    // Short prompts run through decode windows rather than PromptPath::begin().
+    // Short prompts run as decode windows, or routed in the room there is: they ask for none.
     if (prompt_tokens <= read_from()) return 0;
     if (have_idle && idle_vram == 0) return 0;
     core::ExpertTier* const t = m_.tier();

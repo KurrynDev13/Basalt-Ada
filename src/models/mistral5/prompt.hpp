@@ -96,7 +96,7 @@ public:
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
     /// Slices plan their passes over `left` rows, the read's rows to go (these included).
-    /// On a memory shortage, restore the tier and set windows for the rest of this read.
+    /// On a memory shortage, restore the tier and set windows for the rest of this read. A short rest of a sliced read sets windows too.
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int left = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }

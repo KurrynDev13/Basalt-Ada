@@ -119,8 +119,8 @@ with slices for every read over 320 rows:
 | Top-1 agreement | 97.89 ± 0.14 % | 97.66 ± 0.17 % |
 | PPL ratio | 1.0043 ± 0.0004 | 1.0057 ± 0.0006 |
 
-Paired, with the flag against without: mean KLD +0.00132 ± 0.00027, top-1 −0.23 ± 0.08 points. On a card without room
-for two layers' staging, reads of up to 1,024 rows run as decode windows since then ([prompt](../models/mistral5.md#prompt-and-decode)).
+Paired, with the flag against without: mean KLD +0.00132 ± 0.00027, top-1 −0.23 ± 0.08 points. Since then reads
+of up to 1,024 rows are not sliced ([prompt](../models/mistral5.md#prompt-and-decode)).
 
 ## Tensor mode
 
