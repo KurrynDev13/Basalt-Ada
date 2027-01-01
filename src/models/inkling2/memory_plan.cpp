@@ -116,6 +116,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "--kv zha needs one session, one GPU and --spec 0";
         return;
     }
+    if (g.hierarchical && ask.context > 0 && (ask.context < 1024 || ask.context > (1 << 20))) {
+        p.reason = "--kv zha needs a context of 1024..1048576";   // as zha::Cache::init refuses it at load
+        return;
+    }
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const bool fp8 = ask.kv == "fp8", int8 = ask.kv == "int8" || g.hierarchical, nvfp4 = ask.kv == "nvfp4";
     const uint64_t gran = core::vmm::granularity();
