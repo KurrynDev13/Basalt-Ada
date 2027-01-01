@@ -127,13 +127,19 @@ void PrefillFfnImpl::take_ahead() {
 }
 
 bool PrefillFfnImpl::drop_ahead() {
-    if (!nx_buf_) return false;
-    cudaDeviceSynchronize();   // nothing queued reads or fills it
-    cudaFree(nx_buf_);
-    dev_.erase(std::remove(dev_.begin(), dev_.end(), (void*) nx_buf_), dev_.end());
-    nx_buf_ = nullptr;
-    nx_layer_ = -1;
-    return true;
+    const bool held = nx_buf_ != nullptr;
+    if (held) {
+        cudaDeviceSynchronize();   // nothing queued reads or fills it
+        cudaFree(nx_buf_);
+        dev_.erase(std::remove(dev_.begin(), dev_.end(), (void*) nx_buf_), dev_.end());
+        nx_buf_ = nullptr;
+        nx_layer_ = -1;
+    }
+    for (cudaEvent_t* ev : {&nx_ready_, &nx_free_}) {
+        if (*ev) cudaEventDestroy(*ev);
+        *ev = nullptr;
+    }
+    return held;
 }
 
 bool PrefillFfnImpl::init(std::string& err) {

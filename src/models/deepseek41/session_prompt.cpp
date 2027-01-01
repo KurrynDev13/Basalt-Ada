@@ -428,6 +428,8 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
         if (c == nc_) return true;
         // a kept prompt workspace's copy-ahead buffer is room the caches may have: once, then the growth is tried again
         if (pass || !prefill_ || !prefill_->drop_ahead()) return false;
+        basalt::log::info("basalt deepseek41", "copies ahead given back: the caches need their room at %lld positions",
+                          (long long) positions);
         err.clear();
     }
 }
