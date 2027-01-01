@@ -131,6 +131,8 @@ reference probabilities:
 | Top-1 agreement | 97.15 % | 96.79 % | 96.82 % |
 | NLL of the true token | 0.2707 | 0.2752 | 0.2756 |
 
+In each routed column 205 of the 206 prompts were read routed; the scores cover all 206.
+
 Paired, routed against the windows before, 95% intervals: mean KLD +0.0019 (0.0015 to 0.0023), top-1 −0.35 points (−0.60 to
 −0.11), NLL +0.0045 (0.0032 to 0.0058), a PPL ratio of 1.0045. With the flag against without: KLD −0.0003 (−0.0007 to
 +0.0001), top-1 −0.03 points (−0.27 to +0.21).
