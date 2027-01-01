@@ -116,7 +116,7 @@ void PrefillFfnImpl::take_ahead() {
     if (on) {
         nx_slot_.assign((size_t) g_.n_expert, -1);
         rows_seen_.assign((size_t) g_.n_layers, std::vector<uint32_t>((size_t) g_.n_expert, 0));
-        basalt::log::info("basalt deepseek41", "prompt chunks of %d: copies ahead: %d experts a layer, %zu MiB", cap_,
+        basalt::log::info("basalt deepseek41", "prompt chunks of %d: copies ahead: up to %d experts a layer, %zu MiB", cap_,
                           prefillp::kStqAhead, bytes >> 20);
     } else {
         nx_buf_ = nullptr;   // one that was allocated is freed with the other buffers
