@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <climits>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -30,6 +31,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(__NR_io_uring_register) && \
     defined(IO_URING_OP_SUPPORTED)
 #define BASALT_HAS_IO_URING 1
@@ -348,14 +350,42 @@ struct DirectFile::Impl {
     };
     static constexpr unsigned kShards = 8;
     static constexpr uint32_t kShardDepth = 64;
-    static constexpr size_t kOwnDepth = 16;              // reads in flight up to which the caller's own ring takes them:
-                                                         // a shard costs a thread switch, a long one on a busy machine
+    static constexpr size_t kOwnDepth = 16;              // shard gate on encrypted/virtual/unknown mounts
+    static constexpr size_t kPhysicalOwnDepth = 256;     // shard gate on unencrypted physical/LVM block devices
     static constexpr size_t kShardBatch = 8;             // fewer small reads than this are not worth another shard
-    static constexpr uint32_t kLargeRead = 256u << 10;   // a read this long is worth a shard by itself
+    static constexpr uint32_t kLargeRead = 256u << 10;   // a read this long is worth a shard on encrypted mounts
+    size_t own_depth = kOwnDepth;
     std::vector<std::unique_ptr<Shard>> shards;          // started by the first load that wants them
     bool shards_tried = false;
     size_t next_shard = 0;
     size_t outstanding = 0;                              // accepted and not yet handed out by `wait`
+
+    /// Direct physical block devices and unencrypted LVM volumes do not run per-completion dm-crypt
+    /// decryption, so keeping their bursts on the caller's own ring avoids shard wakeup hops.
+    static bool is_unencrypted_physical_block(dev_t dev) {
+        char base[96];
+        std::snprintf(base, sizeof base, "/sys/dev/block/%u:%u", major(dev), minor(dev));
+        struct stat st{};
+        if (::stat(base, &st) != 0) return false;
+        char sub[128];
+        std::snprintf(sub, sizeof sub, "%s/dm", base);
+        if (::stat(sub, &st) == 0) {
+            std::snprintf(sub, sizeof sub, "%s/dm/uuid", base);
+            const int ufd = ::open(sub, O_RDONLY | O_CLOEXEC);
+            if (ufd < 0) return false;
+            char uuid[64]{};
+            const ssize_t ulen = ::read(ufd, uuid, sizeof uuid - 1);
+            ::close(ufd);
+            return ulen >= 4 && std::memcmp(uuid, "LVM-", 4) == 0;
+        }
+        std::snprintf(sub, sizeof sub, "%s/md", base);
+        if (::stat(sub, &st) == 0) return false;
+        char link[256];
+        const ssize_t n = ::readlink(base, link, sizeof link - 1);
+        if (n <= 0) return false;
+        link[n] = '\0';
+        return std::strstr(link, "/devices/virtual/") == nullptr;
+    }
 
     void shard_loop(Shard& s) {
         Uring& u = s.ring;
@@ -423,6 +453,7 @@ struct DirectFile::Impl {
         shards_tried = false;
         next_shard = 0;
         outstanding = 0;
+        own_depth = kOwnDepth;
         uring.close_ring(no_buffering);
     }
 
@@ -436,8 +467,9 @@ struct DirectFile::Impl {
 
     /// Hands the reads to the shards when that is the faster way. False: they are the caller's ring's.
     bool submit_to_shards(const ReadRequest* reqs, size_t count) {
-        const bool large = std::any_of(reqs, reqs + count, [](const ReadRequest& r) { return r.length >= kLargeRead; });
-        if (!large && outstanding + count <= kOwnDepth) return false;
+        const bool large = own_depth < kPhysicalOwnDepth &&
+                           std::any_of(reqs, reqs + count, [](const ReadRequest& r) { return r.length >= kLargeRead; });
+        if (!large && outstanding + count <= own_depth) return false;
         start_shards();
         Shard* s = live_shard();
         if (s == nullptr) return false;
@@ -574,6 +606,7 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
+    impl_->own_depth = Impl::is_unencrypted_physical_block(st.st_dev) ? Impl::kPhysicalOwnDepth : Impl::kOwnDepth;
     if (impl_->uring.init(512)) return true;
 #endif
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
