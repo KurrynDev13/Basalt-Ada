@@ -475,35 +475,38 @@ int main() {
         check(cudaDeviceSynchronize(), "kept experts");
         const bool same_e = o1.down() == o2.down() && hq1.down() == hq2.down();
 
-        constexpr int kAll = 128, kKeep = 32;
-        std::vector<float> rw((size_t) kAll * kIn), rb(kAll);
-        for (float& v : rw) v = 0.02f * nd(rng);
-        for (float& v : rb) v = 0.1f * nd(rng);
-        std::vector<int> rk;
-        for (int e = 0; e < kAll; ++e)
-            if (rng() % 4 == 0 && (int) rk.size() < kKeep) rk.push_back(e);
-        for (int e = 0; (int) rk.size() < kKeep; ++e)
-            if (!std::binary_search(rk.begin(), rk.end(), e)) { rk.push_back(e); std::sort(rk.begin(), rk.end()); }
-        std::vector<float> masked = rb, krw((size_t) kKeep * kIn), krb(kKeep);
-        for (int e = 0; e < kAll; ++e)
-            if (!std::binary_search(rk.begin(), rk.end(), e)) masked[(size_t) e] = -INFINITY;
-        for (int i = 0; i < kKeep; ++i) {
-            std::memcpy(&krw[(size_t) i * kIn], &rw[(size_t) rk[(size_t) i] * kIn], (size_t) kIn * 4);
-            krb[(size_t) i] = rb[(size_t) rk[(size_t) i]];
+        constexpr int kAll = 128;
+        bool same_r = true;
+        for (const int n_keep : {16, 32}) {   // a part of one 32-thread router block, and a whole one
+            std::vector<float> rw((size_t) kAll * kIn), rb(kAll);
+            for (float& v : rw) v = 0.02f * nd(rng);
+            for (float& v : rb) v = 0.1f * nd(rng);
+            std::vector<int> rk;
+            for (int e = 0; e < kAll; ++e)
+                if (rng() % 4 == 0 && (int) rk.size() < n_keep) rk.push_back(e);
+            for (int e = 0; (int) rk.size() < n_keep; ++e)
+                if (!std::binary_search(rk.begin(), rk.end(), e)) { rk.push_back(e); std::sort(rk.begin(), rk.end()); }
+            std::vector<float> masked = rb, krw((size_t) n_keep * kIn), krb(n_keep);
+            for (int e = 0; e < kAll; ++e)
+                if (!std::binary_search(rk.begin(), rk.end(), e)) masked[(size_t) e] = -INFINITY;
+            for (int i = 0; i < n_keep; ++i) {
+                std::memcpy(&krw[(size_t) i * kIn], &rw[(size_t) rk[(size_t) i] * kIn], (size_t) kIn * 4);
+                krb[(size_t) i] = rb[(size_t) rk[(size_t) i]];
+            }
+            Dev<float> drw(rw), dmb(masked), dkrw(krw), dkrb(krb), l1((size_t) kT * kAll), l2((size_t) kT * n_keep), w1(kT * kK), w2(kT * kK);
+            Dev<int32_t> i1(kT * kK), i2(kT * kK);
+            RouterArgs ra;
+            ra.n_embd = kIn;
+            ra.k = kK;
+            ra.n_expert = kAll;
+            router(dx.p, drw.p, dmb.p, kT, ra, l1.p, i1.p, w1.p, nullptr);
+            ra.n_expert = n_keep;
+            router(dx.p, dkrw.p, dkrb.p, kT, ra, l2.p, i2.p, w2.p, nullptr);
+            check(cudaDeviceSynchronize(), "kept router");
+            const auto gi1 = i1.down(), gi2 = i2.down();
+            same_r = same_r && w1.down() == w2.down();
+            for (int p = 0; p < kT * kK; ++p) same_r = same_r && gi2[p] >= 0 && gi2[p] < n_keep && gi1[p] == rk[(size_t) gi2[p]];
         }
-        Dev<float> drw(rw), dmb(masked), dkrw(krw), dkrb(krb), l1((size_t) kT * kAll), l2((size_t) kT * kKeep), w1(kT * kK), w2(kT * kK);
-        Dev<int32_t> i1(kT * kK), i2(kT * kK);
-        RouterArgs ra;
-        ra.n_embd = kIn;
-        ra.k = kK;
-        ra.n_expert = kAll;
-        router(dx.p, drw.p, dmb.p, kT, ra, l1.p, i1.p, w1.p, nullptr);
-        ra.n_expert = kKeep;
-        router(dx.p, dkrw.p, dkrb.p, kT, ra, l2.p, i2.p, w2.p, nullptr);
-        check(cudaDeviceSynchronize(), "kept router");
-        const auto gi1 = i1.down(), gi2 = i2.down();
-        bool same_r = w1.down() == w2.down();
-        for (int p = 0; p < kT * kK; ++p) same_r = same_r && gi2[p] >= 0 && gi2[p] < kKeep && gi1[p] == rk[(size_t) gi2[p]];
         std::printf("%-22s experts %s, router %s\n", "kept against whole", same_e ? "bit for bit" : "DIFFER", same_r ? "bit for bit" : "DIFFER");
         if (!same_e || !same_r) ++failures;
     }
