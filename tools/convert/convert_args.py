@@ -24,7 +24,9 @@ def parse_args(description):
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: checkpoint directory (with --dfly --into: BF16 drafter config)")
-    ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+    ap.add_argument("--verify", metavar="PACK.basalt",
+                    help="check PACK against --gguf, a Mistral 5 or Muse Glimmer --checkpoint, or Muse Glimmer --exl3 "
+                         "(checksums, metadata, tokenizer and tensor bytes). Include the same --drafter for Muse Glimmer")
     ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
     ap.add_argument("--engram", metavar="FILE", help="Hy4.1-flash GSQ-RCO companion Engram GGUF")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly drafter in safetensors, or a GGUF for GSQ-RCO and --into")
@@ -105,13 +107,15 @@ def parse_args(description):
     ap.add_argument("--stream-shards", action="store_true",
                     help="with a DeepSeek-V4.1 --checkpoint: shards arrive in file order and are deleted once used")
     ap.add_argument("--exl3", metavar="DIR",
-                    help="an EXL3 checkpoint: with --sections-from, the language model is read from it")
+                    help="an EXL3 checkpoint for the language model; Muse Glimmer 1.5 needs no --sections-from")
     ap.add_argument("--chat-template", metavar="FILE",
                     help="with --exl3: FILE becomes the pack's chat template instead of --sections-from's")
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
+    ap.add_argument("--drafter", metavar="DIR", help="with Muse Glimmer --exl3: the matching EXL3 DFlash 2 drafter "
+                    "(config.json and model.safetensors) for conversion or verification; with a Muse Glimmer --checkpoint: "
+                    "the NVFP4 DFlash 2 drafter; with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
@@ -133,7 +137,8 @@ def parse_args(description):
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
-                    help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
+                    help="with --gguf (except inkling2) or a Muse Glimmer --exl3: print each section's offset and size "
+                         "without writing the output pack")
     a = ap.parse_args()
     if a.vision_from and not Path(a.vision_from).is_dir():
         ap.error(f"missing input: {a.vision_from}")
@@ -152,8 +157,16 @@ def parse_args(description):
             ap.error("--no-checkpoint-mtp needs a Qwen4 MoE checkpoint")
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
-    if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
-                   or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k):
+    glimmer_exl3 = a.exl3 and checkpoint_model_type(Path(a.exl3)) == "muse_glimmer"
+    if glimmer_exl3:
+        takes = {"exl3", "drafter", "out", "name", "workers", "force", "dry_run", "verify", "max_part_gb"}
+        if bool(a.out) == bool(a.verify) \
+                or any(v != ap.get_default(k) for k, v in vars(a).items() if k not in takes):
+            ap.error("a Muse Glimmer --exl3 takes --out or --verify, with --drafter, --name, --dry-run and --force")
+        if a.drafter and not Path(a.drafter).is_dir():
+            ap.error(f"missing input: {a.drafter}")
+    elif a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
+                     or a.experts_mxfp8 or a.mlp_nvfp4 or a.dense_q6k):
         ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --ngram-from-base, --name, "
                          "--workers and --force, and no other operation")
     if a.chat_template and not a.exl3:
@@ -164,10 +177,11 @@ def parse_args(description):
         ap.error("--dense-q6k needs --nvfp4; --experts-q5k takes a Hy4.1 BF16 GGUF, without --nvfp4 or --verify")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a --checkpoint (gemma4 or Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
+    a.glimmer_exl3 = glimmer_exl3
     a.trunk_bf16 = (a.trunk == "bf16")
     if a.dry_run and (
         a.mtp or a.splice or a.into or a.roll_back or a.undo_dir or a.verify
         or (not a.gguf and not (a.requant_dense_q6k or a.exl3 or a.checkpoint))
     ):
-        ap.error("--dry-run goes with --gguf conversion only")
+        ap.error("--dry-run goes with --gguf or a Muse Glimmer --exl3 conversion only")
     return ap, a

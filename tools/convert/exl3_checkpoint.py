@@ -47,15 +47,15 @@ EXPERT = re.compile(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\
 class Exl3Checkpoint(C.Checkpoint):
     """checkpoint.Checkpoint of an EXL3 directory: quant_method exl3, every model shard present, mul1 markers."""
 
-    def __init__(self, d):
-        super().__init__(d)
+    def __init__(self, d, single=False):
+        super().__init__(d, single=single)
         q = self.config.get("quantization_config") or {}
         if q.get("quant_method") != "exl3":
             raise S.ConvertError(f"{self.dir / 'config.json'}: quantization_config.quant_method is "
                                  f"{q.get('quant_method')!r}, expected exl3")
         self.quant = q
         self._check_extents()
-        n = int(re.fullmatch(r"model-\d+-of-(\d+)\.safetensors", self.shards[0].name).group(1))
+        n = 1 if single else int(re.fullmatch(r"model-\d+-of-(\d+)\.safetensors", self.shards[0].name).group(1))
         if n != len(self.shards):
             raise S.ConvertError(f"{self.dir}: {len(self.shards)} of {n} model shards")
         self._check_markers()

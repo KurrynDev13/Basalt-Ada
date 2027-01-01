@@ -82,6 +82,12 @@ class DryWriter:
     def close(self):
         pass
 
+    def report(self, out):
+        print(f"dry run: {'section':<28} {'offset':>16} {'bytes':>16}")
+        for name, off, size, _ in self.entries:
+            print(f"         {name:<28} {off:>16} {size:>16}")
+        print(f"dry run: {len(self.entries)} sections, {self.pos} bytes ({self.pos / (1 << 30):.3f} GiB) -> {out}")
+
 
 class Job:
     def __init__(self, writer: ModelWriter):
