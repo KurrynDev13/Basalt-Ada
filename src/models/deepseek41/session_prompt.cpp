@@ -422,9 +422,14 @@ void Session::lend_tiers(uint64_t need_bytes) {
 }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {
-    for (int c = 0; c < nc_; ++c)
-        if (!op_[(size_t) c]->ensure_positions(positions, err)) return false;
-    return true;
+    for (int pass = 0;; ++pass) {
+        int c = 0;
+        while (c < nc_ && op_[(size_t) c]->ensure_positions(positions, err)) ++c;
+        if (c == nc_) return true;
+        // a kept prompt workspace's copy-ahead buffer is room the caches may have: once, then the growth is tried again
+        if (pass || !prefill_ || !prefill_->drop_ahead()) return false;
+        err.clear();
+    }
 }
 
 // A prompt that cannot run gives its workspaces back and lets the tier take the memory again, so the engine holds

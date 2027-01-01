@@ -58,6 +58,8 @@ public:
     virtual void detach() = 0;
     /// A prompt starts: the workspaces forget what the last one's chunks routed (PrefillFfn::forget_rows).
     virtual void forget_rows() {}
+    /// The caches need room: the workspaces give their copy-ahead buffers back (PrefillFfn::drop_ahead). False: none held.
+    virtual bool drop_ahead() { return false; }
 };
 
 /// `ops` and `stream` (a cudaStream_t) outlive the result.

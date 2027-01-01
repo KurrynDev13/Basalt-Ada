@@ -119,11 +119,21 @@ void PrefillFfnImpl::take_ahead() {
         basalt::log::info("basalt deepseek41", "prompt chunks of %d: copies ahead: up to %d experts a layer, %zu MiB", cap_,
                           prefillp::kStqAhead, bytes >> 20);
     } else {
-        nx_buf_ = nullptr;   // one that was allocated is freed with the other buffers
+        drop_ahead();   // taken, but an event was not
         basalt::log::info("basalt deepseek41", "prompt chunks of %d: no copies ahead: %zu MiB free, they need %zu MiB beside %zu MiB",
                           cap_, free_b >> 20, bytes >> 20, (size_t) (margin >> 20));
         if (!known || room) cudaGetLastError();   // a call of ours failed: the read goes on without the buffer
     }
+}
+
+bool PrefillFfnImpl::drop_ahead() {
+    if (!nx_buf_) return false;
+    cudaDeviceSynchronize();   // nothing queued reads or fills it
+    cudaFree(nx_buf_);
+    dev_.erase(std::remove(dev_.begin(), dev_.end(), (void*) nx_buf_), dev_.end());
+    nx_buf_ = nullptr;
+    nx_layer_ = -1;
+    return true;
 }
 
 bool PrefillFfnImpl::init(std::string& err) {

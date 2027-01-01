@@ -124,6 +124,7 @@ public:
     void forget_rows() override {
         for (auto& layer : rows_seen_) std::fill(layer.begin(), layer.end(), 0u);
     }
+    bool drop_ahead() override;
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
