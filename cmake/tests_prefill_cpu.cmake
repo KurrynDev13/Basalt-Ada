@@ -197,7 +197,10 @@ if(BUILD_TESTING)
     tests/kernels/native_expert_parity_gpu_pair.cpp
     tests/kernels/native_expert_parity_mxfp4.cpp
     tests/kernels/native_expert_parity_gateless.cpp
+    tests/kernels/native_expert_parity_nmx.cpp
+    tests/kernels/native_expert_parity_relu2.cu
     tests/kernels/native_expert_parity_lead_peer.cpp)
+  set_target_properties(native_expert_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   if(BASALT_BUILD_BENCH)

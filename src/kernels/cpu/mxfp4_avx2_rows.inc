@@ -315,7 +315,255 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     }
 }
 
+// Mistral 5 W_up: four 32-value blocks map to eight consecutive CUDA lanes.
+// Pack the half-block sums in SIMD registers without converting or changing any integer code.
+struct alignas(32) Mistral5UpGroup {
+    TokBlk q[4];
+    __m256 d;
+};
+
+inline __m256i mistral5_up_dot(__m256i w, const TokBlk& x) {
+#if BASALT_MXFP4_VNNI
+    return _mm256_dpbusd_avx_epi32(x.seed, w, x.y);
+#else
+    return _mm256_add_epi32(x.seed, _mm256_madd_epi16(_mm256_maddubs_epi16(w, x.y), _mm256_set1_epi16(1)));
+#endif
+}
+
+inline __m256 mistral5_up_dup(__m128 v) {
+    // Duplicate the scale of each block for its two half-block dots.
+    return _mm256_permutevar8x32_ps(_mm256_castps128_ps256(v), _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
+}
+
+template<int NT, int MODE>
+inline void mistral5_up_group(const block_mxfp4* row, const Mistral5UpGroup* x, __m256* acc) {
+    const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
+    const __m256i mask = _mm256_set1_epi8(15);
+    const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
+    const __m256i w0 = decode_blk(row, values, mask, nibble);
+    const __m256i w1 = decode_blk(row+1, values, mask, nibble);
+    const __m256i w2 = decode_blk(row+2, values, mask, nibble);
+    const __m256i w3 = decode_blk(row+3, values, mask, nibble);
+    const __m256 dw = mistral5_up_dup(_mm_setr_ps(kE8m0Lut.v[row[0].e], kE8m0Lut.v[row[1].e],
+                                               kE8m0Lut.v[row[2].e], kE8m0Lut.v[row[3].e]));
+    for (int t = 0; t < NT; ++t) {
+        const __m256i p01 = _mm256_hadd_epi32(mistral5_up_dot(w0,x[t].q[0]), mistral5_up_dot(w1,x[t].q[1]));
+        const __m256i p23 = _mm256_hadd_epi32(mistral5_up_dot(w2,x[t].q[2]), mistral5_up_dot(w3,x[t].q[3]));
+        // Add the low and high nibble contributions; lanes are [b0p0,b0p1,...,b3p1].
+        const __m128i q01 = _mm_add_epi32(_mm256_castsi256_si128(p01), _mm256_extracti128_si256(p01,1));
+        const __m128i q23 = _mm_add_epi32(_mm256_castsi256_si128(p23), _mm256_extracti128_si256(p23,1));
+        const __m256i sums = _mm256_inserti128_si256(_mm256_castsi128_si256(q01), q23, 1);
+        const __m256 scale = _mm256_mul_ps(dw, x[t].d);
+        const __m256 dots = _mm256_cvtepi32_ps(sums);
+        // Keep the V1 FMA order; MODE 2 adds the independent upper-half lanes by a separate FP32 add.
+        if constexpr (MODE == 0) acc[t] = _mm256_fmadd_ps(scale,dots,_mm256_setzero_ps());
+        else if constexpr (MODE == 1) acc[t] = _mm256_fmadd_ps(scale,dots,acc[t]);
+        else acc[t] = _mm256_add_ps(acc[t],_mm256_fmadd_ps(scale,dots,_mm256_setzero_ps()));
+    }
+}
+
+template<int NT>
+void mistral5_up_rows(const uint8_t* w, size_t row_bytes, const void* const* act, float* const* out, int r0, int r1) {
+    const __m256i bias = _mm256_set1_epi8(12);
+    Mistral5UpGroup q[6][NT];
+    // Prepare the same signed Q8 data once for each token; share decoded weights across tokens.
+    for (int g = 0; g < 6; ++g) {
+        for (int t = 0; t < NT; ++t) {
+            const auto* a = static_cast<const block_q8_0*>(act[t]) + 4*g;
+            for (int b = 0; b < 4; ++b) {
+                auto& z = q[g][t].q[b];
+                z.y = _mm256_loadu_si256((const __m256i*) a[b].qs);
+#if BASALT_MXFP4_VNNI
+                const __m256i zero = _mm256_setzero_si256();
+                z.seed = _mm256_sub_epi32(zero,_mm256_dpbusd_avx_epi32(zero,bias,z.y));
+#else
+                z.seed = _mm256_madd_epi16(_mm256_maddubs_epi16(bias,z.y),_mm256_set1_epi16(-1));
+#endif
+            }
+            q[g][t].d = mistral5_up_dup(_mm_setr_ps(h2f(a[0].d),h2f(a[1].d),h2f(a[2].d),h2f(a[3].d)));
+        }
+    }
+    for (int r = r0; r < r1; ++r) {
+        const auto* row = reinterpret_cast<const block_mxfp4*>(w+size_t(r)*row_bytes);
+        __m256 lo[NT], hi[NT];
+        row_ahead(row);
+        // CUDA lanes 0..7: blocks 0..3 + 16..19, then XOR-16 adds blocks 8..11.
+        mistral5_up_group<NT,0>(row,q[0],lo);
+        mistral5_up_group<NT,1>(row+16,q[4],lo);
+        mistral5_up_group<NT,2>(row+8,q[2],lo);
+        // CUDA lanes 8..15: blocks 4..7 + 20..23, then XOR-16 adds blocks 12..15.
+        mistral5_up_group<NT,0>(row+4,q[1],hi);
+        mistral5_up_group<NT,1>(row+20,q[5],hi);
+        mistral5_up_group<NT,2>(row+12,q[3],hi);
+        // XOR-8 followed by XOR-4,2,1 is the V1 reduction, performed without scalar lane traffic.
+        for (int t = 0; t < NT; ++t) out[t][r] = hsum8(_mm256_add_ps(lo[t],hi[t]));
+    }
+}
+
+// The main-card CUDA Sparse kernel splits 128 groups into eight contiguous 16-group ranges.
+// It accumulates exact signed integer dots within each group, then FMA per group, then adds the eight warp sums in order.
+constexpr int kSpNanoRows = 768;
+constexpr int kSpNanoGroups = 128;
+constexpr int kSpNanoWarpGroups = 16;
+constexpr size_t kSpNanoGBytes = size_t(kSpNanoRows)*17;
+constexpr size_t kSpNanoColStride = kSpNanoRows/2;
+template<int NT> struct SpNanoPlan {
+    uint8_t col[32];
+    int count;
+    int32_t q4[NT][8];
+    int seed[NT];
+    bool active[NT];
+    float d[NT];
+};
+
+template<int NT>
+void sp_nano_plan(const void* const* hq, SpNanoPlan<NT>* plans) {
+    for (int g = 0; g < kSpNanoGroups; ++g) {
+        auto& p = plans[g];
+        uint32_t mask = 0;
+        const block_q8_0* a[NT];
+        for (int t = 0; t < NT; ++t) {
+            a[t] = static_cast<const block_q8_0*>(hq[t])+g;
+            const auto v = _mm256_loadu_si256((const __m256i*) a[t]->qs);
+            const uint32_t bits = ~uint32_t(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v,_mm256_setzero_si256())));
+            p.active[t] = bits != 0;
+            mask |= bits;
+            p.d[t] = h2f(a[t]->d);
+        }
+        // Union of active columns; padded lanes carry zero codes for every token.
+        int n = 0;
+        while (mask) {
+            p.col[n++] = uint8_t(std::countr_zero(mask));
+            mask &= mask-1;
+        }
+        p.count = (n+3)&~3;
+        for (int i = n; i < p.count; ++i) p.col[i] = 0;
+        for (int t = 0; t < NT; ++t) {
+            int sum = 0;
+            for (int i = 0; i < p.count; i += 4) {
+                uint32_t word = 0;
+                for (int j = 0; j < 4; ++j) {
+                    const int code = i+j<n ? a[t]->qs[p.col[i+j]] : 0;
+                    word |= uint32_t(uint8_t(code)) << (8*j);
+                    sum += code;
+                }
+                p.q4[t][i/4] = std::bit_cast<int32_t>(word);
+            }
+            // The unsigned lookup table adds 12 to each weight; subtract exactly 12 times the code sum.
+            p.seed[t] = -12*sum;
+        }
+    }
+}
+
+inline __m256 sp_nano_scales(const uint8_t* p) {
+    const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) p));
+    const __m256i norm = _mm256_slli_epi32(_mm256_sub_epi32(e,_mm256_set1_epi32(1)),23);
+    const __m256i sub = _mm256_sllv_epi32(_mm256_set1_epi32(0x00200000),e);
+    return _mm256_castsi256_ps(_mm256_blendv_epi8(norm,sub,_mm256_cmpgt_epi32(_mm256_set1_epi32(2),e)));
+}
+
+inline void sp_nano_transpose(const uint8_t* w, const uint8_t* col, __m256i (&v)[2]) {
+    // Transpose packed nibbles before decoding: four columns, sixteen packed bytes, two vectors of eight rows.
+    const auto a = _mm_loadu_si128((const __m128i*) (w+size_t(col[0])*kSpNanoColStride));
+    const auto b = _mm_loadu_si128((const __m128i*) (w+size_t(col[1])*kSpNanoColStride));
+    const auto c = _mm_loadu_si128((const __m128i*) (w+size_t(col[2])*kSpNanoColStride));
+    const auto d = _mm_loadu_si128((const __m128i*) (w+size_t(col[3])*kSpNanoColStride));
+    const auto ab0 = _mm_unpacklo_epi8(a,b), ab1 = _mm_unpackhi_epi8(a,b);
+    const auto cd0 = _mm_unpacklo_epi8(c,d), cd1 = _mm_unpackhi_epi8(c,d);
+    v[0] = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi16(ab0,cd0)),_mm_unpackhi_epi16(ab0,cd0),1);
+    v[1] = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi16(ab1,cd1)),_mm_unpackhi_epi16(ab1,cd1),1);
+}
+
+template<int NT>
+void sp_nano_rows(const uint8_t* w, const void* const* hq, float* const* out, int r0, int r1) {
+    SpNanoPlan<NT> plans[kSpNanoGroups];
+    sp_nano_plan<NT>(hq,plans);
+    const auto values = _mm256_load_si256((const __m256i*) kValuesU8);
+    const auto mask = _mm256_set1_epi8(15);
+    const auto zero = _mm256_setzero_ps();
+    // Two 16-byte tiles of each 64-row chunk; the upper nibble is row +32.
+    for (int r = r0; r < r1; r += 64) {
+        for (int half = 0; half < 32; half += 16) {
+            const int ro = r+half;
+            __m256 total[NT][4];
+            for (int t = 0; t < NT; ++t) for (int v = 0; v < 4; ++v) total[t][v]=zero;
+            for (int warp = 0; warp < 8; ++warp) {
+                __m256 acc[NT][4];
+                for (int t = 0; t < NT; ++t) for (int v = 0; v < 4; ++v) acc[t][v]=zero;
+                for (int g = warp*kSpNanoWarpGroups; g < (warp+1)*kSpNanoWarpGroups; ++g) {
+                    const auto& p = plans[g];
+                    if (!p.count) continue;
+                    const uint8_t* group = w + size_t(g)*kSpNanoGBytes;
+                    const uint8_t* cols = group+kSpNanoRows+r/2+half;
+                    __m256i sums[NT][4];
+                    for (int t = 0; t < NT; ++t) for (int v = 0; v < 4; ++v) sums[t][v]=_mm256_set1_epi32(p.seed[t]);
+                    for (int i = 0; i < p.count; i += 4) {
+                        __m256i packed[2];
+                        sp_nano_transpose(cols,p.col+i,packed);
+                        const __m256i decoded[4] = {
+                            _mm256_shuffle_epi8(values,_mm256_and_si256(packed[0],mask)),
+                            _mm256_shuffle_epi8(values,_mm256_and_si256(packed[1],mask)),
+                            _mm256_shuffle_epi8(values,_mm256_and_si256(_mm256_srli_epi16(packed[0],4),mask)),
+                            _mm256_shuffle_epi8(values,_mm256_and_si256(_mm256_srli_epi16(packed[1],4),mask))
+                        };
+                        for (int t = 0; t < NT; ++t) {
+                            const __m256i q = _mm256_set1_epi32(p.q4[t][i/4]);
+                            for (int v = 0; v < 4; ++v) {
+#if BASALT_MXFP4_VNNI
+                                sums[t][v] = _mm256_dpbusd_avx_epi32(sums[t][v],decoded[v],q);
+#else
+                                sums[t][v] = _mm256_add_epi32(sums[t][v],_mm256_madd_epi16(_mm256_maddubs_epi16(decoded[v],q),_mm256_set1_epi16(1)));
+#endif
+                            }
+                        }
+                    }
+                    const __m256 dw[4] = {sp_nano_scales(group+ro),sp_nano_scales(group+ro+8),
+                                          sp_nano_scales(group+ro+32),sp_nano_scales(group+ro+40)};
+                    for (int t = 0; t < NT; ++t) if (p.active[t]) {
+                        // Each group's scale product is rounded before the FMA, as in sp_entry.
+                        const __m256 d = _mm256_set1_ps(p.d[t]);
+                        for (int v = 0; v < 4; ++v)
+                            acc[t][v] = _mm256_fmadd_ps(_mm256_mul_ps(dw[v],d),_mm256_cvtepi32_ps(sums[t][v]),acc[t][v]);
+                    }
+                }
+                // The GPU kernel's final reduction visits warps 0..7, not a tree.
+                for (int t = 0; t < NT; ++t) for (int v = 0; v < 4; ++v) total[t][v]=_mm256_add_ps(total[t][v],acc[t][v]);
+            }
+            for (int t = 0; t < NT; ++t) {
+                _mm256_storeu_ps(out[t]+ro,total[t][0]);
+                _mm256_storeu_ps(out[t]+ro+8,total[t][1]);
+                _mm256_storeu_ps(out[t]+ro+32,total[t][2]);
+                _mm256_storeu_ps(out[t]+ro+40,total[t][3]);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+void BASALT_MXFP4_EXPORT(mxfp4_256_mistral5_sparse_down_rows)(const uint8_t* w, const void* const* hq, int nt,
+                                                              float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    // Keep integer and FP32 accumulators in a small working set, including on hybrid E-cores.
+    for (int t = 0; t < nt; t += 2) {
+        if (nt-t==1) sp_nano_rows<1>(w,hq+t,out+t,r0,r1);
+        else sp_nano_rows<2>(w,hq+t,out+t,r0,r1);
+    }
+}
+
+void BASALT_MXFP4_EXPORT(mxfp4_256_mistral5_up_rows)(const uint8_t* w, size_t row_bytes, const void* const* act,
+                                                     int nt, float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    // At most four tokens per group limits register pressure without changing the order for any token.
+    for (int t = 0; t < nt; t += 4) {
+        switch (nt-t < 4 ? nt-t : 4) {
+            case 1: mistral5_up_rows<1>(w,row_bytes,act+t,out+t,r0,r1); break;
+            case 2: mistral5_up_rows<2>(w,row_bytes,act+t,out+t,r0,r1); break;
+            case 3: mistral5_up_rows<3>(w,row_bytes,act+t,out+t,r0,r1); break;
+            case 4: mistral5_up_rows<4>(w,row_bytes,act+t,out+t,r0,r1); break;
+        }
+    }
+}
 
 void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                                             const void* const* act, int nt, float* const* ff, int r0, int r1) {

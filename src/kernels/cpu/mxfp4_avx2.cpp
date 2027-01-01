@@ -40,6 +40,78 @@ void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
     else mxfp4_256_down_rows_base(w, row_bytes, n, act, nt, out, r0, r1);
 }
 
+// Mistral 5's W_up consists of 24 MXFP4 blocks, each split into two CUDA dot calls.
+void mxfp4_256_mistral5_up_rows_reference(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
+                                float* const* out, int r0, int r1) {
+    constexpr int nb = 24;
+    const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
+    const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
+    const __m256i mask = _mm256_set1_epi8(15);
+    const __m256i bias = _mm256_set1_epi8(12);
+    const __m256i ones = _mm256_set1_epi16(1);
+    // Bound the temporary storage and preserve the same reduction for every token count.
+    for (int first = 0; first < nt; first += kMaxT) {
+        const int count = nt - first < kMaxT ? nt - first : kMaxT;
+        TokBlk q[kMaxT][nb];
+        float d[kMaxT][nb];
+        // Precompute activation bytes and the unsigned-weight correction once per token block.
+        for (int t = 0; t < count; ++t) {
+            const auto* a = static_cast<const block_q8_0*>(act[first + t]);
+            for (int b = 0; b < nb; ++b) {
+                q[t][b].y = _mm256_loadu_si256((const __m256i*) a[b].qs);
+                q[t][b].seed = _mm256_madd_epi16(_mm256_maddubs_epi16(bias, q[t][b].y), ones);
+                d[t][b] = h2f(a[b].d);
+            }
+        }
+        // Decode each block once per row and maintain the original 32 CUDA lanes per token.
+        for (int r = r0; r < r1; ++r) {
+            const auto* row = reinterpret_cast<const block_mxfp4*>(w + size_t(r) * row_bytes);
+            float lane[kMaxT][32] = {};
+            row_ahead(row);
+            for (int b = 0; b < nb; ++b) {
+                const __m256i v = decode_blk(row + b, values, mask, nibble);
+                for (int t = 0; t < count; ++t) {
+                    const __m256i z = _mm256_sub_epi32(
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(v, q[t][b].y), ones), q[t][b].seed);
+                    // CUDA part 0 uses indices 0..7 and 16..23; part 1 uses the remaining indices.
+                    const __m128i halves = _mm_add_epi32(_mm256_castsi256_si128(z), _mm256_extracti128_si256(z, 1));
+                    const __m128i pairs = _mm_hadd_epi32(halves, halves);
+                    const int s0 = _mm_cvtsi128_si32(pairs);
+                    const int s1 = _mm_extract_epi32(pairs, 1);
+                    const float scale = kE8m0Lut.v[row[b].e] * d[t][b];
+                    const int l = (2 * b) & 31;
+                    // The second call for lanes 0..15 accumulates the same fused multiply/add as the CUDA row dot.
+                    lane[t][l] = std::fma(scale, float(s0), lane[t][l]);
+                    lane[t][l+1] = std::fma(scale, float(s1), lane[t][l+1]);
+                }
+            }
+            // Mirror XOR-16, 8, 4, 2, 1; only the lane-zero result is needed.
+            for (int t = 0; t < count; ++t) {
+                for (int step = 16; step > 0; step >>= 1)
+                    for (int l = 0; l < step; ++l) lane[t][l] += lane[t][l + step];
+                out[first+t][r] = lane[t][0];
+            }
+        }
+    }
+}
+
+// Dispatch the bit-exact vector-lane implementation through the existing CPU ISA detection.
+void mxfp4_256_mistral5_up_rows(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
+                                float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    static const bool vnni = cpu_avxvnni_ok();
+    if (vnni) mxfp4_256_mistral5_up_rows_vnni(w, row_bytes, act, nt, out, r0, r1);
+    else mxfp4_256_mistral5_up_rows_base(w, row_bytes, act, nt, out, r0, r1);
+}
+
+// Select the qualified VNNI or AVX2 integer implementation, with identical FP32 operations.
+void mxfp4_256_mistral5_sparse_down_rows(const uint8_t* w, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    static const bool vnni = cpu_avxvnni_ok();
+    if (vnni) mxfp4_256_mistral5_sparse_down_rows_vnni(w,hq,nt,out,r0,r1);
+    else mxfp4_256_mistral5_sparse_down_rows_base(w,hq,nt,out,r0,r1);
+}
+
 // Column-major sparse W_down. Keep the AVX-512 order of FP32 FMAs within a group and across its half-scales.
 // Each pass uses at most eight YMM group sums. Accumulators between groups live in L1.
 namespace {

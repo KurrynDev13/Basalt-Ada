@@ -34,6 +34,7 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --mxfp4 [GU]   (MXFP4 down at the deepseek41 geometry, CPU tier only)\n"
                              "       native_expert_parity --experts experts.bin|MODEL.basalt [layer ...]   (NVFP4)\n"
                              "       native_expert_parity --gemma4   (NVFP4 and MXFP8 GELU experts at Gemma 4's geometry)\n"
+                             "       native_expert_parity --nmx-mxfp4-parity MODEL.basalt\n"
                              "       native_expert_parity --q5_1-min\n"
                              "       native_expert_parity --q8k-quant\n"
                              "       native_expert_parity --bf16-embd\n"
@@ -52,6 +53,9 @@ int main(int argc, char** argv) {
         failures += check_q8k_quant();
     } else if (mode == "--gemma4") {
         failures += check_gemma4(gpu());
+    } else if (mode == "--nmx-mxfp4-parity") {
+        if (argc != 3) { std::fprintf(stderr, "--nmx-mxfp4-parity MODEL.basalt\n"); return 2; }
+        failures += check_nmx_mxfp4(gpu(), argv[2]);
     } else if (mode == "--gateless") {
         failures += check_gateless(gpu());
         failures += check_down_colmajor(gpu());

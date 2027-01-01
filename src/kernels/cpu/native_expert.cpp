@@ -2,6 +2,7 @@
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/mistral5_relu2.hpp"
 #include "sectors/planes.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -358,7 +359,35 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 
 }  // namespace
 
+// Limit the correction to the MXFP4 gateless geometry used by Mistral 5 Nano.
+static bool mistral5_mxfp4_up(const NativeFmt& f) {
+    return mistral5_relu2_geometry(f.up_type, f.n_embd, f.n_ff, f.relu2_cap) && f.gu_act == GGML_TYPE_Q8_0;
+}
+
+// Match the GPU's Q8_1 tie rule and finite scale, storing only the scale and codes needed by the CPU.
+// The GPU still uses approximate division: agreement at arbitrary rounding boundaries must be measured.
+static void mistral5_quant_act(const float* x, void* dst, int n) {
+    auto* out = static_cast<uint8_t*>(dst);
+    for (int b = 0; b < n / 32; ++b) {
+        float amax = 0.f;
+        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[32*b+j]));
+        const float d = std::min(amax / 127.f, 65504.f);
+        const ggml_fp16_t half = ggml_fp32_to_fp16(d);
+        std::memcpy(out + 34*b, &half, sizeof(half));
+        for (int j = 0; j < 32; ++j) {
+            const float value = x[32*b+j];
+            const float code = d > 0.f ? std::round(value / d) : 0.f;
+            const int8_t q = static_cast<int8_t>(std::clamp(code, -127.f, 127.f));
+            std::memcpy(out + 34*b + 2 + j, &q, 1);
+        }
+    }
+}
+
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (mistral5_mxfp4_up(f) && cpu_avx2_ok()) {
+        mistral5_quant_act(x, dst, f.n_embd);
+        return;
+    }
     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
         std::memcpy(dst, x, f.act_bytes);
         return;
@@ -367,6 +396,11 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    // The CUDA column-major path consumes Q8 codes, not the unquantized ReLU2 outputs.
+    if (native_mistral5_sparse_q8(f) && cpu_avx2_ok()) {
+        mistral5_quant_act(h, dst, f.n_ff);
+        return;
+    }
     if (f.d_act == kNativeActF32) {
         std::memcpy(dst, h, f.h_bytes);
         return;
@@ -394,6 +428,15 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.n_ff = u.n_ffk = f.n_embd;
         u.n_embd = f.n_ff;
         u.tail = 0;
+        // Keep the new CUDA-ordered W_up separate from every other weight format and W_down.
+        if (mistral5_mxfp4_up(f) && cpu_avx2_ok()) {
+            mxfp4_256_mistral5_up_rows(blob + f.up_off, f.up_row, act, nt, ff, r0, r1);
+            // Use the canonical activation only on the already corrected Nano geometry.
+            for (int t = 0; t < nt; ++t)
+                for (int r = r0; r < r1; ++r)
+                    ff[t][r] = mistral5_relu2(ff[t][r]);
+            return;
+        }
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
         for (int t = 0; t < nt; ++t)
