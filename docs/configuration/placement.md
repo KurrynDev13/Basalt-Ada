@@ -32,7 +32,8 @@ What the flag does not cover:
   `--expert-cache` sets a total slot count, not a per-layer limit.
   `--adapt-swaps 0` and `--peer-adapt-swaps 0` stop their adaptive swaps ([adaptive](adaptive.md)).
 
-Output: the card and the CPU pool round differently, so a frozen run's text differs from an unfrozen run's. Existing
+Output: the card and the CPU pool can round differently, so a frozen run's text can differ from an unfrozen run's.
+The corrected 768 x 4096 gateless MXFP4 Nano expert aligns the AVX2/AVX-VNNI and CUDA projection, canonical squared-ReLU and sparse Q8 down paths. This is a scoped numerical parity property, not a guarantee for dense down reductions, other geometries, ISAs, quantizations or complete generated text. Existing
 identity checks pin the tier this way and add the other pins their page names
 ([DeepSeek](../precision/deepseek41.md), [Hy4-flash](../precision/hy4-flash.md)). That is how those checks are run, not a
 promise for every model, window width or request mix.

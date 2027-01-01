@@ -21,11 +21,9 @@ namespace relu2_detail {
 BASALT_RELU2_HD float madd_rn(float a, float b, float c) {
 #if defined(__CUDA_ARCH__)
     return __fadd_rn(__fmul_rn(a, b), c);
-#elif defined(__FMA__) || defined(__aarch64__) || defined(_MSC_VER)
+#else
     volatile float product = a * b;
     return product + c;
-#else
-    return a * b + c;
 #endif
 }
 

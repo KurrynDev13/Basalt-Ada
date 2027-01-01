@@ -544,7 +544,7 @@ void sp_nano_rows(const uint8_t* w, const void* const* hq, float* const* out, in
 void BASALT_MXFP4_EXPORT(mxfp4_256_mistral5_sparse_down_rows)(const uint8_t* w, const void* const* hq, int nt,
                                                               float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
-    // Keep integer and FP32 accumulators in a small working set, including on hybrid E-cores.
+    // Keep integer and FP32 accumulators in a small working set, including on cores with limited register resources.
     for (int t = 0; t < nt; t += 2) {
         if (nt-t==1) sp_nano_rows<1>(w,hq+t,out+t,r0,r1);
         else sp_nano_rows<2>(w,hq+t,out+t,r0,r1);

@@ -3,10 +3,12 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include <random>
+#include "basalt/kernels/mistral5_relu2.hpp"
 #include <stdexcept>
 
 namespace native_expert_parity_test {
 namespace bk = basalt::kernels;
+cudaError_t nmx_relu2_eval_gpu(const float*, float*, int, bool, cudaStream_t);
 namespace {
 // Check every CUDA operation before interpreting any numerical result.
 void ck(cudaError_t e) {
@@ -77,6 +79,30 @@ std::vector<float> deq(const std::vector<uint8_t>& q) {
         for (size_t j = 0; j < 32; ++j) r[b*32+j] = d * static_cast<int8_t>(q[b*34+2+j]);
     }
     return r;
+}
+
+// Compare the canonical CUDA activation with the CPU and an independent FP64 oracle.
+int check_relu2_impl(cudaStream_t s) {
+    std::vector<float> x;
+    for (int i = -65536; i <= 65536; ++i) x.push_back(i / 256.f);
+    for (float v : {0.f, 16.f, 144.f}) {
+        x.push_back(std::nextafter(v, -INFINITY));
+        x.push_back(std::nextafter(v, INFINITY));
+    }
+    Device dx(x.size()*sizeof(float)), dy(x.size()*sizeof(float));
+    dx.put(x.data(), x.size());
+    ck(nmx_relu2_eval_gpu(static_cast<float*>(dx.p), static_cast<float*>(dy.p), int(x.size()), true, s));
+    ck(cudaStreamSynchronize(s));
+    const auto gpu = dy.get<float>(x.size());
+    std::vector<float> host(x.size());
+    double error = 0;
+    for (size_t i = 0; i < x.size(); ++i) {
+        host[i] = bk::mistral5_relu2(x[i]);
+        const double v = std::max(16.0 * std::tanh(double(x[i])/16.0), 0.0);
+        error = std::max(error, std::fabs(double(gpu[i]) - v*v));
+    }
+    std::printf("ReLU2 vs FP64 max_abs=%.9g\n", error);
+    return fdiff("ReLU2 CPU/GPU", host, gpu) && error <= 2e-4 ? 0 : 1;
 }
 
 int expert(cudaStream_t s, const std::string& path, int layer, int id) {
@@ -275,6 +301,25 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
         return y;
     };
     const auto corrected=candidate_down(hcs,T,H,cpu::mxfp4_256_mistral5_sparse_down_rows);
+    // Independently decode the original row-major weights and common Q8 input, then accumulate in FP64.
+    const auto hidden = deq(ghs);
+    std::vector<float> weights(F);
+    double error_sum = 0, reference_sum = 0, max_error = 0;
+    for (int r = 0; r < H; ++r) {
+        ggml_get_type_traits(GGML_TYPE_MXFP4)->to_float(w.data()+f.down_off+r*f.d_row, weights.data(), F);
+        for (int t = 0; t < T; ++t) {
+            double reference = 0;
+            for (int j = 0; j < F; ++j) reference += double(weights[j])*double(hidden[t*F+j]);
+            const double error = std::fabs(double(gs[t*H+r])-reference);
+            if (!std::isfinite(error)) throw std::runtime_error("nonfinite W_down reference comparison");
+            error_sum += error;
+            reference_sum += std::fabs(reference);
+            max_error = std::max(max_error,error);
+        }
+    }
+    const double relative_error = error_sum/(reference_sum+1e-30);
+    std::printf("W_down vs FP64: max_abs=%.9g rel_L1=%.9g\n", max_error, relative_error);
+    const bool fp64_ok = relative_error <= 1e-5;
     const bool native_down_ok=fdiff("down V3 sparse CPU/GPU native",corrected,gs);
     const bool same_down_ok=fdiff("down V3 sparse CPU/GPU same Q8",candidate_down(ghs,T,H,cpu::mxfp4_256_mistral5_sparse_down_rows),gs);
     bool down_grouping_ok=true;
@@ -340,14 +385,19 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
     std::printf("NMX W_UP V2: %s\n",phase2_ok ? "PASS" : "FAIL");
     const bool phase3_ok=phase2_ok && hcs==ghs && native_down_ok && same_down_ok && down_grouping_ok && pool_ok;
     std::printf("NMX W_DOWN V3: %s\n",phase3_ok ? "PASS" : "FAIL");
-    return phase3_ok && repeat_ok && fused_ok && gh==as_q80(gh0) && gh==ghs ? 0 : 1;
+    return fp64_ok && phase3_ok && repeat_ok && fused_ok && gh==as_q80(gh0) && gh==ghs ? 0 : 1;
 }
+}
+
+int check_relu2(cudaStream_t s) {
+    try { return check_relu2_impl(s); }
+    catch (const std::exception& e) { std::printf("ReLU2 ERROR: %s\n", e.what()); return 1; }
 }
 
 // Expected CPU/GPU discrepancies are measured, not suppressed or treated as CUDA failures.
 int check_nmx_mxfp4(cudaStream_t s,const std::string& path) {
     try {
-        int errors=0;
+        int errors=check_relu2(s);
         for (const auto& [layer,id] : {std::pair<int,int>{0,0},{14,7},{27,511}}) errors+=expert(s,path,layer,id);
         return errors;
     } catch (const std::exception& e) {

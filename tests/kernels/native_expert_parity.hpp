@@ -91,6 +91,7 @@ int check_q8k_quant();
 int check_mxfp4(int gu, int seed);
 int check_gemma4(cudaStream_t s);
 int check_gateless(cudaStream_t s);
+int check_relu2(cudaStream_t s);
 int check_nmx_mxfp4(cudaStream_t s, const std::string& path);
 int check_lead_peer(cudaStream_t s);
 int bench_gu(cudaStream_t s);
