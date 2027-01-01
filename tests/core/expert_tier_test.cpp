@@ -730,6 +730,56 @@ int main() {
                                 (unsigned long long) actual_vram, (unsigned long long) uniform_vram);
                 }
             }
+            // take_in_rows: in a window of up to that many rows a miss the bus brings takes the slot of the least used expert,
+            // and the counts that name that expert outlive a prompt. In a larger window (here four rows), and without it,
+            // the miss goes through scratch and every slot keeps its expert.
+            for (const int take_rows : {0, 3, 4}) {
+                core::ExpertTierSpec sa = spec;
+                sa.name = "test-take-in";
+                sa.keep_homes = false;
+                sa.resident_budget = 0;
+                sa.diag_tier_ram = kExperts;
+                sa.diag_tier_vram = 24;
+                sa.take_in_rows = take_rows;
+                sa.take_in_half_life = 128;
+                auto tier_a = std::make_unique<core::ExpertTier>(sa);
+                core::LoadPlan plan_a;
+                bool ok_a = tier_a->open(copies_only(), h_rows, plan_a, err);
+                if (ok_a) ok_a = load_tier(*tier_a, plan_a, err);
+                CHECK(ok_a);
+                if (!ok_a) continue;
+                std::vector<int32_t> held, cold;
+                for (int e = 0; e < kExperts; ++e) (tier_a->locate(0, e).dev ? held : cold).push_back(e);
+                CHECK(held.size() >= 8 && cold.size() >= 4);
+                if (held.size() < 8 || cold.size() < 4) continue;
+                core::ExpertTier::Lookup lk;
+                const auto look = [&](size_t at) {
+                    int32_t ids[4];
+                    for (size_t j = 0; j < 4; ++j) ids[j] = held[std::min(at, held.size() - 4) + j];
+                    tier_a->begin_token(1);
+                    CHECK(tier_a->lookup(0, ids, 4, lk, err));
+                };
+                // the last four, whose slots fit the misses below, are used most and longest ago: by age alone they go first
+                const size_t most = held.size() - 4;
+                for (int round = 0; round < 6; ++round) look(most);
+                for (size_t i = 0; i < most; i += 4) look(std::min(i, most - 4));
+                if (take_rows > 0) tier_a->forget_use();
+                tier_a->begin_token(4);
+                CHECK(tier_a->lookup(0, cold.data() + cold.size() - 4, 4, lk, err));
+                const int fetched = tier_a->fetch(0, lk);
+                CHECK(fetched > 0);
+                if (fetched > 0) {
+                    CHECK(tier_a->await_fetch(nullptr, err));
+                    tier_a->release_fetch(nullptr);
+                }
+                tier_a->settle();
+                int kept = 0, lost = 0;
+                for (const int32_t e : cold) kept += tier_a->locate(0, e).dev != nullptr;
+                for (const int32_t e : held) lost += tier_a->locate(0, e).dev == nullptr;
+                CHECK(kept == (take_rows >= 4 ? fetched : 0));
+                CHECK(lost == kept);
+                for (size_t j = most; j < held.size(); ++j) CHECK(tier_a->locate(0, held[j]).dev != nullptr);
+            }
             // v8 3-class VRAM cache (Q8_0 > Q6_K > Q4_K) with layer_weights, multi-hop keep_hottest() augmenting
             // chains across partial lends, and byte-exact data integrity
             {

@@ -195,7 +195,8 @@ public:
 
     /// Age the counters before a token or window. Queued copies land before their layer's next lookup.
     void begin_token(int n_tokens = 1);
-    /// At prompt start, reset lookup counts for both tiers while keeping placements and recency stamps.
+    /// At prompt start, reset lookup counts for both tiers while keeping placements and recency stamps. A tier that
+    /// takes_in() keeps the counts.
     void forget_use();
     /// Land queued copies, stamp and count picks, and start file reads unless visit_reads(). A dropped id
     /// (-1 with route_tail_skip) has no source or stamp and skips fetch, promotion and CPU work.
@@ -555,6 +556,11 @@ private:
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false, uint64_t recent_span = 0);
     bool vram_by_use() const { return s_.victim_half_life > 0; }
+    /// What the bus brings in a small window takes a slot, and prompts keep the lookup counts (ExpertTierSpec::take_in_rows).
+    bool takes_in() const {
+        return s_.take_in_rows > 0 && vram_by_use() && s_.admit_uses == 0 && homes_.main == 0 && homes_.file == 0 &&
+               peers_.empty();
+    }
     /// Pick a fitting VRAM victim by recency or use, returning its stamp in best. Exact swaps must preserve size.
     /// A nonzero recent_span boosts recent hits. A stamp of tick_ protects the current lookup.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0,

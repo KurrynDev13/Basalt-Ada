@@ -103,7 +103,11 @@ slots beside them adapt. The engine logs which at the start; no flag.
   reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
-- **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
+- **Slots follow routing:** an expert that keeps missing takes the slot of the least used one (by lookup counts that halve
+  every 256 tokens and start again with each prompt). On one card that holds copies only, with every expert in RAM, an
+  expert fetched over PCIe in a decode window of up to 5 rows (all slots together) takes such a slot at once if one
+  is free of the lookup, and the counts halve every 128 rows and live on from prompt to prompt, so larger windows meet
+  the counts of earlier turns too.
 - **Experts in the file:** The pinned RAM tier caches file experts. A decode step starts each file read in a RAM slot that
   holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S or
   STQ/EXL3 experts, ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split
