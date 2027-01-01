@@ -192,7 +192,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         for (int e = 0; e < NE; ++e) rows_seen_[(size_t) tl][(size_t) e] = (uint32_t) by[(size_t) e].size();
         if (any_nx) {   // the copies ahead have landed before anything reads them
             cudaStreamWaitEvent(st, nx_ready_, 0);
-            cudaStreamWaitEvent(dq_st_, nx_ready_, 0);
+            if (dq_st_) cudaStreamWaitEvent(dq_st_, nx_ready_, 0);
         }
         nx_layer_ = -1;
     }
