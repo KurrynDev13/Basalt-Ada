@@ -3,7 +3,7 @@
 // rows, the CPU tier (native_fmt_gateless) and the GPU's grouped kernel (native_expert_gateless). Each differs from the
 // reference by its activation rounding only; each token's rows are the same bits alone and beside the others.
 #include "native_expert_parity.hpp"
-#include "basalt/kernels/mistral5_relu2.hpp"
+#include "basalt/kernels/mxfp4_relu2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "../../src/kernels/cpu/sectors/async.hpp"
 
@@ -104,11 +104,11 @@ static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type)
             cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, 211);
             cpu::native_gu_rows(f, blob.data(), a, n, fp, 211, (int) GF);
             for (int k = 0; k < n; ++k) {
-                const bool canonical = basalt::kernels::mistral5_relu2_geometry(up_type, GH, GF, cap) && f.gu_act == GGML_TYPE_Q8_0 && cpu::cpu_avx2_ok();
-                if (canonical) cpu::mxfp4_256_mistral5_up_rows_reference(blob.data() + f.up_off, f.up_row, a + k, 1, rp, 0, (int) GF);
+                const bool canonical = basalt::kernels::mxfp4_relu2_geometry(up_type, GH, GF, cap) && f.gu_act == GGML_TYPE_Q8_0 && cpu::cpu_avx2_ok();
+                if (canonical) cpu::mxfp4_256_cuda_order_up_rows_reference(blob.data() + f.up_off, f.up_row, a + k, 1, rp, 0, (int) GF);
                 else cpu::native_down_rows(up, blob.data(), a + k, 1, rp, 0, (int) GF);
                 for (float& u : raw) {
-                    if (canonical) u = basalt::kernels::mistral5_relu2(u);
+                    if (canonical) u = basalt::kernels::mxfp4_relu2(u);
                     else {
                         const float v = std::max(cap * std::tanh(u / cap), 0.f);
                         u = v * v;

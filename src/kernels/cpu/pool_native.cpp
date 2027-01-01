@@ -121,10 +121,10 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
     if (jf.sparse_down) {
         // The last up worker prepared these Q8 blocks before publishing the expert's ready flag.
-        if (native_mistral5_sparse_q8(jf) && cpu_avx2_ok()) {
+        if (native_mxfp4_sparse_q8(jf) && cpu_avx2_ok()) {
             const void* hq[MAXT];
             for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
-            mxfp4_256_mistral5_sparse_down_rows(j.blob + jf.down_off, hq, j.nt, j.out, r0, r1);
+            mxfp4_256_cuda_order_sparse_down_rows(j.blob + jf.down_off, hq, j.nt, j.out, r0, r1);
             return;
         }
         const float* ff[MAXT];
@@ -221,7 +221,7 @@ void ExpertPool::native_quantize(int e) {
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
     if (jf.sparse_down) {
         // Retain the old FP32 Sparse path for every other format or CPU ISA.
-        if (native_mistral5_sparse_q8(jf) && cpu_avx2_ok())
+        if (native_mxfp4_sparse_q8(jf) && cpu_avx2_ok())
             for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(jf, sb.ff[t], sb.hq[t]);
         return;
     }

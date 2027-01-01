@@ -10,8 +10,8 @@
 #endif
 
 namespace basalt::kernels {
-// Match the existing corrected Nano expert geometry, independently of placement.
-BASALT_RELU2_HD bool mistral5_relu2_geometry(int up_type, long long width, long long hidden, float cap) {
+// Match the supported gateless expert geometry, independently of placement.
+BASALT_RELU2_HD bool mxfp4_relu2_geometry(int up_type, long long width, long long hidden, float cap) {
     return up_type == 39 && width == 768 && hidden == 4096 && cap == 16.0f;
 }
 
@@ -49,7 +49,7 @@ BASALT_RELU2_HD float mul_rn(float a, float b) {
 // The continued fraction ends at 25; coefficients are normalized by the constant
 // denominator and rounded once to binary32. The saturation at x/16 >= 9 changes
 // the exact squared activation by less than 2e-5. No transcendental library call.
-BASALT_RELU2_HD float mistral5_relu2(float u) {
+BASALT_RELU2_HD float mxfp4_relu2(float u) {
     using namespace relu2_detail;
     if (u <= 0.0f) return 0.0f;
     if (u >= 144.0f) return 256.0f;

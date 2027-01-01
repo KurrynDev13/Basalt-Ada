@@ -6,7 +6,7 @@
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/mistral5_relu2.hpp"
+#include "basalt/kernels/mxfp4_relu2.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -398,7 +398,7 @@ __global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __
         // Match the fused Nano activation without changing other gateless geometries.
         float h;
         if (canonical) {
-            h = mistral5_relu2_device(u);
+            h = mxfp4_relu2_device(u);
         } else {
             const float r = u <= 0.0f ? 0.0f : fmaxf(cap * tanhf(u / cap), 0.0f);
             h = __fmul_rn(r, r);
@@ -566,7 +566,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const bool sw_v1 = v1;
     if constexpr (ACT == Act::Relu2) {
         if (!fused_relu2) {
-            const bool canonical = mistral5_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap);
+            const bool canonical = mxfp4_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap);
             const dim3 gr((unsigned) ((nh + 255) / 256));
             if (sparse_dn && chain)
                 launch_dependent(relu2_q8_1_entries_kernel<true, true>, gr, s, (const float*) gate, (const float*) up, grp_start,

@@ -315,14 +315,14 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     }
 }
 
-// Mistral 5 W_up: four 32-value blocks map to eight consecutive CUDA lanes.
+// 768-input W_up: four 32-value blocks map to eight consecutive CUDA lanes.
 // Pack the half-block sums in SIMD registers without converting or changing any integer code.
-struct alignas(32) Mistral5UpGroup {
+struct alignas(32) CudaOrderUpGroup {
     TokBlk q[4];
     __m256 d;
 };
 
-inline __m256i mistral5_up_dot(__m256i w, const TokBlk& x) {
+inline __m256i cuda_order_up_dot(__m256i w, const TokBlk& x) {
 #if BASALT_MXFP4_VNNI
     return _mm256_dpbusd_avx_epi32(x.seed, w, x.y);
 #else
@@ -330,13 +330,13 @@ inline __m256i mistral5_up_dot(__m256i w, const TokBlk& x) {
 #endif
 }
 
-inline __m256 mistral5_up_dup(__m128 v) {
+inline __m256 cuda_order_up_dup(__m128 v) {
     // Duplicate the scale of each block for its two half-block dots.
     return _mm256_permutevar8x32_ps(_mm256_castps128_ps256(v), _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
 }
 
 template<int NT, int MODE>
-inline void mistral5_up_group(const block_mxfp4* row, const Mistral5UpGroup* x, __m256* acc) {
+inline void cuda_order_up_group(const block_mxfp4* row, const CudaOrderUpGroup* x, __m256* acc) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i mask = _mm256_set1_epi8(15);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -344,11 +344,11 @@ inline void mistral5_up_group(const block_mxfp4* row, const Mistral5UpGroup* x, 
     const __m256i w1 = decode_blk(row+1, values, mask, nibble);
     const __m256i w2 = decode_blk(row+2, values, mask, nibble);
     const __m256i w3 = decode_blk(row+3, values, mask, nibble);
-    const __m256 dw = mistral5_up_dup(_mm_setr_ps(kE8m0Lut.v[row[0].e], kE8m0Lut.v[row[1].e],
+    const __m256 dw = cuda_order_up_dup(_mm_setr_ps(kE8m0Lut.v[row[0].e], kE8m0Lut.v[row[1].e],
                                                kE8m0Lut.v[row[2].e], kE8m0Lut.v[row[3].e]));
     for (int t = 0; t < NT; ++t) {
-        const __m256i p01 = _mm256_hadd_epi32(mistral5_up_dot(w0,x[t].q[0]), mistral5_up_dot(w1,x[t].q[1]));
-        const __m256i p23 = _mm256_hadd_epi32(mistral5_up_dot(w2,x[t].q[2]), mistral5_up_dot(w3,x[t].q[3]));
+        const __m256i p01 = _mm256_hadd_epi32(cuda_order_up_dot(w0,x[t].q[0]), cuda_order_up_dot(w1,x[t].q[1]));
+        const __m256i p23 = _mm256_hadd_epi32(cuda_order_up_dot(w2,x[t].q[2]), cuda_order_up_dot(w3,x[t].q[3]));
         // Add the low and high nibble contributions; lanes are [b0p0,b0p1,...,b3p1].
         const __m128i q01 = _mm_add_epi32(_mm256_castsi256_si128(p01), _mm256_extracti128_si256(p01,1));
         const __m128i q23 = _mm_add_epi32(_mm256_castsi256_si128(p23), _mm256_extracti128_si256(p23,1));
@@ -363,9 +363,9 @@ inline void mistral5_up_group(const block_mxfp4* row, const Mistral5UpGroup* x, 
 }
 
 template<int NT>
-void mistral5_up_rows(const uint8_t* w, size_t row_bytes, const void* const* act, float* const* out, int r0, int r1) {
+void cuda_order_up_rows(const uint8_t* w, size_t row_bytes, const void* const* act, float* const* out, int r0, int r1) {
     const __m256i bias = _mm256_set1_epi8(12);
-    Mistral5UpGroup q[6][NT];
+    CudaOrderUpGroup q[6][NT];
     // Prepare the same signed Q8 data once for each token; share decoded weights across tokens.
     for (int g = 0; g < 6; ++g) {
         for (int t = 0; t < NT; ++t) {
@@ -380,7 +380,7 @@ void mistral5_up_rows(const uint8_t* w, size_t row_bytes, const void* const* act
                 z.seed = _mm256_madd_epi16(_mm256_maddubs_epi16(bias,z.y),_mm256_set1_epi16(-1));
 #endif
             }
-            q[g][t].d = mistral5_up_dup(_mm_setr_ps(h2f(a[0].d),h2f(a[1].d),h2f(a[2].d),h2f(a[3].d)));
+            q[g][t].d = cuda_order_up_dup(_mm_setr_ps(h2f(a[0].d),h2f(a[1].d),h2f(a[2].d),h2f(a[3].d)));
         }
     }
     for (int r = r0; r < r1; ++r) {
@@ -388,13 +388,13 @@ void mistral5_up_rows(const uint8_t* w, size_t row_bytes, const void* const* act
         __m256 lo[NT], hi[NT];
         row_ahead(row);
         // CUDA lanes 0..7: blocks 0..3 + 16..19, then XOR-16 adds blocks 8..11.
-        mistral5_up_group<NT,0>(row,q[0],lo);
-        mistral5_up_group<NT,1>(row+16,q[4],lo);
-        mistral5_up_group<NT,2>(row+8,q[2],lo);
+        cuda_order_up_group<NT,0>(row,q[0],lo);
+        cuda_order_up_group<NT,1>(row+16,q[4],lo);
+        cuda_order_up_group<NT,2>(row+8,q[2],lo);
         // CUDA lanes 8..15: blocks 4..7 + 20..23, then XOR-16 adds blocks 12..15.
-        mistral5_up_group<NT,0>(row+4,q[1],hi);
-        mistral5_up_group<NT,1>(row+20,q[5],hi);
-        mistral5_up_group<NT,2>(row+12,q[3],hi);
+        cuda_order_up_group<NT,0>(row+4,q[1],hi);
+        cuda_order_up_group<NT,1>(row+20,q[5],hi);
+        cuda_order_up_group<NT,2>(row+12,q[3],hi);
         // XOR-8 followed by XOR-4,2,1 is the V1 reduction, performed without scalar lane traffic.
         for (int t = 0; t < NT; ++t) out[t][r] = hsum8(_mm256_add_ps(lo[t],hi[t]));
     }
@@ -541,7 +541,7 @@ void sp_nano_rows(const uint8_t* w, const void* const* hq, float* const* out, in
 
 }  // namespace
 
-void BASALT_MXFP4_EXPORT(mxfp4_256_mistral5_sparse_down_rows)(const uint8_t* w, const void* const* hq, int nt,
+void BASALT_MXFP4_EXPORT(mxfp4_256_cuda_order_sparse_down_rows)(const uint8_t* w, const void* const* hq, int nt,
                                                               float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     // Keep integer and FP32 accumulators in a small working set, including on cores with limited register resources.
@@ -551,16 +551,16 @@ void BASALT_MXFP4_EXPORT(mxfp4_256_mistral5_sparse_down_rows)(const uint8_t* w, 
     }
 }
 
-void BASALT_MXFP4_EXPORT(mxfp4_256_mistral5_up_rows)(const uint8_t* w, size_t row_bytes, const void* const* act,
+void BASALT_MXFP4_EXPORT(mxfp4_256_cuda_order_up_rows)(const uint8_t* w, size_t row_bytes, const void* const* act,
                                                      int nt, float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     // At most four tokens per group limits register pressure without changing the order for any token.
     for (int t = 0; t < nt; t += 4) {
         switch (nt-t < 4 ? nt-t : 4) {
-            case 1: mistral5_up_rows<1>(w,row_bytes,act+t,out+t,r0,r1); break;
-            case 2: mistral5_up_rows<2>(w,row_bytes,act+t,out+t,r0,r1); break;
-            case 3: mistral5_up_rows<3>(w,row_bytes,act+t,out+t,r0,r1); break;
-            case 4: mistral5_up_rows<4>(w,row_bytes,act+t,out+t,r0,r1); break;
+            case 1: cuda_order_up_rows<1>(w,row_bytes,act+t,out+t,r0,r1); break;
+            case 2: cuda_order_up_rows<2>(w,row_bytes,act+t,out+t,r0,r1); break;
+            case 3: cuda_order_up_rows<3>(w,row_bytes,act+t,out+t,r0,r1); break;
+            case 4: cuda_order_up_rows<4>(w,row_bytes,act+t,out+t,r0,r1); break;
         }
     }
 }

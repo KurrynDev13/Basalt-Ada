@@ -9,7 +9,7 @@
 
 #include "mxfp4_cpasync.cuh"
 #include "iq_kernels_quant.cuh"
-#include "basalt/kernels/mistral5_relu2.hpp"
+#include "basalt/kernels/mxfp4_relu2.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -20,8 +20,8 @@ constexpr int kStBuf = 8 * kStDnBytes;
 
 // Keep the canonical arithmetic in a single device function instead of expanding
 // its rational evaluation into each large grouped expert kernel.
-static __device__ __noinline__ float mistral5_relu2_device(float u) {
-    return mistral5_relu2(u);
+static __device__ __noinline__ float mxfp4_relu2_device(float u) {
+    return mxfp4_relu2(u);
 }
 
 // mxfp4_gu_pair24 with the activation blocks in shared memory (plain loads: __ldg is for global memory).
@@ -342,8 +342,8 @@ native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, 
                 const float u = tile[32 * warp + lane];
                 // Keep the fused and separate activation bitwise identical on the Nano geometry.
                 float h;
-                if (mistral5_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap)) {
-                    h = mistral5_relu2_device(u);
+                if (mxfp4_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap)) {
+                    h = mxfp4_relu2_device(u);
                 } else {
                     const float r = u <= 0.0f ? 0.0f : fmaxf(L.relu2_cap * tanhf(u / L.relu2_cap), 0.0f);
                     h = __fmul_rn(r, r);

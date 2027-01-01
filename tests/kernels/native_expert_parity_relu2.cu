@@ -1,6 +1,6 @@
 // FP32 observation of the original and canonical Nano activations, for the parity test only.
 #include <cuda_runtime.h>
-#include "basalt/kernels/mistral5_relu2.hpp"
+#include "basalt/kernels/mxfp4_relu2.hpp"
 
 namespace native_expert_parity_test {
 namespace {
@@ -10,7 +10,7 @@ __global__ void nmx_relu2_eval(const float* x, float* y, int n) {
     const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n) return;
     if constexpr (CANONICAL) {
-        y[i] = basalt::kernels::mistral5_relu2(x[i]);
+        y[i] = basalt::kernels::mxfp4_relu2(x[i]);
     } else {
         const float r = x[i] <= 0.0f ? 0.0f : fmaxf(16.0f * tanhf(x[i] / 16.0f), 0.0f);
         y[i] = __fmul_rn(r,r);

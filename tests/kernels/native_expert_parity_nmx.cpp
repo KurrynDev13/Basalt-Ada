@@ -3,7 +3,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include <random>
-#include "basalt/kernels/mistral5_relu2.hpp"
+#include "basalt/kernels/mxfp4_relu2.hpp"
 #include <stdexcept>
 
 namespace native_expert_parity_test {
@@ -97,7 +97,7 @@ int check_relu2_impl(cudaStream_t s) {
     std::vector<float> host(x.size());
     double error = 0;
     for (size_t i = 0; i < x.size(); ++i) {
-        host[i] = bk::mistral5_relu2(x[i]);
+        host[i] = bk::mxfp4_relu2(x[i]);
         const double v = std::max(16.0 * std::tanh(double(x[i])/16.0), 0.0);
         error = std::max(error, std::fabs(double(gpu[i]) - v*v));
     }
@@ -162,8 +162,8 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
     };
     // Keep the legacy result as a reference and test the new CPU reduction independently.
     const auto legacy=product(up,xg,F);
-    using UpKernel=decltype(&cpu::mxfp4_256_mistral5_up_rows);
-    const auto candidate=[&](const std::vector<uint8_t>& q,int batch,UpKernel kernel=cpu::mxfp4_256_mistral5_up_rows) {
+    using UpKernel=decltype(&cpu::mxfp4_256_cuda_order_up_rows);
+    const auto candidate=[&](const std::vector<uint8_t>& q,int batch,UpKernel kernel=cpu::mxfp4_256_cuda_order_up_rows) {
         std::vector<float> y(T*F);
         for (int first=0;first<T;first+=batch) {
             const void* a[T]; float* o[T];
@@ -196,6 +196,36 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
         std::copy_n(g1.data()+t*F/2,F/2,ug.data()+t*F+F/2);
     }
     fdiff("up legacy CPU/GPU same Q8",legacy,ug);
+    // Decode the original row-major weights and common Q8 activations independently of the kernels.
+    const auto input_fp32 = deq(xg);
+    std::vector<double> up_fp64(T*F);
+    std::vector<float> up_weights(H);
+    for (int r = 0; r < F; ++r) {
+        ggml_get_type_traits(GGML_TYPE_MXFP4)->to_float(w.data()+f.up_off+r*f.up_row, up_weights.data(), H);
+        for (int t = 0; t < T; ++t) {
+            double sum = 0;
+            for (int j = 0; j < H; ++j) sum += double(up_weights[j])*double(input_fp32[t*H+j]);
+            up_fp64[t*F+r] = sum;
+        }
+    }
+    // Report absolute and relative L1 errors against the same independent projection.
+    const auto compare_up_fp64 = [&](const char* label, const std::vector<float>& values) {
+        double max_abs = 0, error_sum = 0, reference_sum = 0;
+        for (size_t i = 0; i < up_fp64.size(); ++i) {
+            const double error = std::fabs(double(values[i])-up_fp64[i]);
+            if (!std::isfinite(error)) throw std::runtime_error("nonfinite W_up reference comparison");
+            max_abs = std::max(max_abs,error);
+            error_sum += error;
+            reference_sum += std::fabs(up_fp64[i]);
+        }
+        const double rel = error_sum/(reference_sum+1e-30);
+        std::printf("W_up %s vs FP64: max_abs=%.9g rel_L1=%.9g\n", label, max_abs, rel);
+        return rel;
+    };
+    compare_up_fp64("legacy CPU",legacy);
+    const double up_cpu_error = compare_up_fp64("candidate CPU",uc_same);
+    const double up_gpu_error = compare_up_fp64("GPU",ug);
+    const bool up_fp64_ok = up_cpu_error <= 1e-5 && up_gpu_error <= 1e-5;
     const bool native_up_ok=fdiff("up corrected CPU/GPU native",uc,ug);
     const bool same_up_ok=fdiff("up corrected CPU/GPU same Q8",uc_same,ug);
     bool grouping_ok=true;
@@ -204,16 +234,16 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
         grouping_ok=fdiff(label.c_str(),candidate(xg,batch),uc_same) && grouping_ok;
     }
     // Compare each optimized ISA to the unmodified V1 calculation and to the actual CUDA logits input.
-    const auto ref=candidate(xg,T,cpu::mxfp4_256_mistral5_up_rows_reference);
+    const auto ref=candidate(xg,T,cpu::mxfp4_256_cuda_order_up_rows_reference);
     const bool reference_ok=fdiff("up V2 vs V1",uc_same,ref);
-    const bool avx2_ok=fdiff("up AVX2 V2 vs GPU",candidate(xg,T,cpu::mxfp4_256_mistral5_up_rows_base),ug);
+    const bool avx2_ok=fdiff("up AVX2 V2 vs GPU",candidate(xg,T,cpu::mxfp4_256_cuda_order_up_rows_base),ug);
     const bool has_vnni=cpu::cpu_avxvnni_ok();
     bool vnni_ok=true;
     if (has_vnni) {
-        vnni_ok=fdiff("up AVX-VNNI V2 vs GPU",candidate(xg,T,cpu::mxfp4_256_mistral5_up_rows_vnni),ug);
+        vnni_ok=fdiff("up AVX-VNNI V2 vs GPU",candidate(xg,T,cpu::mxfp4_256_cuda_order_up_rows_vnni),ug);
         for (int batch=1;batch<T;++batch) {
             const std::string label="up AVX-VNNI T="+std::to_string(batch)+" vs T=4";
-            vnni_ok=fdiff(label.c_str(),candidate(xg,batch,cpu::mxfp4_256_mistral5_up_rows_vnni),ug) && vnni_ok;
+            vnni_ok=fdiff(label.c_str(),candidate(xg,batch,cpu::mxfp4_256_cuda_order_up_rows_vnni),ug) && vnni_ok;
         }
     }
     std::printf("W_up CPU dispatch: %s\n",has_vnni?"AVX-VNNI":"AVX2");
@@ -225,9 +255,9 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
         const auto call=[&](int k) {
             if (k==0) cpu::native_down_rows(up,w.data(),a,batch,o,0,F);
             else {
-                const UpKernel kernels[]={cpu::mxfp4_256_mistral5_up_rows_reference,
-                                          cpu::mxfp4_256_mistral5_up_rows_base,
-                                          cpu::mxfp4_256_mistral5_up_rows};
+                const UpKernel kernels[]={cpu::mxfp4_256_cuda_order_up_rows_reference,
+                                          cpu::mxfp4_256_cuda_order_up_rows_base,
+                                          cpu::mxfp4_256_cuda_order_up_rows};
                 kernels[k-1](w.data()+f.up_off,f.up_row,a,batch,o,0,F);
             }
         };
@@ -282,14 +312,14 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
     fdiff("down dense CPU/GPU same Q8",product(f,gh,H),gd);
     fdiff("down sparse CPU/GPU native",sparse(h),gs);
     fdiff("down sparse CPU/GPU same Q8",sparse(deq(ghs)),gs);
-    // Quantize the Sparse CPU intermediate exactly as the production pool now does.
+    // Quantize the sparse CPU intermediate using the production pool's quantizer.
     auto fs=f;
     fs.sparse_down=true;
-    if (!cpu::native_mistral5_sparse_q8(fs)) throw std::runtime_error("unexpected Sparse format");
+    if (!cpu::native_mxfp4_sparse_q8(fs)) throw std::runtime_error("unexpected Sparse format");
     std::vector<uint8_t> hcs(T*f.h_bytes);
     for (int t=0;t<T;++t) cpu::native_quant_h(fs,h.data()+t*F,hcs.data()+t*f.h_bytes);
     qdiff("hidden sparse CPU/GPU",hcs,ghs);
-    using DownKernel=decltype(&cpu::mxfp4_256_mistral5_sparse_down_rows);
+    using DownKernel=decltype(&cpu::mxfp4_256_cuda_order_sparse_down_rows);
     const auto candidate_down=[&](const std::vector<uint8_t>& q,int batch,int cut,DownKernel kernel) {
         std::vector<float> y(T*H);
         for (int first=0;first<T;first+=batch) {
@@ -300,7 +330,7 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
         }
         return y;
     };
-    const auto corrected=candidate_down(hcs,T,H,cpu::mxfp4_256_mistral5_sparse_down_rows);
+    const auto corrected=candidate_down(hcs,T,H,cpu::mxfp4_256_cuda_order_sparse_down_rows);
     // Independently decode the original row-major weights and common Q8 input, then accumulate in FP64.
     const auto hidden = deq(ghs);
     std::vector<float> weights(F);
@@ -321,14 +351,14 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
     std::printf("W_down vs FP64: max_abs=%.9g rel_L1=%.9g\n", max_error, relative_error);
     const bool fp64_ok = relative_error <= 1e-5;
     const bool native_down_ok=fdiff("down V3 sparse CPU/GPU native",corrected,gs);
-    const bool same_down_ok=fdiff("down V3 sparse CPU/GPU same Q8",candidate_down(ghs,T,H,cpu::mxfp4_256_mistral5_sparse_down_rows),gs);
+    const bool same_down_ok=fdiff("down V3 sparse CPU/GPU same Q8",candidate_down(ghs,T,H,cpu::mxfp4_256_cuda_order_sparse_down_rows),gs);
     bool down_grouping_ok=true;
     for (int batch=1;batch<=T;++batch) {
         const std::string label="down V3 AVX2 T="+std::to_string(batch)+" cut=128";
-        down_grouping_ok=fdiff(label.c_str(),candidate_down(ghs,batch,128,cpu::mxfp4_256_mistral5_sparse_down_rows_base),gs) && down_grouping_ok;
+        down_grouping_ok=fdiff(label.c_str(),candidate_down(ghs,batch,128,cpu::mxfp4_256_cuda_order_sparse_down_rows_base),gs) && down_grouping_ok;
         if (has_vnni) {
             const std::string vlabel="down V3 VNNI T="+std::to_string(batch)+" cut=128";
-            down_grouping_ok=fdiff(vlabel.c_str(),candidate_down(ghs,batch,128,cpu::mxfp4_256_mistral5_sparse_down_rows_vnni),gs) && down_grouping_ok;
+            down_grouping_ok=fdiff(vlabel.c_str(),candidate_down(ghs,batch,128,cpu::mxfp4_256_cuda_order_sparse_down_rows_vnni),gs) && down_grouping_ok;
         }
     }
     // Exercise the real split worker pool, including W_up, activation quantization and W_down.
@@ -360,7 +390,7 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
         const auto call=[&](bool v3) {
             if (v3) {
                 for (int t=0;t<batch;++t) cpu::native_quant_h(fs,p[t],q.data()+t*f.h_bytes);
-                cpu::mxfp4_256_mistral5_sparse_down_rows(cm.data()+f.down_off,a,batch,o,0,H);
+                cpu::mxfp4_256_cuda_order_sparse_down_rows(cm.data()+f.down_off,a,batch,o,0,H);
             } else if (cpu::cpu_avx512_novbmi_ok()) cpu::mxfp4_512_sparse_down_rows(cm.data()+f.down_off,H,F,p,batch,o,0,H);
             else cpu::mxfp4_256_sparse_down_rows(cm.data()+f.down_off,H,F,p,batch,o,0,H);
         };
@@ -385,7 +415,7 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
     std::printf("NMX W_UP V2: %s\n",phase2_ok ? "PASS" : "FAIL");
     const bool phase3_ok=phase2_ok && hcs==ghs && native_down_ok && same_down_ok && down_grouping_ok && pool_ok;
     std::printf("NMX W_DOWN V3: %s\n",phase3_ok ? "PASS" : "FAIL");
-    return fp64_ok && phase3_ok && repeat_ok && fused_ok && gh==as_q80(gh0) && gh==ghs ? 0 : 1;
+    return up_fp64_ok && fp64_ok && phase3_ok && repeat_ok && fused_ok && gh==as_q80(gh0) && gh==ghs ? 0 : 1;
 }
 }
 

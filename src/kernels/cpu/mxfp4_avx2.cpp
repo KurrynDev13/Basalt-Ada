@@ -40,8 +40,8 @@ void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
     else mxfp4_256_down_rows_base(w, row_bytes, n, act, nt, out, r0, r1);
 }
 
-// Mistral 5's W_up consists of 24 MXFP4 blocks, each split into two CUDA dot calls.
-void mxfp4_256_mistral5_up_rows_reference(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
+// The 768-input W_up consists of 24 MXFP4 blocks, each split into two CUDA dot calls.
+void mxfp4_256_cuda_order_up_rows_reference(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
                                 float* const* out, int r0, int r1) {
     constexpr int nb = 24;
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
@@ -96,20 +96,20 @@ void mxfp4_256_mistral5_up_rows_reference(const uint8_t* w, size_t row_bytes, co
 }
 
 // Dispatch the bit-exact vector-lane implementation through the existing CPU ISA detection.
-void mxfp4_256_mistral5_up_rows(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
+void mxfp4_256_cuda_order_up_rows(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
                                 float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     static const bool vnni = cpu_avxvnni_ok();
-    if (vnni) mxfp4_256_mistral5_up_rows_vnni(w, row_bytes, act, nt, out, r0, r1);
-    else mxfp4_256_mistral5_up_rows_base(w, row_bytes, act, nt, out, r0, r1);
+    if (vnni) mxfp4_256_cuda_order_up_rows_vnni(w, row_bytes, act, nt, out, r0, r1);
+    else mxfp4_256_cuda_order_up_rows_base(w, row_bytes, act, nt, out, r0, r1);
 }
 
 // Select the qualified VNNI or AVX2 integer implementation, with identical FP32 operations.
-void mxfp4_256_mistral5_sparse_down_rows(const uint8_t* w, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+void mxfp4_256_cuda_order_sparse_down_rows(const uint8_t* w, const void* const* hq, int nt, float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     static const bool vnni = cpu_avxvnni_ok();
-    if (vnni) mxfp4_256_mistral5_sparse_down_rows_vnni(w,hq,nt,out,r0,r1);
-    else mxfp4_256_mistral5_sparse_down_rows_base(w,hq,nt,out,r0,r1);
+    if (vnni) mxfp4_256_cuda_order_sparse_down_rows_vnni(w,hq,nt,out,r0,r1);
+    else mxfp4_256_cuda_order_sparse_down_rows_base(w,hq,nt,out,r0,r1);
 }
 
 // Column-major sparse W_down. Keep the AVX-512 order of FP32 FMAs within a group and across its half-scales.

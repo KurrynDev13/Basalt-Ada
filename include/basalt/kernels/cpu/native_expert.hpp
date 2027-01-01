@@ -55,8 +55,8 @@ struct NativeFmt {
     bool sparse_down = false;
 };
 
-/// True only for the Nano column-major geometry qualified by the CUDA-order Q8 sparse down kernel.
-inline bool native_mistral5_sparse_q8(const NativeFmt& f) {
+/// True only for the 768 x 4096 column-major geometry qualified by the CUDA-order Q8 sparse down kernel.
+inline bool native_mxfp4_sparse_q8(const NativeFmt& f) {
     return f.sparse_down && f.relu2_cap == 16.f && f.up_type == GGML_TYPE_MXFP4 &&
            f.d_type == GGML_TYPE_MXFP4 && f.gu_act == GGML_TYPE_Q8_0 && f.d_act == GGML_TYPE_Q8_0 &&
            f.n_embd == 768 && f.n_ff == 4096 && f.n_ffk == f.n_ff;
