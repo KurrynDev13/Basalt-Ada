@@ -30,7 +30,7 @@ namespace {
 namespace cpu = basalt::kernels::cpu;
 using basalt::prefill::Prefill;
 
-constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Nl = 20;
+constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Nl = 20, kStq = 204;
 
 bool load_layout(const std::string& mode, const basalt::core::ModelGeometry& g, std::string& err) {
     const int64_t layers = g.n_layers;
@@ -43,6 +43,7 @@ bool load_layout(const std::string& mode, const basalt::core::ModelGeometry& g, 
         if (mode == "kquant") { gt = kQ4K; dt = kQ51; }
         if (mode == "fused") { gt = kQ4K; dt = kIq4Nl; }
         if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
+        if (mode == "stq" || (mode == "stq-mixed" && l % 2 == 1)) gt = dt = kStq;
         cpu::NativeFmt f;
         if (!cpu::native_fmt(gt, dt, (int) g.n_embd, (int) g.n_ff, f, err)) return false;
         t << l << ' ' << gt << ' ' << dt << ' ' << off << ' ' << f.bytes << '\n';
