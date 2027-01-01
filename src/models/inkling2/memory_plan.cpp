@@ -120,6 +120,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "--kv zha needs a context of 1024..1048576";   // as zha::Cache::init refuses it at load
         return;
     }
+    if (g.hierarchical && std::all_of(g.visits.begin(), g.visits.end(), [&](const Visit& v) { return (bool) g.swa[v.layer]; })) {
+        p.reason = "--kv zha needs a layer with full attention";   // as zha::Cache::init refuses it at load
+        return;
+    }
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const bool fp8 = ask.kv == "fp8", int8 = ask.kv == "int8" || g.hierarchical, nvfp4 = ask.kv == "nvfp4";
     const uint64_t gran = core::vmm::granularity();
@@ -322,6 +326,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.why = "inkling2: spilled experts need " + std::to_string(p.host.expert_bytes >> 20) +
                 " MiB of RAM but only " + std::to_string(ask.host_available >> 20) +
                 " MiB of physical memory are available";
+    // the leaves are page-locked and the load takes them first, so the experts kept in RAM must fit beside them
+    const uint64_t leaves = g.hierarchical ? 2ull * want * global * zha::row_bytes(true, kKvHeads) : 0;
+    if (p.why.empty() && ask.host_available && leaves && leaves + p.host.expert_bytes > ask.host_available)
+        p.why = "inkling2: the --kv zha leaves and the spilled experts need " + std::to_string((leaves + p.host.expert_bytes) >> 20) +
+                " MiB of RAM but only " + std::to_string(ask.host_available >> 20) + " MiB of physical memory are available";
 }
 
 }  // namespace basalt::models::inkling2
