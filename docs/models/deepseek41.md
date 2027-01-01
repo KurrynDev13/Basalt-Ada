@@ -179,7 +179,7 @@ modes it runs.
   on the CPU (`prefillp::stq_cpu_take`): the pool computes them while the card copies and computes the others. For
   the same experts on the card, row counts and the worker count decide, not timings. The rule's constant fits 16 workers beside
   a PCIe 4 x16 card.
-- On one card with an all-STQ pack whose off-card experts are all in RAM, a prompt chunk of at least 2,048 tokens copies experts
+- On one card with an all-STQ pack whose off-card experts are all in RAM, a prompt chunk of at least 1,536 tokens copies experts
   of the next layer to the card while that layer's attention runs: the ones the last chunk routed most rows to, then the
   expert profile's order (expert number order without a profile). 64 where the layer has no last chunk to go by, 128 where it
   has, never more than one for every 32 tokens of the chunk (`prefillp::stq_ahead_count`). The last chunk counts while the

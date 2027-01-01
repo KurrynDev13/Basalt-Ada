@@ -584,7 +584,8 @@ int main() {
         // the count: half the buffer on a prompt's first chunk, all of it after, an expert for every 32 rows at most
         CHECK(stq_ahead_count(4096, false) == kStqAhead / 2 && stq_ahead_count(16384, false) == kStqAhead / 2);
         CHECK(stq_ahead_count(16384, true) == kStqAhead && stq_ahead_count(4096, true) == kStqAhead);
-        CHECK(stq_ahead_count(kStqAheadFrom, false) == 64 && stq_ahead_count(kStqAheadFrom, true) == 64 && stq_ahead_count(3072, true) == 96);
+        CHECK(stq_ahead_count(2048, false) == 64 && stq_ahead_count(2048, true) == 64 && stq_ahead_count(3072, true) == 96);
+        CHECK(stq_ahead_count(kStqAheadFrom, true) == kStqAheadFrom / 32);
         Dims sd;
         sd.native_experts = false;
         sd.stq_dq_bytes = 1;
