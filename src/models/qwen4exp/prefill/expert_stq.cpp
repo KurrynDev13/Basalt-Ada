@@ -102,8 +102,8 @@ bool Prefill::Run::Chunk::Experts::stq_flat() {
     }
 
     const size_t per = (size_t) std::min<int>(stq::kMaxGroup, std::max(1, m.ring / 3));
-    size_t k = seq_start[(size_t) l];
-    const size_t kend = seq_start[(size_t) l + 1];
+    size_t k = seq_start[(size_t) cur_step];
+    const size_t kend = seq_start[(size_t) cur_step + 1];
     StqItem items[stq::kMaxGroup];
 
     for (int32_t e = 0; e < E;) {

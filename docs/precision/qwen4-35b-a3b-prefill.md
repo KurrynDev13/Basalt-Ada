@@ -51,7 +51,7 @@ FWHT-128 (`H_128(x * suh)`), scaled per 128-element block by an exact power of t
 via `mma.m16n8k16.f16` with FP32 outer block folding over a fixed 4-warp K partition (`ws8`/`ws16`/`ws32`/`ws64`), and
 transformed back in FP32 with fused SwiGLU. Every token row is 32-bit invariant across batch widths and tile transitions.
 
-The [quality suite](quality-suite.md) compares the previous FP16 dequant + cuBLAS GEMM prompt path (`main` at
+Upstream measured this on an sm_120 card, with its own builds: the [quality suite](quality-suite.md) compares the previous FP16 dequant + cuBLAS GEMM prompt path (`main` at
 `c3500f696`) against the fused path over all 417 conversations (205,459 assistant rows) against
 `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`).
 Both builds used `--kv fp16 --spec 0 --expert-cache 10240 --adapt-swaps 0 --ple-io ram --max-context 36864` with

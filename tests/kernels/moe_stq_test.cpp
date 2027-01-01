@@ -430,7 +430,7 @@ int main() {
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return 77;
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
-    if (prop.major < 8) return 77;
+    if (prop.major < 8 || (prop.major == 8 && prop.minor < 9)) return 77;   // the build's oldest card is sm_89
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
 
