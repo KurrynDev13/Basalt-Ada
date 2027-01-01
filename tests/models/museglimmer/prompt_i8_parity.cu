@@ -2,6 +2,7 @@
 // matrix's codes and row scales, the gated rows, and the whole product next to the NVFP4 one it stands in for.  A row gets the
 // same bits alone, and a token the same bits at every chunk width.  --bench: us per call at a chunk's shapes, and the bytes or
 // products over that time.  Exit 77 without a GPU.
+#include "basalt/core/pinned.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/models/museglimmer/prompt_i8.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -99,7 +100,10 @@ void check_rows(const std::vector<double>& v, double mul, const int8_t* codes, c
             worst = std::max(worst, std::fabs(codes[r * K + k] - q));
         }
     }
-    std::printf("%-14s %6lld x %5lld  largest code error %.6f of a step, scale rel error %.1e\n", what, (long long) rows, (long long) K, worst, scale_err);
+    const uint64_t h = basalt::core::fnv1a64(reinterpret_cast<const uint8_t*>(codes), rows * K);
+    const uint64_t hash = basalt::core::fnv1a64(reinterpret_cast<const uint8_t*>(scales), rows * sizeof(float), h);
+    std::printf("%-14s %6lld x %5lld  largest code error %.6f of a step, scale rel error %.1e, hash %016llx\n",
+                what, (long long) rows, (long long) K, worst, scale_err, (unsigned long long) hash);
     check(worst <= 0.5 + 2e-4, what, rows, K);
     check(scale_err <= 1e-6, "row scales", rows, K);
 }
@@ -113,6 +117,31 @@ Err error(const std::vector<float>& y, const std::vector<double>& ref) {
     }
     const double rms = std::sqrt(r / (double) ref.size());
     return {std::sqrt(e / (double) ref.size()) / rms, m / rms};
+}
+
+// A power-of-two maximum gives exact half-way cases. Vary signs and maxima within each
+// packed word, including negative zero and rows where unused magnitudes exceed a byte.
+void packed_codes(int64_t K) {
+    constexpr int rows = 128;
+    std::vector<uint8_t> w(pl::bytes(rows, K));
+    std::vector<int8_t> expected((size_t) (rows * K));
+    for (int r = 0; r < rows; ++r) {
+        constexpr unsigned limits[] = {1, 2, 4, 6};
+        const unsigned limit = limits[r % 4];
+        for (int64_t g = 0; g < K / 16; ++g)
+            w[pl::scale_offset(rows, K) + pl::scale_index(r, g, K)] = (r & 4) ? 1 : 0x38;
+        for (int64_t k = 0; k < K; ++k) {
+            const unsigned c = std::min((unsigned) (k + r) & 7u, limit) | (((unsigned) k * 5u ^ (r >> 3)) & 8u);
+            const size_t i = (size_t) (r * K + k);
+            w[i / 2] |= (uint8_t) (c << (4 * (i & 1)));
+            expected[i] = (int8_t) std::nearbyint(127.0 * e2m1(c) / e2m1(limit));
+        }
+    }
+    Dev<uint8_t> dw(w);
+    Dev<float> ts(std::vector<float>{1.f}), scales(rows);
+    Dev<int8_t> codes(expected.size());
+    mg::planes_to_i8(dw.p, ts.p, rows, K, codes.p, scales.p, nullptr);
+    check(codes.host() == expected, "packed signs and ties to even", rows, K);
 }
 
 void weights_and_product(int64_t rows, int64_t K, int T, std::mt19937& g) {
@@ -271,6 +300,23 @@ void gated(int64_t rows, int64_t width, std::mt19937& g) {
     const size_t at1 = (size_t) ((uint8_t*) i8::plane_scales(one.p, 1, width) - one.p);
     check(std::memcmp(o.data(), h.data() + r * width, (size_t) width) == 0 && std::memcmp(o.data() + at1, &s[(size_t) r], 4) == 0,
           "a gated row's bits alone", rows, width);
+
+    if (width == 19968) {
+        // Four trailing zeros leave the maximum unchanged and exercise the generic two-pass kernel.
+        const int64_t stride = width + 4;
+        Dev<uint16_t> ga((size_t) (rows * stride)), gb(ga.n);
+        for (const auto& pair : {std::pair{ga.p, da.p}, {gb.p, db.p}}) {
+            ck(cudaMemset(pair.first, 0, ga.n * sizeof(uint16_t)));
+            ck(cudaMemcpy2D(pair.first, stride * 2, pair.second, width * 2, width * 2, rows, cudaMemcpyDeviceToDevice));
+        }
+        Dev<uint8_t> padded(i8::plane_bytes(rows, stride));
+        mg::swiglu_i8(ga.p, gb.p, padded.p, rows, stride, nullptr);
+        const auto ref = padded.host();
+        const size_t offset = (size_t) ((uint8_t*) i8::plane_scales(padded.p, rows, stride) - padded.p);
+        check(std::memcmp(h.data() + at, ref.data() + offset, (size_t) rows * 4) == 0, "gated scale bits", rows, width);
+        for (int64_t i = 0; i < rows; ++i)
+            check(std::memcmp(h.data() + i * width, ref.data() + i * stride, (size_t) width) == 0, "gated code bits", rows, width);
+    }
 }
 
 template <class F>
@@ -316,6 +362,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::mt19937 g(1);
+    for (const int K : {256, 4096, 6656, 19968}) packed_codes(K);
     weights_and_product(128, 256, 40, g);
     weights_and_product(256, 6656, 70, g);
     weights_and_product(256, 19968, 70, g);
@@ -325,6 +372,9 @@ int main(int argc, char** argv) {
     widths(8704, 6656, 2048, g);
     widths(6656, 19968, 2048, g);
     gated(5, 256, g), gated(64, 19968, g);
+    weights_and_product(256, 4096, 70, g);
+    whole_matrix(6656, 4096, 40, g);
+    widths(6656, 4096, 2048, g);
     std::printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }
