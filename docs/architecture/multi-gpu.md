@@ -165,9 +165,9 @@ hold nothing, or whose part still does not fit, is refused. Then it calls `split
 nearest the shares of every card's bytes, fixed included. With `GpuCards::main_first` (the model's `GpuModes::split_main_first`) and no `gpu-share`, the cut is made instead by filling
 each card in turn from the main one, every later card holding a layer at least: a dense model whose later cards are slower keeps
 its layers on the main card as far as they fit. Without `gpu-share`, when that cut does not fit, layers move onto a
-card with room. `gpu-share` and `--diag-gpu-cut` stay as given, and a part that does not fit is refused. A saved checkpoint
-does not record the layer placement. Restoring one after the cut has moved reads each card's GDN state and the drafter rings
-at the old sizes, so those bytes are swapped.
+card with room. `gpu-share` and `--diag-gpu-cut` stay as given, and a part that does not fit is refused. A model whose
+checkpoints lie in another order under another cut names the cut in its conversations on disk (`disk_identity_extra`): under
+another cut such a conversation is not used, and the prompt is read again.
 
 ### Tensor (reserved)
 
