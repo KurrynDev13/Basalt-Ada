@@ -1,7 +1,7 @@
 """Prepare LastKV adapter weights for a qwen4exp .basalt pack.
 
-Input : the released LastKV adapter file (e.g. ZefanCai/LastKV-Qwen4-Preview's
-        lastkv_alphas.safetensors, tensor names blend_params.<name>, consumer axis first) and the
+Input : the released LastKV adapter file (e.g. lastkv_alphas.safetensors of the
+        LastKV-Qwen4-Preview weights, tensor names blend_params.<name>, consumer axis first) and the
         model config.json holding lastkv_consumer_to_donor and the lastkv_* settings.
 Output: DIR/meta.json, DIR/layer_<il>.safetensors (F32 tensors per consumer layer) and
         DIR/manifest.json (shapes and sha256 prefixes); DIR is then passed to
