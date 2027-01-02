@@ -54,7 +54,7 @@ struct RoutedStage {
     std::vector<int> ahead;                          ///< [layers + 1] the experts each layer gets ahead, none after the last
     int slots = 0;                                   ///< the open staging's
     static constexpr int kOwnMin = 128;
-    int own_most = kOwn;                             ///< the room for a layer's own in this read: kOwnMin on a card without room for more
+    int own_most = kOwn, ahead_most = kAhead;        ///< those of this read: kOwnMin and none on a card without room for more
 
     /// Room for a layer that is expected to copy `n` in itself: a quarter more, as its rows' choices are not those expected.
     static int own_for(int n) { return std::min(kOwn, n + n / 4 + 8); }

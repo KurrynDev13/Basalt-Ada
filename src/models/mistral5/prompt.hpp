@@ -403,6 +403,14 @@ private:
     // From a layer's last copy until the next layer's choices are back the link has nothing to do. So the experts that layer most likely
     // needs come over meanwhile, as many as fit into that time: its rows that chose them find them on the card, the others are split as before.
     void plan_ahead(int rows);
+    /// The experts layer `l` gets ahead in a read of `rows` rows: none in the narrow banks a sliced pass left open.
+    int ahead_of(int l, int rows) const;
+    /// The most a layer copies in itself and gets ahead in this read. Another width is another estimate.
+    void routed_width(int own, int ahead) {
+        if (routed_stage_.own_most == own && routed_stage_.ahead_most == ahead) return;
+        routed_stage_.own_most = own, routed_stage_.ahead_most = ahead;
+        judge_routed();
+    }
     /// Whether nothing but a routed read's experts crosses the link before layer `l`, and that layer's without the host. K/V it holds would come
     /// behind the experts ahead: all copies in share one queue, and the wait would look like time in which the link was free.
     bool link_free(int l) const { return layer_locked_[(size_t) l] && !m_.kv_host_vmm(); }

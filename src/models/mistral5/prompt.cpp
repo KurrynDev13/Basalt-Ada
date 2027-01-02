@@ -439,7 +439,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
-    if (routed_stage_.own_most != RoutedStage::kOwn) routed_stage_.own_most = RoutedStage::kOwn, judge_routed();   // the read before may have narrowed it
+    routed_width(RoutedStage::kOwn, RoutedStage::kAhead);   // the read before may have narrowed it
     routed_ = most > 0 && rows <= rows_ && routed_pays(rows);
     off_most_ = most;
     plan_ahead(routed_ ? rows : 0);
@@ -570,16 +570,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             round = -1;
             continue;
         }
-        if (!lent && routed_ && routed_stage_.any()) {   // no room for the routed read's staging beside its buffers: without experts ahead first
-            plan_ahead(0);
-            round = -1;
-            continue;
-        }
-        if (!lent && routed_ && routed_stage_.own_most > RoutedStage::kOwnMin) {
-            // Then half the room for a layer's own, where the estimate still has the read pay with the pool computing what that no
-            // longer holds. A sliced pass copies every expert in.
-            routed_stage_.own_most = RoutedStage::kOwnMin, judge_routed();
+        if (!lent && routed_ && (routed_stage_.any() || routed_stage_.own_most > RoutedStage::kOwnMin)) {
+            // No room for the routed read's staging beside its buffers: without experts ahead first, then with half the room for a layer's
+            // own, where the estimate still has the read pay with what is left. A sliced pass copies every expert in.
+            routed_width(routed_stage_.any() ? RoutedStage::kOwn : RoutedStage::kOwnMin, 0);
             routed_ = routed_pays(rows);
+            plan_ahead(0);
             own = own_bytes();
             round = -1;
             continue;
@@ -661,7 +657,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const uint64_t loan = tier->lent_bytes();
     const uint64_t sav = saved();   // (slices spent the savings on their width)
     // a read that was narrowed and is a pass after all leaves no narrow stage behind: these buffers may serve a later read
-    if (!routed_ && routed_stage_.own_most != RoutedStage::kOwn) routed_stage_.own_most = RoutedStage::kOwn, judge_routed();
+    if (!routed_) routed_width(RoutedStage::kOwn, RoutedStage::kAhead);
     off_most_ = most;
     stage_n_ = stage_of(most);
     routed_stage_.slots = 2 * stage_n_;
