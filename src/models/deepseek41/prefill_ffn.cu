@@ -46,6 +46,20 @@ __global__ void k_wsum_tokens(const float* rows, const int32_t* map, const float
     out[t * n + i] = s;
 }
 
+// out[t] += the launch's rows of token t: pairs ord[0..n_ord) hold a token's together, and its first one's blocks add them.
+__global__ void k_add_launch(const float* rows, const int32_t* ord, int n_ord, const int32_t* map, int row0,
+                             const float* w, int n_rows, int n, float* out) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    const int i = blockIdx.y;
+    const int t = ord[i] / n_rows;
+    if (i > 0 && ord[i - 1] / n_rows == t) return;
+    float s = out[(size_t) t * n + c];
+    for (int j = i; j < n_ord && ord[j] / n_rows == t; ++j)
+        s += w[ord[j]] * rows[(size_t) (map[ord[j]] - row0) * n + c];
+    out[(size_t) t * n + c] = s;
+}
+
 __global__ void k_gather_f32_to_f16(const float* __restrict__ x, const int32_t* __restrict__ tok,
                                     uint16_t* __restrict__ dst, int64_t total, int n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -110,6 +124,13 @@ void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, 
                          void* stream, const float* extra) {
     if (n_tokens <= 0) return;
     k_wsum_tokens<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, map, w, n_rows, n, out, extra);
+}
+
+void add_launch_rows(const float* rows, const int32_t* ord, int n_ord, const int32_t* map, int row0, const float* w,
+                     int n_rows, int n, float* out, void* stream) {
+    if (n_ord <= 0) return;
+    k_add_launch<<<dim3((n + 255) / 256, n_ord), 256, 0, (cudaStream_t) stream>>>(rows, ord, n_ord, map, row0, w, n_rows,
+                                                                                 n, out);
 }
 
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {

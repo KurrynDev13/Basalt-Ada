@@ -19,8 +19,12 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         cudaEventSynchronize(cpu_hrows_done_ev_);
         cpu_hrows_pending_ = false;
     }
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i) {
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+        if (h_done1_[i]) cudaEventSynchronize(h_done1_[i]);
+    }
+    ids1_staged_layer_ = -1;
+    ids1_staged_tokens_ = 0;
     for (int i = 0; i < 2; ++i) {
         if (dq_done_[i]) cudaEventDestroy(dq_done_[i]);
         if (dq_free_[i]) cudaEventDestroy(dq_free_[i]);
@@ -48,6 +52,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (x_f16_ev_) cudaEventDestroy(x_f16_ev_);
     if (ids_st_) cudaStreamDestroy(ids_st_);
     if (copy_) cudaStreamDestroy(copy_);
+    release_dual();
     for (void* p : dev_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -61,7 +66,7 @@ int PrefillFfnImpl::iq_vram_slice_tokens(int T) const {
     if (T <= 0) return 0;
     const size_t per_tok = basalt::prefill::iq::act_bytes(g_.n_used, g_.n_ff_exp);
     if (per_tok == 0 || gu_bytes_ < per_tok) return 0;
-    const int64_t max_slice = (int64_t) (gu_bytes_ / per_tok);
+    const int64_t max_slice = std::min<int64_t>((int64_t) (gu_bytes_ / per_tok), rows_cap_ / g_.n_used);
     if (T <= max_slice) return T;
     const int64_t n_slices = (T + max_slice - 1) / max_slice;
     return (int) ((T + n_slices - 1) / n_slices);
@@ -174,6 +179,8 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
     max_rows_ = prefillp::stage_rows(K, cap_, g_.n_expert);
+    const prefillp::Dims dims = m_.prompt_dims();
+    rows_cap_ = prefillp::output_rows(dims, cap_);
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
@@ -191,8 +198,8 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t gu_bytes = R * 2 * ff * 4;
     gu_bytes_ = gu_bytes;
     ok = ok && dev(gu_, gu_bytes);
-    ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
-         dev(bnd_all_, bnd_cap * 4);
+    ok = ok && dev(ident_, E * 4) && dev(rows_, (size_t) rows_cap_ * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
+         dev(bnd_all_, bnd_cap * 4) && (!dims.sum_launches || dev(ord_, E * 4));
     if (has_iq_) {
         const size_t bl_bytes = (size_t) g_.n_expert * sizeof(const void*);
         ok = ok && dev(iq_scr_, iq::group_bytes((int64_t) E, g_.n_expert)) && dev(iq_src_, E * 4) &&
@@ -226,6 +233,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     ok = ok && pin(h_ids_, E * 4);
     for (int i = 0; i < 2; ++i) {
         ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
+             (!dims.sum_launches || pin(h_ord_[i], E * 4)) &&
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
     const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
@@ -386,16 +394,14 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
     }
+    if (ids1_staged_layer_ >= 0) {
+        cudaEventSynchronize(ids1_ev_out_);
+        ids1_staged_layer_ = -1;
+    }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
     early_layer_ = -1;
     if (!has_stq_) recent_.resize(tokens.size());
-}
-
-static bool stage_ok(cudaError_t rc, std::string& err) {
-    if (rc == cudaSuccess) return true;
-    err = std::string("deepseek41: staging prompt experts: ") + cudaGetErrorString(rc);
-    return false;
 }
 
 bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) {
@@ -413,8 +419,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
             if (ahead_) {
                 const int lim =
                     (has_share() && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20)) ? 0 : -1;
-                while (can_issue_next(lim))
-                    if (!issue_next(err)) return false;
+                if (!issue_read(lim, err)) return false;
             }
         }
     }
@@ -524,6 +529,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     // All remaining paths consume the same host IDs and reuse a map from two layers ago.
     const bool staged = ids_staged_layer_ == il && ids_staged_tokens_ == T;
+    if (ids_staged_layer_ >= 0 && ahead_ && !has_share() && !issue_until(ids_ev_out_, err)) return false;
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
     ids_staged_layer_ = -1;
     if (!staged) {
@@ -547,6 +553,16 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     ahead_primed_ = false;
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
     if (ahead_) return routed_ahead(il, T, x, w, out, st, err, input_ready);
+    if ((int64_t) T * K > rows_cap_) {   // no read-ahead: the layer's rows fit a slice of the tokens at a time
+        const int step = (int) (rows_cap_ / K);
+        for (int t0 = 0; t0 < T; t0 += step) {
+            ahead_primed_ = true;
+            if (!routed(il, std::min(step, T - t0), x + (size_t) t0 * g_.n_embd, ids + (size_t) t0 * K,
+                        w + (size_t) t0 * K, out + (size_t) t0 * g_.n_embd, stream, err))
+                return false;
+        }
+        return true;
+    }
     int32_t* const map_h = h_map_[buf];
     std::vector<std::vector<int32_t>> by((size_t) g_.n_expert);   // pair = t * K + slot
     for (int e = 0; e < T * K; ++e) {

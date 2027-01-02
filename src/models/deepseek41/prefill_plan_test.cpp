@@ -262,9 +262,43 @@ int main() {
         CHECK(stage_rows(6, 8192, 256) == kStageRows);
         CHECK(fixed_bytes(flash, 8192) + (100ull << 20) < fixed_bytes(flash, 4096));
         CHECK(workspace_bytes(flash, 4096) < workspace_bytes(flash, 8192));
-        const auto budget = workspace_bytes(flash, 8192) + kMargin;
+        const auto budget = chunk_bytes(flash, 8192, 32000) + kMargin;
         CHECK(plan_chunk(flash, budget, kMargin, 32000).chunk == 8192);
         CHECK(plan_chunk(flash, budget - 1, kMargin, 32000).chunk == 4096);
+    }
+    // adding each launch's rows into its tokens: the card holds one launch's, whatever the chunk
+    {
+        Dims one = d;
+        one.n_expert = 384;
+        Dims all = one;
+        one.sum_launches = true;
+        CHECK(output_rows(all, kMaxChunk) == kMaxChunk * 6 && output_rows(one, kMaxChunk) == kStageRows);
+        CHECK(output_rows(one, 256) == 256 * 6);
+        CHECK(per_token_bytes(all) - per_token_bytes(one) == 4ull * 6 * d.n_embd - 4ull * 6);
+        CHECK(workspace_bytes(all, kMaxChunk) - workspace_bytes(one, kMaxChunk) ==
+              4ull * (kMaxChunk * 6 - kStageRows) * d.n_embd - 4ull * 6 * kMaxChunk);
+
+        // 3 tokens, 2 slots: experts 0 and 1 in one launch (rows 0..3), expert 3 in the next (rows 3..6)
+        const int32_t ids[] = {3, 0, 1, 0, 3, 3};
+        const int32_t distinct[] = {3, 0, 1, 0, 3, 1};
+        int32_t ord[6];
+        order_pairs(distinct, 3, 2, {0, 0, 0, 4}, ord);
+        CHECK((std::vector<int32_t>(ord, ord + 6) == std::vector<int32_t>{1, 3, 2, 5, 0, 4}));
+        // no expert before the first launch, one without rows between two
+        order_pairs(ids + 3, 1, 2, {0, 0, 0, 1}, ord);
+        CHECK(ord[0] == 0 && ord[1] == 1);
+        // a pair's chunk leaves the margin and the allocator's rounding free, and the next wider pair does not
+        one.native_experts = true;
+        for (const uint64_t room : {6 * GiB, 8 * GiB, 12 * GiB}) {
+            const int c = plan_pair(one, room, kMargin, 200000, plan_chunk(one, room, kMargin, 200000).chunk);
+            CHECK(c > 0 || room < 12 * GiB);
+            if (c == 0) continue;
+            int wider = kMaxChunk;
+            while (wider > c && narrower_chunk(wider) > c) wider = narrower_chunk(wider);
+            const auto total = [&](int k) { return chunk_bytes(one, k, 200000) + dual_extra_bytes(one, k) + kPairSlack + kMargin; };
+            CHECK(total(c) <= room);
+            CHECK(c == kMaxChunk || total(wider) > room);
+        }
     }
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // plenty of memory: the full chunk
@@ -277,7 +311,7 @@ int main() {
     f = plan_chunk(d, w4096 - 1, kMargin, kLong);
     CHECK(f.chunk == 2048);
     // never below the least chunk, with a message naming the memory
-    f = plan_chunk(d, 1 * GiB, kMargin, kLong);
+    f = plan_chunk(d, kMargin, kMargin, kLong);
     CHECK(f.chunk == 0 && f.error.find("not enough free device memory") != std::string::npos);
     f = plan_chunk(d, 0, 0, kLong);
     CHECK(f.chunk == 0 && !f.error.empty());
@@ -298,7 +332,59 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 33).chunk == kMinChunk);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
-    CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
+    CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk / 2 + kChunkStep);
+    // dual-chunk eligibility geometry shared by tier lending and run_rows
+    {
+        Dims flash = d;
+        flash.n_expert = 384;
+        CHECK(dual_extra_bytes(flash, kMaxChunk) == 0);   // two chunks share one launch's rows
+        flash.sum_launches = true;
+        CHECK(dual_extra_bytes(flash, 0) == 0);
+        CHECK(dual_extra_bytes(flash, -16) == 0);
+        Dims stq = flash;
+        stq.stq_dq_bytes = 256ull << 20;
+        CHECK(dual_extra_bytes(stq, kMaxChunk) == 0);
+        Dims no_nat = flash;
+        no_nat.native_experts = false;
+        CHECK(dual_extra_bytes(no_nat, kMaxChunk) == 0);
+        const uint64_t d8 = dual_extra_bytes(flash, 8192);
+        const uint64_t d16 = dual_extra_bytes(flash, kMaxChunk);
+        CHECK(d8 > 0 && d8 < d16);
+        CHECK(d16 < workspace_bytes(flash, kMaxChunk));
+
+        std::vector<int> ratios(40, 4);
+        for (int il = 20; il < 40; ++il) ratios[(size_t) il] = 1;
+        const std::vector<int> eng{1, 14};
+        CHECK(prompt_skip_layer(true, 40, ratios, eng) == 20);
+        CHECK(prompt_skip_layer(false, 40, ratios, eng) == -1);
+        CHECK(prompt_skip_layer(true, 40, ratios, {1, 20}) == -1);
+        std::vector<int> r_bad = ratios;
+        r_bad[25] = 4;
+        CHECK(prompt_skip_layer(true, 40, r_bad, eng) == -1);
+        CHECK(prompt_skip_layer(true, 40, std::vector<int>(40, 1), eng) == -1);
+
+        const int yl = 20;
+        const int cap = kMaxChunk;   // 16384 * 6 >= kAheadPairs
+        const int64_t cut_margin = 20 * 127 + 128;   // far_below margin for (40-20) compressed layers at window 128
+        // At rows_after = 0 cut_rel = total - cut_margin, so cut_rel >= cap iff total >= cap + cut_margin.
+        const int64_t first_pair_min_tokens = cap + cut_margin;
+        CHECK(first_pair_min_tokens >= cap + kDualMinChunkTokens);
+        CHECK(dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens - 1, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, kDualMinChunkTokens, cap - 1, yl));
+        CHECK(!dual_pair_shape_ok(flash, cap, cap - 1, kDualMinChunkTokens, cap, yl));
+        CHECK(!dual_pair_shape_ok(flash, 2048, 2048, 2048, 20000, yl));   // 2048*6 < kAheadPairs: no read-ahead budget
+        CHECK(!dual_pair_shape_ok(flash, cap, cap, 4096, cap, -1));
+        CHECK(!dual_pair_shape_ok(stq, cap, cap, 4096, cap, yl));
+        const uint64_t d16_after = chunk_bytes(flash, cap, 511000) - workspace_bytes(flash, cap) + kMargin;
+        CHECK(dual_enable_free_bytes(flash, cap, d16_after, kMargin) == d16 + ahead_bytes(flash) + kMargin);
+        CHECK(dual_enable_free_bytes(flash, cap, d16_after + (512ull << 20), kMargin) ==
+              d16 + d16_after + (512ull << 20));
+        CHECK(dual_enable_free_bytes(stq, cap, d16_after, kMargin) == 0);
+        // Session's conservative cut_rel at rows_after = 0 uses first_pair_min_tokens
+        CHECK(first_pair_min_tokens - cut_margin >= cap);
+        CHECK(first_pair_min_tokens - 1 - cut_margin < cap);
+    }
     // the staged groups count from the pairs a chunk of this prompt holds
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));

@@ -206,6 +206,57 @@ void test_engram_dense_rows(dstest::Verdict& v, void* st) {
     v.expect(dmax < 1e-2 * big, "the tiles and the loop agree to the q8 quantization's error");
 }
 
+// add_launch_rows over order_pairs: the same sums as the whole layer's rows at once, wherever its launches end.
+void test_launch_sums(dstest::Verdict& v, void* st) {
+    constexpr int N = 512, K = 6, NE = 48, NT = 700;
+    std::mt19937 rng(23);
+    std::vector<int32_t> experts((size_t) NE), ids, map((size_t) NT * K);
+    for (int e = 0; e < NE; ++e) experts[(size_t) e] = e;
+    for (int t = 0; t < NT; ++t) {
+        std::shuffle(experts.begin(), experts.end(), rng);
+        ids.insert(ids.end(), experts.begin(), experts.begin() + K);
+    }
+    std::vector<int64_t> start((size_t) NE + 1, 0);
+    for (int e = 0, r = 0; e < NE; ++e) {
+        for (int p = 0; p < NT * K; ++p)
+            if (ids[(size_t) p] == e) map[(size_t) p] = r++;
+        start[(size_t) e + 1] = r;
+    }
+    const std::vector<float> rows = dstest::randn((size_t) NT * K * N, 29), w = dstest::randn((size_t) NT * K, 31);
+    std::vector<float> ref((size_t) NT * N);
+    for (int t = 0; t < NT; ++t)
+        for (int c = 0; c < N; ++c) {
+            double s = 0;
+            for (int k = 0; k < K; ++k)
+                s += (double) w[(size_t) (t * K + k)] * rows[(size_t) map[(size_t) (t * K + k)] * N + (size_t) c];
+            ref[(size_t) t * N + (size_t) c] = (float) s;
+        }
+    Dev<float> dw(w);
+    Dev<int32_t> dmap(map);
+    std::vector<float> first;
+    for (const int experts_per_launch : {1, 7, 32, NE}) {
+        std::vector<int64_t> launch_at((size_t) NE);
+        for (int e = 0; e < NE; ++e) launch_at[(size_t) e] = start[(size_t) (e / experts_per_launch * experts_per_launch)];
+        std::vector<int32_t> ord((size_t) NT * K);
+        prefillp::order_pairs(ids.data(), NT, K, launch_at, ord.data());
+        Dev<int32_t> dord(ord);
+        Dev<float> out(std::vector<float>((size_t) NT * N, 0.f));
+        for (int e = 0; e < NE; e += experts_per_launch) {
+            const int64_t r0 = start[(size_t) e], r1 = start[(size_t) std::min(NE, e + experts_per_launch)];
+            Dev<float> launch(std::vector<float>(rows.begin() + r0 * N, rows.begin() + r1 * N));
+            add_launch_rows(launch.p, dord.p + r0, (int) (r1 - r0), dmap.p, (int) r0, dw.p, K, N, out.p, st);
+            check(cudaStreamSynchronize((cudaStream_t) st), "launch sums sync");
+        }
+        const std::vector<float> got = out.down();
+        const dstest::Err er = dstest::compare(got, ref);
+        std::printf("launch sums, %d experts each: max abs %.2e max rel %.2e\n", experts_per_launch, er.max_abs, er.max_rel);
+        v.expect(er.max_abs < 1e-5, "launch sums match the reference");
+        if (first.empty()) first = got;
+        v.expect(std::memcmp(first.data(), got.data(), got.size() * sizeof(float)) == 0,
+                 "launch sums do not depend on where launches end");
+    }
+}
+
 // The second card's STQ products over a mixed-rate PAIR1 layer at the real geometry: the same experts the main card
 // would run fused (<= 24 rows) or FP16-dequant + GEMM (> 24 rows), some of their blobs on the peer card, some in
 // pinned RAM, against the single-card reference over the same blobs. Skips cleanly without a second card.
@@ -594,6 +645,7 @@ int main() {
     cudaStream_t st;
     check(cudaStreamCreate(&st), "stream");
     std::mt19937 rng(41);
+    test_launch_sums(v, st);
     // the Engram projection is the main card's dense work; on an older card (the sm_89 peer of a -DPEER_ADA=ON build)
     // only the expert checks below run, the work such a peer is given
     cudaDeviceProp prop{};

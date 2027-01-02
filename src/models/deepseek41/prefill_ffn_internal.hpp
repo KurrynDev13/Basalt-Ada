@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -48,6 +49,12 @@
 #include <vector>
 
 namespace basalt::models::deepseek41 {
+
+inline bool stage_ok(cudaError_t rc, std::string& err) {
+    if (rc == cudaSuccess) return true;
+    err = std::string("deepseek41: staging prompt experts: ") + cudaGetErrorString(rc);
+    return false;
+}
 
 namespace prefill_ffn_detail {
 
@@ -134,6 +141,16 @@ public:
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
     void detach() override;
     bool rebind(LayerOps& ops, std::string& err) override;
+    bool enable_dual(std::string& err) override;
+    void disable_dual() override;
+    bool dual_enabled() const override { return dual_ready_; }
+    bool can_dual_ahead(int T0) const override;
+    bool quantize_routed_input(int layer, int n_tokens, const float* x, int slot, void* stream,
+                               std::string& err) override;
+    bool prepare_routed_slot(int layer, int n_tokens, const int32_t* ids, int slot, void* stream,
+                             std::string& err) override;
+    bool routed_dual(int layer, int T0, int T1, const float* weights0, const float* weights1, float* out0, float* out1,
+                     void* stream, std::string& err) override;
 private:
     friend struct PromptShared;   // adapter_parity.cpp
     // prefill_ffn_stq.cpp
@@ -205,6 +222,10 @@ private:
     int group_copy_blobs(int64_t seq) const;
     bool can_issue_next(int max_layer = -1) const;
     bool issue_next(std::string& err);
+    int64_t last_piece(int64_t seq) const;
+    bool issue_read(int max_layer, std::string& err);
+    bool issue_until(cudaEvent_t ev, std::string& err);
+    void share_stages(cudaStream_t st);
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                       std::string& err, cudaEvent_t input_ready);
     cudaError_t stop_prefetch();
@@ -276,7 +297,14 @@ private:
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
-    static constexpr int kAheadBlobs = prefillp::kAheadSlots * kStageExperts;
+    static constexpr int kPoolBlobs = prefillp::kAheadSlots * kStageExperts;
+    static constexpr int kAheadBlobs = kPoolBlobs + 2 * kStageExperts;
+    /// Blob slot `i` of the read-ahead: its own pool, then the two groups a chunk without read-ahead stages into.
+    uint8_t* ahead_slot(int i) const {
+        if (i < kPoolBlobs) return ahead_pool_ + (size_t) i * slot_;
+        i -= kPoolBlobs;
+        return stage_[i / kStageExperts].blobs + (size_t) (i % kStageExperts) * slot_;
+    }
     static constexpr int kAheadDesc = 24;
     int64_t issued_ = 0, consumed_ = 0;
     uint8_t* ahead_pool_ = nullptr;
@@ -301,6 +329,7 @@ private:
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
+    int64_t rows_cap_ = 0;               // ... and rows_ holds: a layer with more adds each launch's into its tokens
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
@@ -314,10 +343,22 @@ private:
     const void** iq_blobs_d_ = nullptr;
     const void** iq_blobs_h_[2] = {nullptr, nullptr};
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
+    int32_t *ord_ = nullptr, *h_ord_[2] = {nullptr, nullptr};   // add_launch_rows' pairs, launch by launch
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t cpu_hrows_done_ev_ = nullptr;
     bool cpu_hrows_pending_ = false;
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
+    // Dual-chunk layer-major second-slot buffers (prefill_ffn_dual.cpp)
+    void release_dual();
+    bool dual_ready_ = false;
+    std::vector<void*> dual_dev_, dual_pinned_;
+    void* xq_tok1_ = nullptr;
+    int32_t *map1_ = nullptr, *tok_all1_ = nullptr, *bnd_all1_ = nullptr, *ord1_ = nullptr;
+    int32_t *h_ids1_ = nullptr, *h_tok1_[2] = {nullptr, nullptr}, *h_map1_[2] = {nullptr, nullptr},
+            *h_bnd1_[2] = {nullptr, nullptr}, *h_ord1_[2] = {nullptr, nullptr};
+    cudaEvent_t ids1_ev_in_ = nullptr, ids1_ev_out_ = nullptr;
+    cudaEvent_t h_done1_[2] = {nullptr, nullptr};
+    int ids1_staged_layer_ = -1, ids1_staged_tokens_ = 0;
     basalt::prefill::mmq::Context ctx_;
     bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;
@@ -335,7 +376,7 @@ private:
     core::FileReads stq_reads_;
     // The other packs' experts that neither a card nor the RAM tier holds.
     core::FileReads blob_reads_;
-    bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
+    bool start_reads(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
     // The file's experts one layer of a short chunk routes to, read into the pinned ring in the order its launches take them.
     struct LayerFiles {
         std::vector<int> experts;
