@@ -6,7 +6,8 @@
 // expert source, a resident and a streamed KV, the ring depths, and BF16 or 8-bit hyper-connection matrices;
 // `layout_fits` also fails when the hc read that sums the MoE combine writes over the combine's inputs.  The expert
 // layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a tail: the FP4 path), mixed
-// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1), fused (Q4_K / IQ4_NL: every layer on the fused kernels) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a
+// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1), fused (Q4_K / IQ4_NL: every layer on the fused kernels), q2 (no native layout, as in the IQ and Q2_0 packs),
+// stq (every expert STQ PAIR1) and stq-mixed.  Needs a
 // CUDA device for the MMQ plan (exit 77 without).
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"

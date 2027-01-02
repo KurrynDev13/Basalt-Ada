@@ -375,7 +375,7 @@ bool check_row_invariance(cudaStream_t st) {
             for (int i = 0; i < w; ++i) h_src[i] = (i == pos) ? tok_probe : ((i * 5 + 3) % 130);
             CK(cudaMemcpy(d_src, h_src.data(), (size_t) w * sizeof(int32_t), cudaMemcpyHostToDevice));
             CK(cudaMemsetAsync(d_dm, 0, (size_t) w * N * sizeof(float), st));
-            // Also include an empty expert at slot 0 and offset row0 > 0 to exercise multi-expert packing
+            // an empty expert in front; several with rows: check_several_experts
             basalt::prefill::stq::Batch b;
             b.n = 2;
             b.ex[0] = ex;
@@ -414,13 +414,100 @@ bool check_row_invariance(cudaStream_t st) {
         if (std::memcmp(got.data(), ref.data(), (size_t) N * sizeof(float)) == 0) ++passed;
         else std::fprintf(stderr, "Multi-slice row-invariance mismatch at pos=%d\n", pos);
     }
-    std::printf("  32-bit row/batch/slice invariance (WS8/16/32/64, ne=1..193): %d / %d PASS\n", passed, checks);
+    std::printf("  32-bit row/batch/slice invariance (WS8/16/32/64, ne=1..193): %d / %d %s\n", passed, checks,
+                passed == checks ? "PASS" : "FAIL");
     cudaFree(d_blob);
     cudaFree(d_x);
     cudaFree(d_dm);
     cudaFree(d_src);
     cudaFree(d_sc);
     return passed == checks;
+}
+
+// Experts of different weights and row counts in one batch, one of them empty, with unused rows between them: each
+// expert's rows equal those of its run alone, and the unused rows are not written.
+bool check_several_experts(cudaStream_t st) {
+    namespace stq = basalt::prefill::stq;
+    const int N = 2048, FF = 512, E = 4, cap = 128;
+    const int ty = type_for(64, 16);
+    const int rows[E] = {5, 0, 40, 17}, row0[E] = {3, 8, 11, 60};
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x((size_t) cap * N);
+    for (float& v : h_x) v = nd(rng);
+    std::vector<int32_t> h_src(cap);
+    for (int i = 0; i < cap; ++i) h_src[i] = (i * 5 + 3) % cap;
+
+    uint8_t* d_blob[E] = {};
+    float *d_x = nullptr, *d_dm = nullptr;
+    int32_t* d_src = nullptr;
+    void* d_sc = nullptr;
+    stq::Batch all;
+    all.n = E;
+    for (int e = 0; e < E; ++e) {
+        std::vector<uint8_t> blob;
+        make_blob(ty, ty, ty, N, FF, blob, 300u + (uint64_t) e);
+        CK(cudaMalloc(&d_blob[e], blob.size()));
+        CK(cudaMemcpy(d_blob[e], blob.data(), blob.size(), cudaMemcpyHostToDevice));
+        all.ex[e] = stq::make_expert(ty, ty, ty, N, FF, d_blob[e]);
+        all.row0[e] = row0[e];
+        all.n_rows[e] = rows[e];
+    }
+    CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CK(cudaMalloc(&d_dm, h_x.size() * sizeof(float)));
+    CK(cudaMalloc(&d_src, (size_t) cap * sizeof(int32_t)));
+    CK(cudaMalloc(&d_sc, stq::scratch_bytes(cap, E, N, FF)));
+    CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_src, h_src.data(), (size_t) cap * sizeof(int32_t), cudaMemcpyHostToDevice));
+    stq::RunArgs args;
+    args.n_embd = N;
+    args.n_ff = FF;
+    args.cap_rows = cap;
+    args.max_group = E;
+    args.x = d_x;
+    args.src_ids = d_src;
+    args.dm = d_dm;
+    args.scratch = d_sc;
+    const auto read = [&](std::vector<float>& out) {
+        out.resize(h_x.size());
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(out.data(), d_dm, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    };
+    std::vector<float> alone, together;
+    CK(cudaMemsetAsync(d_dm, 0x42, h_x.size() * sizeof(float), st));
+    for (int e = 0; e < E; ++e) {
+        if (rows[e] == 0) continue;
+        stq::Batch one;
+        one.n = 1;
+        one.ex[0] = all.ex[e];
+        one.row0[0] = row0[e];
+        one.n_rows[0] = rows[e];
+        stq::run(one, args, st);
+    }
+    read(alone);
+    CK(cudaMemsetAsync(d_dm, 0x42, h_x.size() * sizeof(float), st));
+    stq::run(all, args, st);
+    read(together);
+    float unused = 0.0f;
+    std::memset(&unused, 0x42, sizeof unused);
+    int bad = 0;
+    for (int t = 0; t < cap; ++t) {
+        bool used = false;
+        for (int e = 0; e < E; ++e) used |= t >= row0[e] && t < row0[e] + rows[e];
+        const float* a = &alone[(size_t) t * N];
+        const float* b = &together[(size_t) t * N];
+        bool row_ok = std::memcmp(a, b, N * sizeof(float)) == 0;
+        for (int c = 0; c < N && !used; ++c) row_ok &= b[c] == unused;
+        if (used && b[0] == unused) row_ok = false;
+        bad += !row_ok;
+    }
+    std::printf("  four experts in a batch, each against its run alone: %d of %d rows differ\n", bad, cap);
+    for (uint8_t* p : d_blob) cudaFree(p);
+    cudaFree(d_x);
+    cudaFree(d_dm);
+    cudaFree(d_src);
+    cudaFree(d_sc);
+    return bad == 0;
 }
 
 }  // namespace
@@ -449,7 +536,10 @@ int main() {
                             2048, 512, 19, 7.0f, true, st);
     ok &= check_parity_case("Non-mult4 nb (640x384)", type_for(40, 16), type_for(48, 18), type_for(22, 16), 640, 384,
                             17, 0.f, true, st);
+    ok &= check_parity_case("Qwen4 W16 n=64", type_for(64, 16), type_for(64, 16), type_for(64, 16), 2048, 512, 20, 0.f,
+                            true, st);
     ok &= check_row_invariance(st);
+    ok &= check_several_experts(st);
 
     cudaStreamDestroy(st);
     return ok ? 0 : 1;
