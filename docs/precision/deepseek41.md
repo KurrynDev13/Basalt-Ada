@@ -57,7 +57,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 - **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly; for repeatable prompt routing across restarts when heterogeneous CPU+GPU prefill is active, pin placement and use `--reproducible`.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
-- **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, with FP32 sums, matching single-card prefill within FP16 GEMM rounding. W16 type ids `192..212` and `213..216` decode a 16-bit PAIR1 window and W18 type ids `217..227` an 18-bit window (rates 44..64); a mixed `16+18` pack selects the window per expert, with decode bit-exact against the CPU reference for both windows.
+- **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, with FP32 sums, where the main card sums the down product, and gate and up from 128 rows, in FP16. W16 type ids `192..212` and `213..216` decode a 16-bit PAIR1 window and W18 type ids `217..227` an 18-bit window (rates 44..64); a mixed `16+18` pack selects the window per expert, with decode bit-exact against the CPU reference for both windows.
 
 ## Prompt path
 
@@ -183,6 +183,12 @@ The Engram projection as one MMQ GEMM and the indexer scores on the tensor cores
 
 Decode sparse MQA on FP16 tensor cores (`--kv fp8` and `--kv fp16`) likewise preserves quality against the scalar FP32 kernel
 (40 chunks / 10,200 rows at `ppl_t=4` with pinned placement: PPL 3.1531 vs 3.1546, KLD 0.25867 vs 0.25980, top-1 84.42% vs 84.47%).
+
+A prompt's STQ expert products with FP16 sums stay within noise of the FP32 sums they replaced (STQ 1.75 bpw, WikiText-2, 100 chunks /
+25,500 rows against BF16, RTX 4090: PPL 3.1845 vs 3.1817, KLD 0.35410 vs 0.35458, paired by chunk -0.0005 with 95% CI -0.0022 to
++0.0011; top-1 81.37% vs 81.18%). Gate and up sum in FP16 from 128 rows of an expert, where it is faster, so, as at the 24-row limit of the
+packed path, a token's rounding depends on how many tokens its expert has in the chunk: the two sums differ by 0.1 to 0.4% of a
+product's RMS value (`ds41_prefill_ffn_parity`).
 
 Quantizing STQ CPU activations directly to `q15` (bit-exact across scalar, AVX2, AVX2-VNNI and AVX-512) and batching resident small STQ experts in prefill likewise stay within noise against the previous Q8_0 CPU path (100 chunks / 25,500 rows on STQ-1.75bpw-Q8Trunk, one RTX 5070 Ti at 300 W, `--expert-cache 520 --reproducible`, 27% CPU picks: PPL 2.8699 vs 2.8682, KLD 0.21620 vs 0.21561, paired by chunk +0.00060 with 95% CI -0.00054 to +0.00174; top-1 86.21% vs 86.22%, -0.01 points with 95% CI -0.17 to +0.15).
 

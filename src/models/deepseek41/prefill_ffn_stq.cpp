@@ -85,6 +85,17 @@ bool PrefillFfnImpl::plan_share_stq(int il, int T, const float* x, const std::ve
     return true;
 }
 
+// The products sum in FP16, which takes the card less time, and their FP16 result lands in gu_: the activation has read the first
+// one by the time the second is written. Below 128 rows the gate+up product is faster in FP32.
+bool stq_product(void* blas, int out, int rows, int in, const void* w, const void* x, void* dst, bool f16_sums) {
+    const float one = 1.0f, zero = 0.0f;
+    const uint16_t one_f16 = 0x3c00, zero_f16 = 0;
+    return cublasGemmEx((cublasHandle_t) blas, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, f16_sums ? (const void*) &one_f16 : &one, w,
+                        CUDA_R_16F, in, x, CUDA_R_16F, in, f16_sums ? (const void*) &zero_f16 : &zero, dst,
+                        f16_sums ? CUDA_R_16F : CUDA_R_32F, out, f16_sums ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
+}
+
 // STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
 // ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
 bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
@@ -384,15 +395,6 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         err = "deepseek41: cublasSetStream failed in STQ prefill";
         return false;
     }
-    // The products sum in FP16, which takes the card less time, and their FP16 result lands in gu_: the activation has read the first
-    // one by the time the second is written. Below 128 rows the gate+up product is faster in FP32.
-    const auto product = [&](int out, int rows, int in, const void* w, const void* in_f16, void* dst, bool f16) {
-        const float one = 1.0f, zero = 0.0f;
-        const uint16_t one_f16 = 0x3c00, zero_f16 = 0;
-        return cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, f16 ? (const void*) &one_f16 : &one, w, CUDA_R_16F, in, in_f16,
-                            CUDA_R_16F, in, f16 ? (const void*) &zero_f16 : &zero, dst, f16 ? CUDA_R_16F : CUDA_R_32F, out,
-                            f16 ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
-    };
     const bool down_f16 = 4 * g_.n_ff_exp >= g_.n_embd;   // its result fits gu_
     auto* const gu_f16 = (uint16_t*) gu_;
     const float limit = g_.clamp_exp[(size_t) il];
@@ -625,7 +627,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             else
                 gather_f32_to_f16(x, tok_all_ + pos + r0, x_f16, nc, n, st);
             const bool gu_half = nc >= 128;
-            if (!product(2 * ff, nc, n, dq_gu_[d], x_f16, gu_, gu_half)) {
+            if (!stq_product(blas_, 2 * ff, nc, n, dq_gu_[d], x_f16, gu_, gu_half)) {
                 err = "deepseek41: STQ prefill gate/up GEMM failed";
                 return false;
             }
@@ -634,7 +636,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             else
                 swiglu_interleaved_clamped_f16(gu_, h_f16, nc, ff, limit, st);
             float* const rows = rows_ + (size_t) (pos + r0) * (size_t) n;
-            if (!product(n, nc, ff, dq_dn_[d], h_f16, down_f16 ? gu_ : rows, down_f16)) {
+            if (!stq_product(blas_, n, nc, ff, dq_dn_[d], h_f16, down_f16 ? gu_ : rows, down_f16)) {
                 err = "deepseek41: STQ prefill down GEMM failed";
                 return false;
             }
