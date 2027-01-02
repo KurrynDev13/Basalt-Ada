@@ -814,6 +814,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
 
 bool Session::ensure_exact_logits(std::string& err) {
     if (m_.tp2()) return ensure_full_logits_tp2(err);
+    if (prompt_ && prompt_->head_in_use()) {
+        err = "output matrix unavailable, reload the model";
+        return false;
+    }
     if (head_exact_ || head_rows_ <= 0) return true;
     if (win_rows_ < head_rows_) {
         err = "the window's states are gone";

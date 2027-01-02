@@ -340,7 +340,7 @@ bool PromptPath::ping_direct_peers(std::string& err) {
     return true;
 }
 
-bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks, int left) {
+bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks, int left, bool first_text) {
     if (!ping_direct_peers(err)) return false;
     last_peer_ping_ = std::chrono::steady_clock::now();
     const bool brief = pass_chunks <= 1 && std::max(rows, left) <= kPromptChunkFromSlices;   // too short for slices
@@ -400,6 +400,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
     } ext_guard{this, tier, st, &err, false};
     const auto fallback = [&] {
+        preparing_ = false;
         ext_guard.active = false;
         free_all();
         limit_ = kSlicedChunks, cap_ = kMaxChunk;
@@ -616,6 +617,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     asked_ = 1;
     const int read = std::max(total_rows, left);
     if (sliced_) {
+        // If setup fails, the text caller closes this read even before the
+        // saved head has become active. ExtLoanGuard owns external loans.
+        preparing_ = first_text && m_.slots() == 1 && m_.mtp() && !ext_guard.active && !tier->ext_lent_bytes();
         if (!plan_slices(read, pass, err)) return false;
         planned_ = read;
         most = most_off();
@@ -657,6 +661,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The room for the slices' buffers was there but in pieces: fewer chunks, then a narrower one. The staging's clear may
     // have written over lent copies, so the loan ends first.
     const auto narrower = [&] {
+        preparing_ = false;
         free_all();
         ext_guard.active = false;   // restore_tier ends its loan
         if (pass > 1) limit_ = pass / 2;
@@ -665,8 +670,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         limit_ = kSlicedChunks, cap_ = kMaxChunk;   // (after an error too)
         return ok;
     };
-    const cudaError_t status = alloc_all(sliced_ ? pass : 1);
+    PromptHead pending;
+    const int regular = pass;
+    if (preparing_ && !prepare_pass(read, pass, pending, st, err)) return false;
+    // The head-backed pass owns its output rows too. Do not carve a second
+    // set of rows out of the expert loan before sizing lent-copy reuse.
+    const cudaError_t status = alloc_all(sliced_ && !pending.active() ? pass : 1);
     if (status != cudaSuccess) {
+        // Retry the regular plan without retaining an unused host copy.
+        pending = PromptHead{};
+        pass = regular;
         cudaGetLastError();
         if (status == cudaErrorMemoryAllocation) return sliced_ && (pass > 1 || rows_ > kMinChunk) ? narrower() : fallback();
         free_all();
@@ -675,7 +688,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     chunks_.assign(1, {w_->streams, w_->io});
     if (sliced_ && pass > 1) {
-        if (!open_pass(pass)) {
+        if (!open_pass(pass, pending)) {
+            if (pending.active()) {
+                err = "prompt pass exceeds the saved output matrix prefix";
+                return false;
+            }
             const cudaError_t e = cudaGetLastError();
             if (e == cudaErrorMemoryAllocation) return narrower();
             free_all();
@@ -835,6 +852,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     fit_ = std::min(fit_, cap_), cap_ = kMaxChunk;   // (a retry's width holds for this read)
     ext_guard.active = false;
     tier_epoch_ = tier->backing_epoch();
+    // Opening only laid out pointers. The first write is in the caller's pass.
+    if (pending.active()) {
+        saved_head_ = std::move(pending);
+        basalt::log::info("basalt mistral5", "prompt path: %d to %d chunks per pass, %llu MiB from the output matrix",
+                          regular, pass, (unsigned long long) (saved_head_.size() >> 20));
+    }
+    preparing_ = false;
     began_ = true;
     if (!sliced_) short_room_ = true;   // slices show room for their own narrow staging only, not for a routed read's
     // what a pass held for want of room, until a pass holds as many chunks again as were asked for
@@ -843,12 +867,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
-    if (!began_) {
+    if (!needs_cleanup()) {
+        if (head_in_use()) {
+            err = "output matrix unavailable after a failed restore";
+            return false;
+        }
         const bool has_def = m_.tier() && m_.tier()->has_deferred_restore();
         return core::drain_deferred_on_end(began_, defer_peer, has_def,
                                            [&] { return restore_tier(st, err, /*boundary=*/-1, /*defer_peer=*/false); });
     }
-    began_ = aged_ = false;
+    preparing_ = began_ = aged_ = false;
     tier_epoch_ = 0;
     routed_end();
     if (chosen_n_)
@@ -863,7 +891,25 @@ bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
               cudaGetErrorString(se != cudaSuccess ? se : ce);
         return false;
     }
-    return restore_tier(st, err, boundary_, defer_peer);
+    bool restored = true;
+    if (head_in_use()) {
+        auto* p = const_cast<uint8_t*>(m_.head().w);
+        const auto write = [&](const uint8_t* from, size_t n) {
+            return cudaMemcpy(p, from, n, cudaMemcpyHostToDevice) == cudaSuccess;
+        };
+        const auto read = [&](uint8_t* to, size_t offset, size_t n) {
+            return cudaMemcpy(to, p + offset, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        };
+        restored = saved_head_.restore(write, read);
+        if (restored) basalt::log::info("basalt mistral5", "prompt path: restored and verified the output matrix");
+    }
+    const bool tier_ok = restore_tier(st, err, boundary_, defer_peer);
+    if (!restored) {
+        if (!err.empty()) err += "; ";
+        err += "cannot restore the output matrix after a prompt pass";
+        return false;
+    }
+    return tier_ok;
 }
 
 uint64_t PromptPath::held_bytes() const {

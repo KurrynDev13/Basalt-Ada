@@ -4,6 +4,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/expert_plan.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -94,17 +95,52 @@ bool PromptPath::plan_slices(int64_t read, int& pass, std::string& err) {
     return false;
 }
 
+// Choose the backing before alloc_all and before counting the untouched part
+// of the expert loan. Keep the planner's regular chunk and slice widths.
+bool PromptPath::prepare_pass(int rows, int& pass, PromptHead& pending, cudaStream_t st, std::string& err) {
+    const auto& head = m_.head();
+    if (!head.w || head.paired || !saves_passes(rows, rows_, pass, limit_)) return true;
+    const TensorRef* out = m_.pack().find("output");
+    if (!out || !out->bytes) return true;
+    const auto& g = m_.geo();
+    for (int n = std::min(limit_, 1 + (rows - 1) / rows_); saves_passes(rows, rows_, pass, n); --n) {
+        // open_pass takes two bounds arrays and aligns each allocation.
+        const uint64_t bytes = sliced_pass_bytes(g, rows_, n) + 2 * (g.n_expert + 1) * sizeof(int32_t) + (2 * n + 12) * 256;
+        if (bytes > out->bytes) continue;
+        platform::HostMemory room;
+        if (!platform::host_available_memory(room) ||
+            platform::ram_usable(room, platform::ram_reserve(), false) < bytes + kMargin) return true;
+        chunks_.reserve(n);
+        if (!pending.save(bytes, [&](uint8_t* to, size_t count) {
+                return cudaStreamSynchronize(st) == cudaSuccess &&
+                       cudaMemcpy(to, head.w, count, cudaMemcpyDeviceToHost) == cudaSuccess;
+            })) {
+            err = "cannot save the output matrix before a prompt pass";
+            return false;
+        }
+        if (pending.active()) pass = n;
+        return true;
+    }
+    return true;
+}
+
 // Every chunk's latents, choices, weights and experts' rows in one run of memory each, chunk after chunk, so that a product
 // reads an expert's weights once for the whole pass's rows: a narrow chunk alone gives an expert too few rows to fill the
 // product's tiles.
-bool PromptPath::open_pass(int n) {
+bool PromptPath::open_pass(int n, PromptHead& head) {
     const Geometry& g = m_.geo();
     const size_t R = (size_t) rows_, P = R * g.n_used, LT = (size_t) g.n_latent, G = (size_t) n;
     bool ok = true;
-    const auto take = [&](size_t b) {
+    const auto take = [&](size_t b) -> void* {
+        if (head.active()) {
+            auto* p = head.take(const_cast<uint8_t*>(m_.head().w), b);
+            if (!p) ok = false;
+            return p;
+        }
         slices_bytes_ += b;
         return bufs_.take(b, ok);
     };
+    if (head.active()) pass_out_ = (float*) take(G * P * LT * sizeof(float));
     float* lat = (float*) take(G * R * LT * 4);
     float* rw = (float*) take(G * P * 4);
     int32_t* ids = (int32_t*) take(G * P * 4);
