@@ -145,6 +145,9 @@ Paired, routed against the windows before, 95% intervals: mean KLD +0.0019 (0.00
 −0.11), NLL +0.0045 (0.0032 to 0.0058), a PPL ratio of 1.0045. With the flag against without: KLD −0.0003 (−0.0007 to
 +0.0001), top-1 −0.03 points (−0.27 to +0.21).
 
+Long reads take slices without the flag where they save a third of the passes; only the chunks' width moves the rounding. Scored against the build that staged whole layers, not against full precision (no reference of this length): 12 prompts of 19,808 tokens, 2,304 scored tokens after them, `--diag-tier-frozen`, chunks of 1,024 rows against slices at 11,776 to 12,800 rows:
+PPL ratio 1.0020 (95% CI by text 0.9987 to 1.0050), mean KL 0.0043, the same top token in 98.6% of positions; the top token is the text's own in 84.77% -> 84.51% of positions (−0.26 points, −0.52 to 0.00, lower with slices). Whole layers at 4,096 rows against 1,024 move it as far: 1.0009 (0.9975 to 1.0048), 0.0043, 98.2%, −0.13 (−0.43 to +0.22).
+
 ## Tensor mode
 
 `--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each layer between two cards and sums the halves:

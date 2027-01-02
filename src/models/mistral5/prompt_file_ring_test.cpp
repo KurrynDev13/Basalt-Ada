@@ -303,7 +303,7 @@ void test_failures(const std::string& path, int fd) {
     CHECK(take(ring, card, 0, err));
     CHECK(take(ring, card, 1, err));
     CHECK(!take(ring, card, 2, err));
-    CHECK(err.find("layer 2") != std::string::npos);
+    CHECK(err.find("unit 2") != std::string::npos);
     card.finish();
     whole_pass(ring, card, good);
 

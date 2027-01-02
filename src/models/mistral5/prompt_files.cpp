@@ -16,13 +16,13 @@
 
 namespace basalt::models::mistral5 {
 
-// A bank's copies to one half of the staging, on the copy stream with the others of the layer, and the bank's event behind them.
+// A bank's copies to one half of the staging, on the copy stream with the others of the unit, and the bank's event behind them.
 struct PromptPath::FileCopies final : PromptFileRing::Copies {
     PromptPath& path;
     uint8_t* half;
 
-    FileCopies(PromptPath& p, int layer)
-        : path(p), half(p.staging_ + (size_t) (layer % p.banks_) * (size_t) p.stage_n_ * p.m_.stage_slot()) {}
+    FileCopies(PromptPath& p, int unit)
+        : path(p), half(p.staging_ + (size_t) (unit % p.banks_) * (size_t) p.stage_n_ * p.m_.stage_slot()) {}
 
     bool over(int bank) override {
         if (cudaEventQuery(path.file_done_[(size_t) bank]) == cudaSuccess) return true;
@@ -145,26 +145,30 @@ void PromptPath::close_files() {
     chosen_pin_ = nullptr;
 }
 
-// The reads of layer `l` on their way, as far as banks are free. A pass begins with layer 0; a copy that begin() staged from a displaced one
+// The reads of stage_units_[u] on their way, as far as banks are free. A pass begins with unit 0; a copy that begin() staged from a displaced one
 // serves the first pass, so that one does not read it.
-void PromptPath::read_files(int l) {
-    if (l == 0) {
+void PromptPath::read_files(int u) {
+    if (u == 0) {
         file_ring_.begin_pass();
-        for (size_t i = 0; i < ram_.size(); ++i)
-            for (const Staged& x : ram_[i])
+        for (size_t i = 0; i < stage_units_.size(); ++i) {
+            const Unit& unit = stage_units_[i];
+            for (int k = unit.k0; k < unit.k1; ++k) {
+                const Staged& x = ram_[(size_t) unit.l][(size_t) k];
                 if (x.file && !x.ready) file_ring_.add((int) i, {x.at, x.bytes, x.k});
+            }
+        }
     }
-    FileCopies copies(*this, l);
+    FileCopies copies(*this, u);
     file_ring_.read_ahead(copies);
 }
 
-bool PromptPath::copy_files(int l, cudaStream_t st, std::string& err) {
-    // The host may wait for reads now. The driver can hold queued work until a query: submit the layer before's kernels and the RAM tier's copies.
+bool PromptPath::copy_files(int u, cudaStream_t st, std::string& err) {
+    // The host may wait for reads now. The driver can hold queued work until a query: submit the unit before's kernels and the RAM tier's copies.
     (void) cudaStreamQuery(st);
     (void) cudaStreamQuery(copy_);
     (void) cudaGetLastError();
-    FileCopies copies(*this, l);
-    if (file_ring_.take(l, copies, err)) return true;
+    FileCopies copies(*this, u);
+    if (file_ring_.take(u, copies, err)) return true;
     err = "mistral5 prompt: " + err;
     return false;
 }

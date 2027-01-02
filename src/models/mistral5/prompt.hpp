@@ -245,7 +245,13 @@ private:
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     bool issue(int u, int rows, cudaStream_t st, std::string& err);   // stage_units_[u]'s copies into its bank
     void release_unit(int u, int rows, cudaStream_t st);
+    struct SlicePlan {
+        int slice, w, n, passes;       // the slice's experts, the chunks' rows, the chunks of a pass, the read's passes
+        uint64_t need, staging, run;   // its bytes, and the two large blocks among them
+    };
     bool can_slice() const;
+    std::vector<SlicePlan> slice_plans(int64_t read, int rows, int slice) const;   // the best first
+    bool slices_shorten(int64_t read, int rows, int64_t pass_rows, uint64_t avail) const;   // passes of pass_rows rows, in `avail`
     bool plan_slices(int64_t read, int& pass, std::string& err);   // rows_, slice_ and the pass's chunks for a sliced read
     bool open_pass(int n);                                         // the other buffers of a sliced pass of n chunks
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
@@ -281,11 +287,13 @@ private:
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;       // the experts a bank holds
     int routed_stage_ = kRoutedStage;   // the experts a routed read's staging half holds in this read
-    // With --prompt-tight-staging and no room for two layers' staging, a layer is staged and multiplied in slices of at most
+    // Where two layers' staging leaves a pass few rows (slices_shorten) or, with --prompt-tight-staging, does not fit at all, a
+    // layer is staged and multiplied in slices of at most
     // slice_ experts off the card, one bank a slice. A layer's experts are then never all on the card, so the chunks of a pass
     // cannot run them in turn: every chunk chooses its experts first, then each slice serves all their rows (experts_pass).
     static constexpr int kSlice = 64, kMinSlice = 16;
     static constexpr int kSlicedChunks = 48;   // the chunks of a sliced pass at most: they are narrow
+    int slice_floor_ = kMinChunk;              // the narrowest chunk a sliced pass takes
     int slice_ = kSlice;                       // halved where that saves a pass over the read, or for want of room
     int planned_ = 0;                          // the rows the open sliced plan counted its passes over
     int limit_ = kSlicedChunks;                // fewer chunks after a sliced pass's buffers did not allocate
@@ -339,8 +347,8 @@ private:
     void open_chosen();
     uint64_t file_pins_left() const;
     void close_files();
-    void read_files(int l);
-    bool copy_files(int l, cudaStream_t st, std::string& err);
+    void read_files(int u);
+    bool copy_files(int u, cudaStream_t st, std::string& err);
     PromptFileRing file_ring_;
     void* file_pin_ = nullptr;                       // the ring's page-locked banks
     std::vector<cudaEvent_t> file_done_;             // [bank] its copies to the staging landed
