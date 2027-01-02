@@ -149,14 +149,9 @@ template <> struct Fmt32<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-
     static constexpr int bytes = 74;
     static constexpr float K = 0.125f;
     BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
-        uint16_t v[8];
-        std::memcpy(v, b + 2 + 16 * j, 16);
-        const int o = 4 * half;
-        g = _mm256_set_epi64x((long long) iq2xs_grid[v[o + 3] & 511], (long long) iq2xs_grid[v[o + 2] & 511],
-                              (long long) iq2xs_grid[v[o + 1] & 511], (long long) iq2xs_grid[v[o] & 511]);
-        uint32_t s = 0;
-        for (int l = 0; l < 4; ++l) s |= (uint32_t) ksigns_iq2xs[v[o + l] >> 9] << (8 * l);
-        sgn = sgn_vec(s);
+        const uint64_t v = u64(b + 2 + 16 * j + 8 * half);
+        g = load4(iq2xs_grid, v & 511, (v >> 16) & 511, (v >> 32) & 511, (v >> 48) & 511);
+        sgn = load4(even_signs.v, (v >> 9) & 127, (v >> 25) & 127, (v >> 41) & 127, v >> 57);
         const uint8_t sb = b[66 + 2 * j + half];
         sc = sc16(2 * (sb & 15) + 1, 2 * (sb >> 4) + 1);
     }
@@ -604,10 +599,7 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
             _mm256_store_si256((__m256i*) gi, _mm256_and_si256(q2, m511));
             for (int h = 0; h < 4; ++h) {   // the four 32-value halves of this group
                 const int H = 4 * jj + h;   // global half index -> scales byte pair
-                const __m256i g = _mm256_set_epi64x((long long) iq2xs_grid[gi[4 * h + 3]],
-                                                   (long long) iq2xs_grid[gi[4 * h + 2]],
-                                                   (long long) iq2xs_grid[gi[4 * h + 1]],
-                                                   (long long) iq2xs_grid[gi[4 * h]]);
+                const __m256i g = load4(iq2xs_grid, gi[4 * h], gi[4 * h + 1], gi[4 * h + 2], gi[4 * h + 3]);
                 const __m256i sb = _mm256_shuffle_epi8(h < 2 ? s01 : s23, (h & 1) ? shod : shev);
                 const __m256i sgn = _mm256_or_si256(
                     _mm256_cmpeq_epi8(_mm256_and_si256(sb, bsel), bsel), one8);

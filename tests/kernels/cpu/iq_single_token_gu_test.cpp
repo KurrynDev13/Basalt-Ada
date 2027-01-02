@@ -12,11 +12,11 @@
 #include <vector>
 
 // The dispatch under test is native_expert.cpp itself, compiled into this file with two of its calls counted: ggml's
-// scalar dot and the IQ1 row kernel.  The counts say which path a layer takes, on any machine under any load.
+// scalar dot and the row kernels.  The counts say which path a layer takes, on any machine under any load.
 namespace {
 
 int64_t g_dots = 0;       // scalar dot calls
-int64_t g_iq1_rows = 0;   // rows through iq1_256_rows, one per token
+int64_t g_kernel_rows = 0;   // rows through iq1_256_rows and iq_exact_256_rows, one per token
 ggml_vec_dot_t g_dot = nullptr;
 
 void counted_dot(int n, float* s, size_t bs, const void* x, size_t bx, const void* y, size_t by, int nrc) {
@@ -35,17 +35,25 @@ const ggml_type_traits_cpu* counted_traits(ggml_type type) {
 
 void counted_iq1_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                           float* const* out, int r0, int r1) {
-    g_iq1_rows += (int64_t) nt * (r1 - r0);
+    g_kernel_rows += (int64_t) nt * (r1 - r0);
     basalt::kernels::cpu::iq1_256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
+}
+
+void counted_iq_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                               float* const* out, int r0, int r1) {
+    g_kernel_rows += (int64_t) nt * (r1 - r0);
+    basalt::kernels::cpu::iq_exact_256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
 }
 
 }  // namespace
 
 #define ggml_get_type_traits_cpu counted_traits
 #define iq1_256_rows counted_iq1_256_rows
+#define iq_exact_256_rows counted_iq_exact_256_rows
 #include "kernels/cpu/native_expert.cpp"
 #undef ggml_get_type_traits_cpu
 #undef iq1_256_rows
+#undef iq_exact_256_rows
 
 namespace {
 
@@ -60,7 +68,7 @@ constexpr int kMaxTokens = 8;
 struct GuCase {
     int type;
     const char* name;
-    bool fast;   // one token takes the IQ1 row kernel; false: ggml's scalar dot, nothing else
+    bool fast;   // one token takes a row kernel; false: ggml's scalar dot, nothing else
 };
 
 // The fast path's least speed-up over the scalar dots.  The kernel is well above it, so only a real slowdown gets here.
@@ -248,12 +256,12 @@ int run_gu_case(const GuCase& c, bool check_speed) {
     float* native_op[1] = {native.data()};
 
     // Every gate and up row goes through exactly one path.
-    g_dots = g_iq1_rows = 0;
+    g_dots = g_kernel_rows = 0;
     native_gu_rows(f, blob.data(), one_act, 1, native_op, 0, kCols);
-    const int64_t want_dots = c.fast ? 0 : 2 * kCols, want_iq1 = c.fast ? 2 * kCols : 0;
-    std::printf("%s gu one token: %lld scalar dots (want %lld), %lld IQ1 kernel rows (want %lld)\n", c.name,
-                (long long) g_dots, (long long) want_dots, (long long) g_iq1_rows, (long long) want_iq1);
-    if (g_dots != want_dots || g_iq1_rows != want_iq1) {
+    const int64_t want_dots = c.fast ? 0 : 2 * kCols, want_rows = c.fast ? 2 * kCols : 0;
+    std::printf("%s gu one token: %lld scalar dots (want %lld), %lld kernel rows (want %lld)\n", c.name,
+                (long long) g_dots, (long long) want_dots, (long long) g_kernel_rows, (long long) want_rows);
+    if (g_dots != want_dots || g_kernel_rows != want_rows) {
         std::printf("FAIL %s single-token gu dispatch took the wrong path\n", c.name);
         return 1;
     }
@@ -286,19 +294,20 @@ int run_gu_case(const GuCase& c, bool check_speed) {
 
 int main(int argc, char** argv) {
     const bool parity_only = argc > 1 && std::string(argv[1]) == "--parity-only";
-    if (!cpu_avx2_ok() || cpu_avx512_ok() || cpu_avxvnni_ok() || !cpu_bmi2_fast_ok()) {
-        std::printf("SKIP: this test is for AVX2 without AVX-512/VNNI and with fast BMI2\n");
+    if (!cpu_avx2_ok() || cpu_avx512_ok() || cpu_avxvnni_ok()) {
+        std::printf("SKIP: this test is for AVX2 without AVX-512/VNNI\n");
         return 77;
     }
+    const bool alone = !cpu_bmi2_fast_ok();   // the 2-bit and IQ1_M rows take the kernels only without a fast BMI2
     const GuCase gu_cases[] = {
         {19, "IQ1_S_gu", true},
-        {16, "IQ2_XXS_gu_scalar_guard", false},
+        {16, "IQ2_XXS_gu", alone},
         {17, "IQ2_XS_gu_scalar_guard", false},
-        {22, "IQ2_S_gu_scalar_guard", false},
+        {22, "IQ2_S_gu", alone},
         {18, "IQ3_XXS_gu_scalar_guard", false},
         {21, "IQ3_S_gu_scalar_guard", false},
         {23, "IQ4_XS_gu_scalar_guard", false},
-        {29, "IQ1_M_gu_scalar_guard", false},
+        {29, "IQ1_M_gu", alone},
     };
     int failures = 0;
     for (const GuCase& c : gu_cases) failures += run_gu_case(c, !parity_only);
