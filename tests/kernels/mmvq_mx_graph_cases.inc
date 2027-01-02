@@ -66,8 +66,9 @@ void mmq_case(int rows, int cols, int T, bool bench) {
             const double v = y[(size_t) t * rows + r];
             worst = std::max(worst, std::isfinite(v) ? std::fabs(v - sum) / std::max(mag, 1e-30) : 1e9);
         }
-    // fp32 accumulation once per 128-value K step of the GEMM: cols / 128 roundings of at most 2^-24 of the running sum
-    const double tol = (cols / 128 + 1) * std::ldexp(1.0, -23);
+    // fp32 accumulation once per 128-value K step of the GEMM: cols / 128 roundings of at most 2^-24 of the running sum.
+    // Below sm_90 each 32 values sum in fp16 first.
+    const double tol = BASALT_CUDA_CC < 90 ? 5e-4 : (cols / 128 + 1) * std::ldexp(1.0, -23);
     std::snprintf(what, sizeof what, "mmq MXFP8 [%d x %d] x %d rows vs exact sums over its planes (worst %.2e, bound %.1e)",
                   rows, cols, T, worst, tol);
     check(worst < tol, what);

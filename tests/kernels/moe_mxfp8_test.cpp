@@ -759,7 +759,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 #else
-    std::printf("moe_mxfp8 parity (sm_89 FP22): max_h_mag=%.3e, max_down_mag=%.3e, non_finite=%d\n",
+    std::printf("moe_mxfp8 parity (sm_89, FP16 block sums): max_h_mag=%.3e, max_down_mag=%.3e, non_finite=%d\n",
                 max_h_mag, max_d_mag, non_finite);
     if (non_finite > 0 || !std::isfinite(max_h_mag) || !std::isfinite(max_d_mag) || max_h_mag > 2e-3 || max_d_mag > 2e-3) {
         std::printf("FAIL parity!\n");
@@ -864,7 +864,7 @@ int main(int argc, char** argv) {
         mx::plan_blocks_w4(db, 1, dblk4, nullptr);
         mx::plan_blocks(db, 1, dblk8, nullptr);
 
-        auto run_zb = [&](const std::vector<uint8_t>& hw, bool w4, bool cm, bool sec) {
+        auto run_zb = [&](const std::vector<uint8_t>& hw, bool w4, bool cm, bool sec, float want = 0.0f) {
             uint8_t* dw;
             ck(cudaMalloc(&dw, hw.size()), "zb dw");
             ck(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "zb dw cp");
@@ -882,7 +882,7 @@ int main(int argc, char** argv) {
             float max_abs = 0.0f;
             for (float v : hy) {
                 if (!std::isfinite(v)) return INFINITY;
-                max_abs = std::max(max_abs, std::abs(v));
+                max_abs = std::max(max_abs, std::abs(v - want));
             }
             return max_abs;
         };
@@ -902,12 +902,24 @@ int main(int argc, char** argv) {
         const float e_cm = run_zb(w4_cm, true, true, false);
         const float e_sec = run_zb(w4_sec, true, false, true);
         const float e_mx8 = run_zb(w8, false, false, false);
+        // The largest weight scales with small activations: the product is finite and, with powers of two, exact.
+        std::fill(hx.begin(), hx.end(), std::ldexp(1.0f, -20));
+        ck(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "large-scale dx cp");
+        mx::quantize_tokens(dx, rows, C, C, da, nullptr);
+        bool large_ok = true;
+        for (const int e : {246, 247, 254}) {
+            std::fill(w8.begin(), w8.end(), (uint8_t) 0x38);   // 1.0
+            for (size_t i = 0; i < (size_t) R * (C / 128); ++i)
+                std::memset(reinterpret_cast<block_mxfp8*>(w8.data())[i].d, e, 4);
+            large_ok &= run_zb(w8, false, false, false, std::ldexp((float) C, e - 127 - 20)) == 0.0f;
+        }
         for (void* q : {(void*) dx, da, (void*) dout, (void*) db, (void*) dblk4, (void*) dblk8}) cudaFree(q);
         std::printf("moe_mxfp8 UE8M0 0xFF zero-block: w4=%.3e cm=%.3e sectors=%.3e mxfp8=%.3e\n", e_rm, e_cm, e_sec, e_mx8);
         if (e_rm != 0.0f || e_cm != 0.0f || e_sec != 0.0f || e_mx8 != 0.0f) {
             std::printf("FAIL UE8M0 0xFF zero-block!\n");
             return 1;
         }
+        if (!large_ok) { std::printf("FAIL MXFP8 weights of the largest scales!\n"); return 1; }
     }
     mxfp4_bench();
     colmajor_bench();

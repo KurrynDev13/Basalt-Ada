@@ -120,6 +120,14 @@ __device__ __forceinline__ void mma_f16_acc(uint32_t (&d)[2], const uint32_t (&a
 #endif
 }
 
+/// Four E4M3 codes as two FP16 pairs of 2^-8 their values, exactly: the code's seven low bits are an FP16's top exponent
+/// and mantissa bits, whose bias is 8 more. (E4M3's NaN becomes 480 / 256; the converter never writes one.)
+__device__ __forceinline__ void e4m3x4_half2_256th(uint32_t x, uint32_t& lo, uint32_t& hi) {
+    const uint32_t p = __byte_perm(x, 0u, 0x1404), q = __byte_perm(x, 0u, 0x3424);   // a code in each high byte
+    lo = (p & 0x80008000u) | ((p & 0x7F007F00u) >> 1);
+    hi = (q & 0x80008000u) | ((q & 0x7F007F00u) >> 1);
+}
+
 /// Scale byte KS of `w` (UE8M0, 2^(u - 127)) as a float: its bits moved into the exponent, without a branch. 0 is
 /// 2^-127, the NaN byte 0xFF is 0.
 template <int KS>
@@ -480,6 +488,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     }
 
     static_assert(NS == 2);
+    // Below sm_90 MXFP8 weights too sum each 32 inputs in FP16.
+    constexpr bool F16Sums = W4 || BASALT_CUDA_CC < 90;
     float acc[MT][4][4] = {};
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
@@ -648,8 +658,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 for (int mt = 0; mt < MT; ++mt)
                     ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
                           smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
-                // MXFP4 weights: each 32 inputs sum in FP16 with the weights halved, so that no sum overflows (at most
-                // 32 x 448 x 3 = 43,008). The activation scale takes the factor of 2: block_scale's is at most 2^120.
+                // Each 32 inputs sum in FP16 with the weights scaled down, so that no sum overflows: MXFP4's halved (at
+                // most 32 x 448 x 3 = 43,008), MXFP8's by 2^-8 (at most 32 x 448 x 448 / 256 = 25,088). The activation
+                // scale takes the factor of 2 (block_scale's is at most 2^120), the finished sum the 2^8. An MXFP8 sum of at most
+                // 2^-17, two of the smallest products, rounds to zero by this.
                 constexpr float kUnhalve = W4 ? 2.0f : 1.0f;
                 float fa0[MT], fa1[MT];
                 [[maybe_unused]] uint32_t ah[MT][2][4];
@@ -657,7 +669,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 for (int mt = 0; mt < MT; ++mt) {
                     fa0[mt] = kUnhalve * ue8m0_at<KS>(sfa_lo[mt]);
                     fa1[mt] = kUnhalve * ue8m0_at<KS>(sfa_hi[mt]);
-                    if constexpr (W4) {
+                    if constexpr (F16Sums) {
 #pragma unroll
                         for (int k = 0; k < 2; ++k) {
                             const uint32_t lo = af[mt][2 * k], hi = af[mt][2 * k + 1];
@@ -699,11 +711,14 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     if constexpr (W4) {
                         e2m1x4_half2(b0, bh[0][0], bh[0][1]);
                         e2m1x4_half2(b1, bh[1][0], bh[1][1]);
+                    } else if constexpr (F16Sums) {
+                        e4m3x4_half2_256th(b0, bh[0][0], bh[0][1]);
+                        e4m3x4_half2_256th(b1, bh[1][0], bh[1][1]);
                     }
 #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) {
                         float d[4] = {};
-                        if constexpr (W4) {
+                        if constexpr (F16Sums) {
                             uint32_t h[2] = {};
                             mma_f16_acc(h, ah[mt][0], bh[0][0], bh[0][1]);
                             mma_f16_acc(h, ah[mt][1], bh[1][0], bh[1][1]);
@@ -711,14 +726,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                             const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
                             d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
                         } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                            // Ada's FP8 MMA truncates low product bits even with FP32 output.
-                            // Widen exactly, then apply the same per-block scales.
-#if __CUDA_ARCH__ < 900
-                            kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
-#else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+                            // Below sm_90 the codes are widened exactly and take the FP16 sums above: the native FP8
+                            // MMA drops low product bits there even with an FP32 output.
                             kernels::mma_e4m3(d, af[mt], b0, b1);
-#endif
 #endif
                         }
                         acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);
@@ -740,6 +751,13 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     }
 
     if (!live) return;
+    if constexpr (F16Sums && !W4)   // the weights entered as 2^-8 of their values
+#pragma unroll
+        for (auto& tile : acc)
+#pragma unroll
+            for (auto& row : tile)
+#pragma unroll
+                for (float& v : row) v *= 256.0f;
 
     const int base_m = warp_m * Tile + group;
     if constexpr (SWIGLU) {

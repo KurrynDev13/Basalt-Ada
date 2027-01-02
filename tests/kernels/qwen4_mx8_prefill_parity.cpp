@@ -295,7 +295,7 @@ int main(int argc, char** argv) {
     int dm_touched = 0;
     uint32_t sentinel;
     std::memset(&sentinel, 0x7F, 4);
-    // Ada sm_89's m16n8k32.e4m3 accumulates internally at ~13-bit mantissa (vs Blackwell's full 23-bit FP32).
+    // On sm_89 each 32 inputs sum in FP16 first.
     const double ulp_adds = BASALT_CUDA_CC >= 100
         ? (32.0 + F / 32.0) * std::ldexp(1.0, -23)
         : 2e-3;
@@ -317,7 +317,7 @@ int main(int argc, char** argv) {
         dm_touched += u != sentinel;
     }
     const bool d_ok = derr <= 1.0 && dm_touched == 0;
-    std::printf("  down (FP32 Dm) vs double: max error %.3f of the FP32 sum bound, rows outside the flush written %d  %s\n",
+    std::printf("  down (FP32 Dm) vs double: max error %.3f of the sum bound, rows outside the flush written %d  %s\n",
                 derr, dm_touched,
                 d_ok ? "ok" : "FAIL");
     fails += !d_ok;
