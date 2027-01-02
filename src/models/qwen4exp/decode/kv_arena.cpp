@@ -303,6 +303,13 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
         err = "the KV arena's backing is uncertain";
         return false;
     }
+    // A LastKV ring arena is all-or-nothing: its page table can map any logical page below the wrapped span, so a
+    // partial trim leaves physical pages that later positions still resolve into. Keep every mapped page until the
+    // arena is released whole (cells <= 0); growth still maps forward as the sequence grows.
+    if (ring_ && cells > 0) {
+        recount();
+        return true;
+    }
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
         // the cut: the start of the first mapping at or above `want`
@@ -329,6 +336,7 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
 }
 
 uint64_t KvArena::unmap_bytes(int64_t cells) const {
+    if (ring_ && cells > 0) return 0;   // unmap keeps a ring arena whole until cells <= 0
     uint64_t b = 0;
     for (const Array& a : arrays_) {
         const uint64_t want = need(a, cells);
@@ -340,6 +348,7 @@ uint64_t KvArena::unmap_bytes(int64_t cells) const {
 
 uint64_t KvArena::reclaimable_bytes(int64_t cells) const {
     if (flat_) return 0;
+    if (ring_ && cells > 0) return 0;   // a ring arena releases nothing above 0
     uint64_t b = 0;
     for (const Array& a : arrays_) {
         const uint64_t want = need(a, cells);

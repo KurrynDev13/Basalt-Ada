@@ -939,6 +939,17 @@ bool Engine::kv_release_side(const KvSide& sd, basalt::core::SessionState& s, in
     // a slot past the first gives everything back, its state too, when its conversation leaves; a pool slot keeps what it
     // holds, the solo session at least its base
     cells = to_zero ? 0 : std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
+    // The slot's live span (0: none or released) is what a caller's trim figure must never undercut: preserve at least
+    // its cells whatever positions basis the caller used (partials, release, parked slots clear it on full release).
+    int live_b = -1;
+    const size_t nb = bslot_ss.empty() ? 1 : bslot_ss[0].size();
+    for (size_t b = 0; b < nb; ++b)
+        if (&stage_state((size_t) sd.idx, (int) b) == &s) { live_b = (int) b; break; }
+    const int64_t live = slot_live(live_b);
+    if (!to_zero && live > 0) {
+        const int64_t keep = cells_needed(s, live);
+        if (cells < keep) cells = keep;
+    }
     // A failed grow can leave pages mapped in one arena while another still reports zero cells.
     const uint64_t release_b = basalt::core::session_kv_unmap_bytes(s, cells);
     if (release_b == 0 && (!regrow || basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
@@ -954,10 +965,10 @@ bool Engine::kv_release_side(const KvSide& sd, basalt::core::SessionState& s, in
     ++kv_moves;
     // a pool slot's turn often gives back nothing a page holds: said only when something moved
     if (had != basalt::core::session_kv_cells(s) || before != xc.slots())
-    basalt::log::info("basalt serve", "elastic KV: %lld -> %lld cells backed, the expert cache %lld -> %lld "
-                         "slots, in %.1f ms", (long long) had, (long long) basalt::core::session_kv_cells(s),
-                 (long long) before, (long long) xc.slots(),
-                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    basalt::log::info("basalt serve", "elastic KV: %lld -> %lld cells backed (live %lld positions), the expert cache %lld -> %lld "
+                         "slots, in %.1f ms", (long long) had, (long long) basalt::core::session_kv_cells(s), (long long) live,
+                         (long long) before, (long long) xc.slots(),
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     kv_ceiling_note();
     return true;
 }

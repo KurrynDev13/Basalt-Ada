@@ -770,6 +770,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     clear_drawn();
     std::string err;
     if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};
+    // A beside read runs on its worker thread: its slot's open commit is settled on the serving thread in the setup job
+    // (zero_slot / privatize_slot), not here, since the window chains belong to the serving thread.
     if (r.beside) return prefill_beside(r);
     if (std::string why; r.between && !beside_ok(why)) e_.note_beside(why);
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
@@ -798,6 +800,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 }
 
 void Session::end_prompt() {
+    e_.note_slot_live(b_, 0);   // the prompt read is over; the slot's next window or backing call states its span again
     read_from_ = INT64_MAX;
     read_pictures_ = false;
     prior_rounds_ = e_.ba_rounds;

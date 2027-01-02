@@ -191,29 +191,37 @@ prompt_kernel(PromptArgs a) {
         const int off = id - pg * ps;
         const bool own_zone = ((int64_t) id >= own_start) || ((int64_t) id < a.sink_tokens) ||
                               (a.donor_after_consumer && (int64_t) id >= a.batch_start_pos);
-        float prod, v0 = 0.f, v1 = 0.f;
+        // An invalid page (a streamed table's sentinel) scores -inf with zero value: every thread still reaches
+        // block_sum's barriers, with prod 0, and the softmax update keeps the state unchanged.
+        float prod = 0.f, v0 = 0.f, v1 = 0.f;
+        bool valid = false;
         if (own_zone) {
             const long long page = (long long) a.own.page_table[pg];
-            if (page < 0) continue;
-            const long long row = (page * kKvHeads + kvh) * ps + off;
-            prod = q_d * h2f(a.own.k_pool[(size_t) row * kDim + tid]);
-            v0 = h2f(a.own.v_pool[(size_t) row * kDim + tid]);
+            valid = page >= 0;
+            if (valid) {
+                const long long row = (page * kKvHeads + kvh) * ps + off;
+                prod = q_d * h2f(a.own.k_pool[(size_t) row * kDim + tid]);
+                v0 = h2f(a.own.v_pool[(size_t) row * kDim + tid]);
+            }
         } else {
             const long long page = (long long) a.donor.page_table[pg];
-            if (page < 0) continue;
-            const long long row0 = (page * kKvHeads + 0) * ps + off;
-            const long long row1 = (page * kKvHeads + 1) * ps + off;
-            prod = q0_d * h2f(a.donor.k_pool[(size_t) row0 * kDim + tid]) +
-                   q1_d * h2f(a.donor.k_pool[(size_t) row1 * kDim + tid]);
-            v0 = h2f(a.donor.v_pool[(size_t) row0 * kDim + tid]);
-            v1 = h2f(a.donor.v_pool[(size_t) row1 * kDim + tid]);
+            valid = page >= 0;
+            if (valid) {
+                const long long row0 = (page * kKvHeads + 0) * ps + off;
+                const long long row1 = (page * kKvHeads + 1) * ps + off;
+                prod = q0_d * h2f(a.donor.k_pool[(size_t) row0 * kDim + tid]) +
+                       q1_d * h2f(a.donor.k_pool[(size_t) row1 * kDim + tid]);
+                v0 = h2f(a.donor.v_pool[(size_t) row0 * kDim + tid]);
+                v1 = h2f(a.donor.v_pool[(size_t) row1 * kDim + tid]);
+            }
         }
-        const float score = block_sum(prod, s_red) * scale;
+        const float raw = block_sum(prod, s_red) * scale;
+        const float score = valid ? raw : -INFINITY;
         if (tid == 0) {
             const float m_old = s_m;
             const float m_new = fmaxf(m_old, score);
             const float alpha = (m_old == -INFINITY) ? 0.f : expf(m_old - m_new);
-            const float p = expf(score - m_new);
+            const float p = (score == -INFINITY) ? 0.f : expf(score - m_new);
             s_alpha = alpha;
             s_p = p;
             s_m = m_new;
