@@ -433,6 +433,7 @@ bool PrefillFfnImpl::start_ahead() {
     if (pf_base_.back() > 0 && ring_pieces_ < kStageExperts) return false;   // a launch's pieces must fit at once
     if (!ahead_buffers()) return false;
     cudaStreamSynchronize(copy_);
+    for (int i = 0; i < 2; ++i) cudaStreamWaitEvent(copy_, stage_[i].done, 0);   // the last products that read these slots
     for (const auto& o : pf_out_) pf_events_.push_back(o.first);
     pf_out_.clear();
     pf_ready_ = 0;
@@ -494,7 +495,7 @@ bool PrefillFfnImpl::ahead_buffers() {
     if (ahead_ready_) return true;
     const size_t E = (size_t) cap_ * g_.n_used;
     if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
-    if (!ahead_pool_ && !dev(ahead_pool_, slot_ * kAheadBlobs + (has_iq_ ? 16 : 0))) return false;
+    if (!ahead_pool_ && !dev(ahead_pool_, slot_ * kPoolBlobs + (has_iq_ ? 16 : 0))) return false;
     for (Stage& b : dstage_) {
         if ((!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
             (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
@@ -513,9 +514,8 @@ int PrefillFfnImpl::group_copy_blobs(int64_t seq) const {
     const int l = (int) (seq / G), g = (int) (seq % G);
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
     if (!iq_layer(el) && !direct_weights(el, g_)) {
-        const int off = (int) (ahead_blob_issued_ % kAheadBlobs);
-        const int pad = (off + kStageExperts > kAheadBlobs) ? (kAheadBlobs - off) : 0;
-        return pad + kStageExperts;
+        const int over = (int) (ahead_blob_issued_ % kStageExperts);   // the group's blobs lie in one run of slots
+        return (over ? kStageExperts - over : 0) + kStageExperts;
     }
     int need = 0;
     for (int q = 0; q < kStageExperts; ++q) {
@@ -538,6 +538,45 @@ bool PrefillFfnImpl::can_issue_next(int max_layer) const {
     return in_use + need <= kAheadBlobs;
 }
 
+// The last ring piece of group `seq`; -1 when none of its experts comes from the file.
+int64_t PrefillFfnImpl::last_piece(int64_t seq) const {
+    if (!pf_on_) return -1;
+    const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
+    const size_t l = (size_t) (seq / G);
+    const int e0 = (int) (seq % G) * kStageExperts;
+    for (int e = std::min(g_.n_expert, e0 + kStageExperts) - 1; e >= e0; --e)
+        if (const int32_t i = pf_idx_[l][(size_t) e]; i >= 0) return pf_base_[l] + i;
+    return -1;
+}
+
+// Issues the groups that fit the pool, up to the first whose experts are still being read.
+bool PrefillFfnImpl::issue_read(int max_layer, std::string& err) {
+    release_done(false);
+    while (can_issue_next(max_layer)) {
+        if (const int64_t last = last_piece(issued_); last >= 0) {
+            std::lock_guard<std::mutex> lk(pf_mu_);
+            if (pf_ready_ <= last && !pf_failed_) return true;
+        }
+        if (!issue_next(err)) return false;
+    }
+    return true;
+}
+
+// Waits for `ev` on the host and issues the groups of experts the file's reader finishes meanwhile.
+bool PrefillFfnImpl::issue_until(cudaEvent_t ev, std::string& err) {
+    for (;;) {
+        const cudaError_t rc = cudaEventQuery(ev);
+        if (rc != cudaErrorNotReady) return stage_ok(rc, err);
+        if (!issue_read(-1, err)) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
+// A chunk without read-ahead stages into slots this one used: its copies wait for the products on `st`.
+void PrefillFfnImpl::share_stages(cudaStream_t st) {
+    for (int i = 0; i < 2; ++i) cudaEventRecord(stage_[i].done, st);
+}
+
 // Starts the copies of the next group of experts (in layer order) into the shared ahead pool; VRAM and peer experts
 // consume zero pool slots in zero-copy mode so the copy stream stays busy across attention without extra VRAM.
 bool PrefillFfnImpl::issue_next(std::string& err) {
@@ -549,10 +588,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
     const bool use_iq = iq_layer(el);
     const bool zero_copy = use_iq || direct_weights(el, g_);
-    int64_t last = -1;   // the group's last ring piece
-    if (pf_on_)
-        for (int q = 0; q < kStageExperts && g * kStageExperts + q < g_.n_expert; ++q)
-            if (const int32_t i = pf_idx_[(size_t) l][(size_t) (g * kStageExperts + q)]; i >= 0) last = pf_base_[(size_t) l] + i;
+    const int64_t last = last_piece(seq);
     if (last >= 0 && !wait_ready(last, err)) return false;
     const int need = group_copy_blobs(seq);
     if (seq >= kAheadDesc) {
@@ -570,9 +606,8 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
     D.blob_hi = ahead_blob_issued_ + need;
     int64_t cursor = D.blob_lo;
     if (!zero_copy) {
-        const int off = (int) (D.blob_lo % kAheadBlobs);
-        const int base = (off + kStageExperts > kAheadBlobs) ? 0 : off;
-        D.blobs = ahead_pool_ + (size_t) base * slot_;
+        const int base = (int) ((D.blob_hi - kStageExperts) % kAheadBlobs);
+        D.blobs = ahead_slot(base);
         for (int k = 0; k < kStageExperts; ++k) ahead_slot_owner_[base + k] = seq;
     } else {
         D.blobs = nullptr;
@@ -596,7 +631,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
         uint8_t* dst = nullptr;
         if (zero_copy) {
             const int s_idx = (int) (cursor++ % kAheadBlobs);
-            dst = ahead_pool_ + (size_t) s_idx * slot_;
+            dst = ahead_slot(s_idx);
             ahead_slot_owner_[s_idx] = seq;
         } else {
             dst = D.blobs + staged_stride(el) * (size_t) q;
@@ -690,6 +725,8 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         size_t bnd_off = 0;
     };
     std::vector<std::vector<Range>> granges((size_t) G);
+    const bool sums = ord_ != nullptr;   // every launch's rows start at rows_ and go into `out` right after it
+    std::vector<int64_t> launch_at(sums ? (size_t) NE : 0);   // [expert] its launch's first row
     size_t bnd_total = 0;
     for (int g = 0; g < G; ++g) {
         const int e0 = g * kStageExperts, e1 = std::min(NE, e0 + kStageExperts);
@@ -709,6 +746,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             q1 = last + 1;
             int32_t* const bnd_h = h_bnd_[buf] + bnd_total;
             for (int q = q0; q <= q1; ++q) bnd_h[q - q0] = (int32_t) (start[(size_t) q] - start[(size_t) q0]);
+            if (sums) std::fill(launch_at.begin() + q0, launch_at.begin() + q1, start[(size_t) q0]);
             granges[(size_t) g].push_back({q0, q1, rows, max_rows, bnd_total});
             bnd_total += (size_t) (q1 - q0 + 1);
             q0 = q1;
@@ -717,6 +755,11 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     if (tok_n > 0) cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
     if (bnd_total > 0) cudaMemcpyAsync(bnd_all_, h_bnd_[buf], bnd_total * 4, cudaMemcpyHostToDevice, st);
+    if (sums) {
+        prefillp::order_pairs(h_ids_, T, K, std::move(launch_at), h_ord_[buf]);
+        cudaMemcpyAsync(ord_, h_ord_[buf], (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
+        cudaMemsetAsync(out, 0, (size_t) T * g_.n_embd * sizeof(float), st);
+    }
     cudaEventRecord(h_done_[buf], st);
 
     namespace iq = basalt::prefill::iq;
@@ -732,6 +775,9 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
         else mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
     }
 
+    const auto add_launch = [&](int64_t rows, int64_t row0) {
+        add_launch_rows(rows_, ord_ + row0, (int) rows, map_, (int) row0, w, K, g_.n_embd, out, st);
+    };
     for (int g = 0; g < G; ++g) {
         while (issued_ <= consumed_)
             if (!issue_next(err)) return false;
@@ -743,14 +789,15 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             const int64_t rows = rg.rows, max_rows = rg.max_rows;
             const int32_t* const bnd_d = bnd_all_ + rg.bnd_off;
             const int32_t* tk = tok_all_ + start[(size_t) q0];
-            const int32_t* pr = ident_ + start[(size_t) q0];
+            const int64_t at = sums ? 0 : start[(size_t) q0];   // the launch's first row of rows_
             uint8_t* blobs = zero_copy ? nullptr : (D.blobs + staged_stride(el) * (size_t) (q0 - e0));
             const void* const* w_gu = zero_copy ? (D.w_gu + (q0 - e0)) : nullptr;
             const void* const* w_dn = zero_copy ? (D.w_dn + (q0 - e0)) : nullptr;
             if (use_iq) {
                 iq::group_from_bounds(bnd_d, q1 - q0, iq_scr_, st);
                 iq::run(iq_geom(il, el, L), q1 - q0, rows, w_gu, iq_scr_, xq_tok_, tk, gu_,
-                        rows_ + (size_t) start[(size_t) q0] * g_.n_embd, nullptr, st);
+                        rows_ + (size_t) at * g_.n_embd, nullptr, st);
+                if (sums) add_launch(rg.rows, start[(size_t) q0]);
                 continue;
             }
             mmq::gather_q8(xq_tok_, T, tk, xq1_, rows, g_.n_embd, st);
@@ -782,18 +829,19 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             d.n = q1 - q0;
             d.xq = xq2_;
             d.bounds = bnd_d;
-            d.ids = pr;
+            d.ids = ident_ + at;
             d.total_rows = rows;
             d.max_rows = max_rows;
             d.dst = rows_;
             d.ld_dst = g_.n_embd;
             ctx_.run(d, st);
+            if (sums) add_launch(rows, start[(size_t) q0]);
         }
         cudaEventRecord(D.done, st);
         ++consumed_;
-        while (can_issue_next(lim_layer))
-            if (!issue_next(err)) return false;
+        if (!issue_read(lim_layer, err)) return false;
     }
+    share_stages(st);
     if (!peer.empty() && !active_share(tl_cur)->join(st, err)) return false;
     if (defer_next) {
         if (void* ev = active_share(tl_cur)->done_event())
@@ -803,10 +851,9 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
              (int64_t) layer_tokens_[(size_t) (tl_cur + 1)] * (int64_t) g_.n_embd * 4 >= (128ll << 20))
                 ? (tl_cur + 1)
                 : -1;
-        while (can_issue_next(next_lim))
-            if (!issue_next(err)) return false;
+        if (!issue_read(next_lim, err)) return false;
     }
-    weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);
+    if (!sums) weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
         // The next card reuses the pinned ring. Drain the copies even when the event could not be recorded.
         const cudaError_t recorded = stop_prefetch();
@@ -835,12 +882,12 @@ cudaError_t PrefillFfnImpl::stop_prefetch() {
     return recorded;
 }
 
-// Blobs of the pack's file, around the file cache; all have landed on return. The read-ahead's thread and the plain path
+// Starts reading blobs of the pack's file, around the file cache. The read-ahead's thread and the plain path
 // never read at the same time: stop_prefetch() comes between them.
-bool PrefillFfnImpl::read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
+bool PrefillFfnImpl::start_reads(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
     if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
     blob_reads_.start(blobs);
-    return blob_reads_.wait(err);
+    return true;
 }
 
 bool PrefillFfnImpl::in_file(int tl, int e) const {
@@ -903,6 +950,7 @@ const uint8_t* PrefillFfnImpl::take_file(int tl, int e, std::string& err) {
 }
 
 void PrefillFfnImpl::prefetch_loop(int nl) {
+    std::vector<core::FileReads::ReadState> landed((size_t) ring_pieces_);
     for (int l = 0; l < nl; ++l) {
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
         const std::vector<int>& list = pf_list_[(size_t) l];
@@ -911,7 +959,11 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
             int64_t room = 0;
             {
                 std::unique_lock<std::mutex> lk(pf_mu_);
-                pf_cv_.wait(lk, [&] { return pf_stop_ || s0 < pf_released_ + ring_pieces_; });
+                // A batch drains the file's queue at its end, so wait for room for a large one, where the group that the copies
+                // wait for fits beside it.
+                const int64_t batch = ring_pieces_ >= 2 * kStageExperts ? ring_pieces_ / 4 : 1;
+                const int64_t least = std::min<int64_t>((int64_t) (list.size() - i0), batch);
+                pf_cv_.wait(lk, [&] { return pf_stop_ || s0 + least <= pf_released_ + ring_pieces_; });
                 if (pf_stop_) return;
                 room = pf_released_ + ring_pieces_ - s0;
             }
@@ -920,13 +972,20 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
             std::vector<core::FileReads::Blob> blobs;
             blobs.reserve(i1 - i0);
             for (size_t i = i0; i < i1; ++i)
-                blobs.push_back({m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes, el.blob_bytes, at(i)});
+                blobs.push_back({m_.pack().experts_range.offset + el.offset + (uint64_t) list[i] * el.blob_bytes, el.blob_bytes, at(i), &landed[i - i0]});
             std::string why;
-            const bool ok = read_blobs(blobs, why);
+            bool ok = start_reads(blobs, why);
+            for (size_t i = i0; ok && i < i1; ++i) {   // in order: a group's copies start once its last piece lands
+                ok = blob_reads_.wait_one(landed[i - i0], why);
+                std::lock_guard<std::mutex> lk(pf_mu_);
+                if (!ok) break;
+                pf_ready_ = s0 + (int64_t) (i - i0) + 1;
+                pf_cv_.notify_all();
+            }
+            ok = blob_reads_.wait(why) && ok;
             if (!ok) basalt::log::error("basalt deepseek41", "a prompt's experts from the file: %s", why.c_str());
             std::lock_guard<std::mutex> lk(pf_mu_);
             if (!ok) pf_failed_ = true;
-            pf_ready_ = pf_base_[(size_t) l] + (int64_t) i1;
             pf_cv_.notify_all();
             i0 = i1;
         }

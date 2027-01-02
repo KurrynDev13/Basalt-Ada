@@ -27,7 +27,7 @@ constexpr int kRideRows = kLongChunk - kMaxChunk;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
-constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
+constexpr uint64_t kMargin = 384ull << 20;         // left free after a long prompt's workspaces
 constexpr uint64_t kLongMargin = 896ull << 20;      // ... and after a chunk over kMaxChunk's, which the free memory chooses (long_chunk)
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
@@ -43,7 +43,7 @@ constexpr size_t kFileBatch = 8;                   // active STQ experts per rea
 constexpr size_t kFileBanks = 4;                   // two for read-ahead, two for the router's remaining misses
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
-constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
+constexpr int kAheadSlots = 2;                     // groups of experts a long chunk stages ahead, besides the two that every chunk has
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kCpuShareRows = 12288;               // pre-allocated pinned CPU output rows for heterogeneous prefill
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
@@ -60,7 +60,15 @@ inline bool short_prefill_reusable(bool short_prompt, int cached_cap, int tokens
 inline bool attn_batch_cacheable(int max_tokens) { return max_tokens > 0 && max_tokens <= kShortChunk; }
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
-constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+constexpr int64_t kAheadPairs = 12300;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short prompt
+/// Above kHomeChunk a chunk also takes the multiples of this. A pass costs the file's and the bus's bytes at any width, so the
+/// widest chunk that fits reads a long prompt in fewer passes.
+constexpr int kChunkStep = 512;
+/// The next smaller chunk to try after `chunk`.
+inline int narrower_chunk(int chunk) {
+    if (chunk > kMaxChunk) return kMaxChunk;
+    return chunk > kHomeChunk ? std::max(kHomeChunk, chunk - kChunkStep) : chunk / 2;
+}
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -201,17 +209,18 @@ struct Dims {
     uint64_t attn_in_bytes = 0, attn_out_bytes = 0;   // ... more per token of a wide piece (0: no MXFP8 weights)
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
+    bool sum_launches = false;        // a long chunk adds each expert launch's rows into its tokens (one card, no STQ/EXL3)
 };
 
-/// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
-/// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
+/// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' row
+/// map and (without sum_launches) rows, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
     // 7*n = x (4n) + attn/moe (1n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
     // STQ/EXL3 layers take x as FP16 (2*n), MMQ ones as q8_1 (n*36/32); a pack with both kinds holds both buffers.
     const uint64_t tok_act = (d.stq_dq_bytes > 0 ? 2 * n : 0) + (d.native_experts ? n * 36 / 32 : 0);
     return 4 * (7 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
-                (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
+                (uint64_t) d.n_used * (d.sum_launches ? 3 : n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
@@ -235,6 +244,25 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
     return rows < least ? least : rows > most ? most : rows;
 }
 
+/// (token, slot) output rows the card holds: every pair's of the chunk or, adding each launch's into its tokens, one launch's.
+inline int64_t output_rows(const Dims& d, int chunk) {
+    const int64_t all = (int64_t) chunk * d.n_used;
+    return d.sum_launches ? std::min(all, stage_rows(d.n_used, chunk, d.n_expert)) : all;
+}
+
+/// Writes the pairs p = t * k + slot launch by launch to `ord`, a launch's from its first row on: tokens ascending, a
+/// token's experts ascending, so the sums do not depend on where launches end. `launch_at`: [expert] its launch's first row.
+inline void order_pairs(const int32_t* ids, int n_tokens, int k, std::vector<int64_t> launch_at, int32_t* ord) {
+    std::vector<size_t> lead(launch_at.size(), 0);   // [expert] the first of its launch, whose launch_at counts up
+    for (size_t e = 1; e < lead.size(); ++e) lead[e] = launch_at[e] == launch_at[e - 1] ? lead[e - 1] : e;
+    std::vector<int32_t> row((size_t) k);
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int s = 0; s < k; ++s) row[(size_t) s] = t * k + s;
+        std::sort(row.begin(), row.end(), [&](int32_t a, int32_t b) { return ids[a] < ids[b]; });
+        for (const int32_t p : row) ord[launch_at[lead[(size_t) ids[p]]]++] = p;
+    }
+}
+
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.n_expert);
@@ -246,7 +274,8 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t wide = d.attn_in_bytes * (uint64_t) (a.in - kAttnSub) + d.attn_out_bytes * (uint64_t) (a.out - kAttnSub) +
                           4 * (uint64_t) (std::max(a.in, a.out) - kAttnSub);   // the row map
     const int extra = engram_scratch_rows(chunk) - chunk;
-    return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + stages * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes + wide +
+    const uint64_t rows = d.sum_launches ? (uint64_t) output_rows(d, chunk) * (uint64_t) d.n_embd * sizeof(float) : 0;
+    return rows + (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + stages * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes + wide +
            d.stq_dq_bytes;
 }
 
@@ -290,10 +319,61 @@ inline std::vector<int> stq_ahead_pick(const std::vector<uint32_t>& rows_seen, i
     return want;
 }
 
+/// Extra device bytes for dual-chunk layer-major prefill on layers 0..skip_layer()-1 (exact FP32 parity):
+/// second chunk's residual stream x1 (4n), shared-expert output sh1 (1n), HC/router scratch (3*hc_coef + 16 floats),
+/// AttnBatch second slot (positions + top-k ids/counts; cand_ is only used on compressed-index layers), and PrefillFfn
+/// second chunk's quantized inputs (xq_tok1) and map/ord/tok/bnd arrays. Both chunks' launches share the output rows.
+inline uint64_t dual_extra_bytes(const Dims& d, int chunk) {
+    if (!d.native_experts || !d.sum_launches || d.stq_dq_bytes > 0 || chunk <= 0) return 0;
+    const uint64_t c = (uint64_t) chunk;
+    const uint64_t n = (uint64_t) d.n_embd;
+    const uint64_t K = (uint64_t) d.n_used;
+    const uint64_t xq_tok = std::max<uint64_t>(n * 36 / 32, (n / 64) * 80);
+    const uint64_t attn_slot = 4ull * (5 + 512 + 1);  // d_pos_buf (5) + ids (kTopK) + idn (1)
+    const uint64_t per_tok = 4ull * (5 * n + (uint64_t) d.hc_coef * 3 + 16 + K * 3) + xq_tok + attn_slot;
+    const uint64_t fixed = 4ull * (2 * (uint64_t) d.n_expert + 16);  // bnd_all1
+    return per_tok * c + fixed;
+}
+
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products. A pack with STQ/EXL3 layers does
 /// not run the MMQ read-ahead ring, so it takes none.
 inline uint64_t ahead_bytes(const Dims& d) {
-    return d.stq_dq_bytes > 0 ? 0 : kAheadSlots * d.expert_blob_bytes * kStageExperts;
+    return d.stq_dq_bytes > 0 ? 0 : (uint64_t) kAheadSlots * d.expert_blob_bytes * kStageExperts;
+}
+
+/// Free device bytes required before allocating dual-chunk buffers (dual buffers plus read-ahead pool and margin).
+inline uint64_t dual_enable_free_bytes(const Dims& d, int cap, uint64_t after_bytes, uint64_t min_free_bytes) {
+    const uint64_t need = dual_extra_bytes(d, cap);
+    if (need == 0) return 0;
+    const uint64_t reserve = std::max<uint64_t>(after_bytes, ahead_bytes(d) + min_free_bytes);
+    return need + reserve;
+}
+
+/// Prompt-skip layer: the first ratio-1 layer when prompt-skip is on, every layer from it on is ratio 1, and no Engram
+/// layer sits at or past it; otherwise -1.
+inline int prompt_skip_layer(bool prompt_skip, int n_layers, const std::vector<int>& ratios,
+                             const std::vector<int>& engram_layers) {
+    if (!prompt_skip) return -1;
+    int yl = -1;
+    for (int il = 0; il < n_layers && yl < 0; ++il)
+        if (ratios[(size_t) il] == 1) yl = il;
+    if (yl <= 0) return -1;
+    for (int il = yl; il < n_layers; ++il)
+        if (ratios[(size_t) il] != 1) return -1;
+    for (int l : engram_layers)
+        if (l >= yl) return -1;
+    return yl;
+}
+
+/// Minimum second-chunk tokens to pair: must cover kDsparkWindow so chunk 1 holds the whole post-pair draft window.
+constexpr int kDualMinChunkTokens = 128;
+
+/// Whether two chunks (T0 == cap, T1 following) may run dual-chunk layer-major on layers 0..skip_layer-1, given cut
+/// relative to T0's start (cut_ - off_pos; cut_rel < T0 means T0 does not stop whole at skip_layer's compressor).
+/// Shared by PrefillImpl::run_rows and Session's lending/fit gates so lending never borrows for pairs that cannot run.
+inline bool dual_pair_shape_ok(const Dims& d, int cap, int T0, int T1, int64_t cut_rel, int skip_layer) {
+    return skip_layer > 0 && cap > 0 && T0 == cap && T1 >= kDualMinChunkTokens && cut_rel >= T0 &&
+           dual_extra_bytes(d, cap) > 0 && (int64_t) T0 * d.n_used >= kAheadPairs;
 }
 
 struct Fit {
@@ -332,8 +412,8 @@ inline uint64_t pool_budget(const Dims& d, uint64_t free_bytes, uint64_t keep, u
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;
-    for (int c = max_chunk; c >= min_chunk; c /= 2) {
-        if (c / 2 >= tokens && c / 2 >= min_chunk) continue;   // half of it holds the prompt
+    for (int c = max_chunk; c >= min_chunk; c = narrower_chunk(c)) {
+        if (const int less = narrower_chunk(c); less >= tokens && less >= min_chunk) continue;   // the next one holds the prompt
         if (chunk_bytes(d, c, tokens) + margin <= free_bytes) {
             f.chunk = c;
             return f;
@@ -343,6 +423,24 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
               " MiB free, the prompt workspaces need " + std::to_string((chunk_bytes(d, min_chunk, tokens) + margin) >> 20) +
               " MiB at the smallest chunk (a smaller --max-context or a smaller expert tier leaves more)";
     return f;
+}
+/// What the allocator's rounding of a pair's buffers can take above their sizes.
+constexpr uint64_t kPairSlack = 64ull << 20;
+
+/// The chunk two at a time read a prompt of `tokens` in, where they hold more than `single` does in one pass over the
+/// experts; 0 when one chunk does as well or no pair fits. The prompt spreads evenly over the chunks: the last pass reads
+/// every layer's experts however few tokens it has, so a short last chunk would leave its work to the passes before it.
+inline int plan_pair(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int single) {
+    if (tokens <= single) return 0;
+    for (int c = kMaxChunk; c >= kMinChunk && 2 * c > single; c = narrower_chunk(c)) {
+        if (tokens < c + kDualMinChunkTokens || (int64_t) c * d.n_used < kAheadPairs) continue;
+        const uint64_t extra = dual_extra_bytes(d, c);
+        if (extra > 0 && chunk_bytes(d, c, tokens) + extra + kPairSlack + margin <= free_bytes) {
+            const int chunks = (tokens + c - 1) / c, even = (tokens + chunks - 1) / chunks;
+            return (int64_t) even * d.n_used >= kAheadPairs ? even : c;
+        }
+    }
+    return 0;
 }
 
 /// Positions the caches keep when a new sequence starts with `backed` positions mapped: all of them when giving the

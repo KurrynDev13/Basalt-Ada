@@ -435,6 +435,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
     }
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
+    d.sum_launches = !has_stq && single_gpu();
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
     attn_batch_wide_bytes(pack_, d.attn_in_bytes, d.attn_out_bytes);

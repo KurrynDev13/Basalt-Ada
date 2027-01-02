@@ -192,12 +192,25 @@ void test_compress(Verdict& v) {
     }
 }
 
-void test_indexer(Verdict& v, int n_comp, int windows) {
+// Which 32-value groups get a scale 32 times apart from the rest of their row: too far for one scale to hold both.
+enum class Apart { None, Keys, Queries };
+
+void test_indexer(Verdict& v, int n_comp, int windows, Apart apart = Apart::None) {
     const int N = 4 * windows;   // compare complete four-query decode windows with one batch
-    std::printf("[%s] indexer: %d rows, %d queries\n", packed() ? "fp8" : "fp16", n_comp, N);
+    std::printf("[%s] indexer: %d rows, %d queries%s\n", packed() ? "fp8" : "fp16", n_comp, N,
+                apart == Apart::Keys ? ", key scales apart" : apart == Apart::Queries ? ", query scales apart" : "");
     const auto freq = make_table();
-    Dev<uint16_t> wq(rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 41, 0.03f)), wp(rand_bf16((size_t) kIdxHeads * D, 42, 0.03f));
-    Dev<uint8_t> dik(key_rows(n_comp, 43));
+    auto wq_rows = randn((size_t) kIdxHeads * kIdxDim * 1280, 41, 0.03f);
+    if (apart == Apart::Queries)   // every other head's first group
+        for (int h = 0; h < kIdxHeads; h += 2)
+            for (size_t i = 0; i < 32u * 1280u; ++i) wq_rows[(size_t) h * kIdxDim * 1280 + i] *= 0.03125f;
+    std::vector<uint16_t> wq_bits(wq_rows.size());
+    std::transform(wq_rows.begin(), wq_rows.end(), wq_bits.begin(), to_bf16);
+    auto key_bytes = key_rows(n_comp, 43);
+    if (apart == Apart::Keys)   // one row in 100, so tiles of both kinds meet: the exponent byte after the codes
+        for (int j = 7; j < n_comp; j += 100) key_bytes[(size_t) j * kIdxRowBytes + kIdxDim / 2 + (j / 100) % 4] += 5;
+    Dev<uint16_t> wq(wq_bits), wp(rand_bf16((size_t) kIdxHeads * D, 42, 0.03f));
+    Dev<uint8_t> dik(key_bytes);
     Dev<float> qr(randn((size_t) N * 1280, 44, 1.f)), x(randn((size_t) N * D, 45, 1.f)), dfreq(freq);
     std::vector<int32_t> pos(N);
     for (int i = 0; i < N; ++i) pos[i] = (n_comp - N + i) * 2 + 1;   // ratio 2: row counts n_comp-N+i+1
@@ -257,6 +270,28 @@ void test_indexer(Verdict& v, int n_comp, int windows) {
             return f;
         }(wb.down());
         const size_t d_head = (size_t) kMaxT * b_head;
+        if (apart == Apart::Queries) {   // every query has a head with a code that the scale of its largest group cannot hold
+            int held = 0;
+            for (int t = 0; t < N; ++t) {
+                bool any = false;
+                for (int h = 0; h < kIdxHeads; ++h) {
+                    const float* q = bf.data() + ((size_t) t * kIdxHeads + h) * kIdxDim;
+                    float s[4];
+                    for (int g = 0; g < 4; ++g) {
+                        float m = 0;
+                        for (int c = 0; c < 32; ++c) m = std::max(m, std::fabs(q[g * 32 + c]));
+                        s[g] = pow2_ceil(m / 6.f);
+                    }
+                    const float top = *std::max_element(s, s + 4);
+                    const auto has = [&](float code) {
+                        return std::any_of(q, q + 32, [&](float x) { return std::fabs(x) == code * s[0]; });
+                    };
+                    any = any || (has(0.5f) && has(6.f) && 8.f * s[0] < top);
+                }
+                held += any;
+            }
+            v.expect(held == N, "every query needs a scale for each group");
+        }
         const double w_scale = 1.0 / std::sqrt((double) (kIdxHeads * kIdxDim));
         Dev<char> w1(indexer_workspace_bytes(n_comp));
         std::vector<float> batch_s, dec_s;
@@ -288,6 +323,24 @@ void test_indexer(Verdict& v, int n_comp, int windows) {
                 batch_s.push_back(bf[(size_t) N * b_head + (size_t) t * n_comp + j]);
                 dec_s.push_back(df[d_head + (size_t) j]);
             }
+        }
+        // the same tokens in batches of other widths, from other positions
+        for (const auto& [t0, nt] : {std::pair{0, 1}, std::pair{N - 1, 1}, std::pair{1, std::min(7, N - 1)}}) {
+            Dev<char> wn(indexer_batch_workspace_bytes(nt, n_comp));
+            IndexerArgs g = b;
+            g.cand_ids += (size_t) t0 * kMaxCandBlocks; g.cand_n += t0; g.out_ids += (size_t) t0 * kTopK; g.out_n += t0;
+            indexer_select_batch(g, qr.p + (size_t) t0 * 1280, x.p + (size_t) t0 * D, dpos.p + t0, nt, wn.p, nullptr);
+            check(cudaDeviceSynchronize(), "indexer batch width");
+            const std::vector<char> raw = wn.down();
+            std::vector<float> got((size_t) n_comp), narrow, wide;
+            for (int t = 0; t < nt; ++t) {
+                std::memcpy(got.data(), raw.data() + ((size_t) nt * b_head + (size_t) t * n_comp) * sizeof(float), got.size() * sizeof(float));
+                for (int j = 0; j < (pos[t0 + t] + 1) / 2; ++j) {
+                    narrow.push_back(got[(size_t) j]);
+                    wide.push_back(bf[(size_t) N * b_head + (size_t) (t0 + t) * n_comp + j]);
+                }
+            }
+            v.expect(compare(narrow, wide).rms_rel < 1e-6, "indexer scores do not depend on the batch's tokens");
         }
         const Err eb = compare(batch_s, ref_s), ed = compare(dec_s, ref_s), ebd = compare(dec_s, batch_s);
         const float big = *std::max_element(batch_s.begin(), batch_s.end());
@@ -330,7 +383,7 @@ void bench() {
                bench_stream_us([&](void* s) { indexer_select_batch(a, qr.p, x.p, dpos.p, T, ws.p, s); }, 10),
                (double) n_comp * kIdxRowBytes);
     // the prompt's call shapes: tokens a call and key rows
-    for (const auto& [t, n] : {std::pair{183, 98304}, std::pair{343, 49152}}) {
+    for (const auto& [t, n] : {std::pair{343, 49152}, std::pair{176, 98304}, std::pair{32, 491520}}) {
         Dev<uint8_t> keys(packed_rows(n, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 57));
         for (int i = 0; i < t; ++i) pos[i] = 2 * n - t + i;
         Dev<int32_t> at(std::vector<int32_t>(pos.begin(), pos.begin() + t));
@@ -360,6 +413,7 @@ int main() {
         for (int rows : {3354, 6144, 8193, 16384}) test_indexer(v, rows, 1);
     }
     g_fmt = CacheFormat::Fp8;
+    for (const Apart apart : {Apart::Keys, Apart::Queries}) test_indexer(v, 900, 12, apart);
     bench();
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;

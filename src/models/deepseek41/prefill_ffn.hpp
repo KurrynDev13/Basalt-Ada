@@ -41,6 +41,11 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* extra = nullptr);
 
+/// out[t][i] += sum over one launch's pairs p = t * n_rows + k of w[p] * rows[map[p] - row0][i]. `ord` lists the launch's
+/// n_ord pairs, a token's next to each other and added in that order.
+void add_launch_rows(const float* rows, const int32_t* ord, int n_ord, const int32_t* map, int row0, const float* w,
+                     int n_rows, int n, float* out, void* stream);
+
 /// dst[r][c] = fp16(x[tok[r]][c]) for r < rows, c < n (row-major FP16 bits for STQ/EXL3 prefill GEMM).
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 
@@ -96,6 +101,31 @@ public:
     virtual void detach() = 0;
     /// Rebinds to another session's LayerOps without reallocating GPU workspaces.
     virtual bool rebind(LayerOps& ops, std::string& err) = 0;
+    /// Allocates the second-chunk buffers (and primes ahead_pool_) for dual-chunk layer-major prefill.
+    virtual bool enable_dual(std::string& err) { (void) err; return false; }
+    virtual void disable_dual() {}
+    virtual bool dual_enabled() const { return false; }
+    /// True when this FFN's geometry and placement can run dual-chunk read-ahead over its first `n_layers` layers for a
+    /// leading chunk of T0 tokens.
+    virtual bool can_dual_ahead(int T0, int n_layers) const { (void) T0; (void) n_layers; return false; }
+    /// Quantizes a dual chunk's normed FFN input into slot 0 or 1 so the caller's normed buffer can be reused.
+    virtual bool quantize_routed_input(int layer, int n_tokens, const float* x, int slot, void* stream,
+                                       std::string& err) {
+        (void) layer; (void) n_tokens; (void) x; (void) slot; (void) stream; (void) err; return false;
+    }
+    /// Starts async D2H of router ids for slot 0 (also starting ahead_ at tier_lo_) or slot 1.
+    virtual bool prepare_routed_slot(int layer, int n_tokens, const int32_t* ids, int slot, void* stream,
+                                     std::string& err) {
+        (void) layer; (void) n_tokens; (void) ids; (void) slot; (void) stream; (void) err; return false;
+    }
+    /// Runs routed experts for both dual chunks sharing one read-ahead H2D pass of the layer's experts: out0 and out1 as
+    /// routed() gives them for slots 0 and 1.
+    virtual bool routed_dual(int layer, int T0, int T1, const float* weights0, const float* weights1, float* out0,
+                             float* out1, void* stream, std::string& err) {
+        (void) layer; (void) T0; (void) T1; (void) weights0; (void) weights1; (void) out0; (void) out1; (void) stream;
+        (void) err;
+        return false;
+    }
 };
 
 /// FFN built over `ops`' expert tier (layer_ops.hpp). With gpu-mode split, `card` says which card's layers it runs: its

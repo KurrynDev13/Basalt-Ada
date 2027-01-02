@@ -25,7 +25,6 @@
 
 #include "attn_index_common.cuh"
 
-#include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/models/deepseek41/attn_index.hpp"
 
 #include <cuda_fp16.h>
@@ -487,118 +486,224 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
 #endif  // BASALT_CUDA_CC >= 100
 
 #if BASALT_CUDA_CC < 100
-// The prompt's indexer scores on tensor cores without FP4 products. The rounded queries and the FP4p keys are exact in
-// BF16 and so is every product; only the order of the sums over the 128 dims differs from idx_score_kernel's.
-// A block scores kBfTok tokens: a warp holds 16 of a token's 32 heads in registers and walks the key tiles, which the
+// The prompt's indexer scores on tensor cores without FP4 products: int8 products, exact. A code is twice its E2M1 value,
+// 12 at most, which leaves three bits for a scale: a head's or a key's four groups share one int8 scale when theirs are
+// within 2^3 of the largest, and a pair's 128 products are then one integer sum. Otherwise each group keeps its own scale
+// and the four sums are scaled one by one. A warp holds a token's 32 heads in registers and walks the key tiles, which the
 // block unpacks once for all its tokens.
-constexpr int kBfTok = 8, kBfRows = 64, kBfThreads = kBfTok * 64;
-constexpr size_t kBfSmem = (size_t) kBfTok * kIdxHeads * kIdxDim * 2 + (size_t) kBfTok * kBfRows * sizeof(float);
-static_assert(kBfRows <= kBfTok * kIdxHeads, "the key tile reuses the queries' shared memory");
+constexpr int kI8Tok = 16, kI8Rows = 64, kI8Threads = kI8Tok * 32, kI8Groups = kIdxDim / 32;
 
-// Element offset of eight BF16 values; neighbouring rows of one ldmatrix fall into different banks.
-__device__ __forceinline__ int bf_at(int row, int col8) { return row * kIdxDim + ((col8 ^ (row & 7)) << 3); }
+// Offset in 16-bit elements of sixteen int8 values; neighbouring rows of one ldmatrix fall into different banks.
+__device__ __forceinline__ int i8_at(int row, int col16) { return row * (kIdxDim / 2) + ((col16 ^ (row & 7)) << 3); }
 
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(smem_u32(p)));
 }
 
-__device__ __forceinline__ void mma16816_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+__device__ __forceinline__ void mma16832_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__global__ void __launch_bounds__(kBfThreads, 1)
-idx_score_bf16_kernel(const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
-                      int n_tokens, const uint8_t* __restrict__ ik, int n_comp, int ratio, float w_scale,
-                      float* __restrict__ scores) {
-    extern __shared__ __align__(16) uint16_t bf_smem[];
-    uint16_t* mat = bf_smem;   // the queries, then each key tile
-    float* part = reinterpret_cast<float*>(bf_smem + (size_t) kBfTok * kIdxHeads * kIdxDim);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, r8 = lane & 7, id = lane >> 3;
-    const int tok = warp >> 1, half = warp & 1;
-    const int t0 = blockIdx.y * kBfTok, nt = min(kBfTok, n_tokens - t0);
+// Eight E2M1 codes as int8: 16 times their value, halved `down` times (at most 3).
+__device__ __forceinline__ uint2 e2m1x8_s8(uint32_t codes, int down) {
+    const uint32_t lo = 0x18100800u >> down, hi = 0x60403020u >> down;   // the eight magnitudes
+    auto four = [&](uint32_t c) {
+        const uint32_t m = __byte_perm(lo, hi, c & 0x7777u);
+        const uint32_t neg = __byte_perm(0u, 0xffffffffu, (c >> 1) & 0x4444u);
+        return (m & ~neg) | (((0x80808080u - m) ^ 0x80808080u) & neg);
+    };
+    return make_uint2(four(codes), four(codes >> 16));
+}
+
+__device__ __forceinline__ uint32_t pack_s8x4(const float4 f, float mul) {
+    return ((uint32_t) __float2int_rn(f.x * mul) & 0xffu) | (((uint32_t) __float2int_rn(f.y * mul) & 0xffu) << 8) |
+           (((uint32_t) __float2int_rn(f.z * mul) & 0xffu) << 16) | ((uint32_t) __float2int_rn(f.w * mul) << 24);
+}
+
+// A token's heads in the operand registers of m16n8k32, by half (16 heads) and group. Row x of a lane is head
+// 16 half + lane / 4 + 8 x. `scale` takes the codes back to the values; with `one_scale` every head's four are equal.
+struct I8Queries {
+    uint32_t a[2][kI8Groups][4];
+    float scale[2][2][kI8Groups];
+    bool one_scale;
+};
+
+__device__ __forceinline__ void load_queries_s8(const float* iq, I8Queries& q) {
+    const int lane = threadIdx.x & 31;
+    unsigned whole = 0xffffffffu;   // the lanes whose heads so far have one scale
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int half = i >> 1, x = i & 1;
+        const float4* row = reinterpret_cast<const float4*>(iq + (half * 16 + (lane >> 2) + 8 * x) * kIdxDim) + (lane & 3);
+        float* s = q.scale[half][x];
+        float4 v[kI8Groups][2];
+#pragma unroll
+        for (int g = 0; g < kI8Groups; ++g) {
+            float m = 0.f;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const float4 f = v[g][p] = row[g * 8 + p * 4];
+                m = fmaxf(m, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
+            }
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            s[g] = rows::pow2_ceil(fmaxf(m, 96.0f * 1.1754943508222875e-38f) * (1.0f / 6.0f));
+        }
+        const float top = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3])), mul = 16.0f / top;
+        bool exact = true;
+#pragma unroll
+        for (int g = 0; g < kI8Groups; ++g)
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const float4 f = v[g][p];
+                exact = exact && f.x * mul == rintf(f.x * mul) && f.y * mul == rintf(f.y * mul) &&
+                        f.z * mul == rintf(f.z * mul) && f.w * mul == rintf(f.w * mul);
+            }
+        const unsigned lanes = __ballot_sync(0xffffffffu, exact);
+        const bool one = ((lanes >> (lane & 28)) & 15u) == 15u;   // the four lanes that hold the head
+        whole &= lanes;
+#pragma unroll
+        for (int g = 0; g < kI8Groups; ++g) {
+            if (one) s[g] = top;
+            q.a[half][g][x] = pack_s8x4(v[g][0], 16.0f / s[g]);
+            q.a[half][g][2 + x] = pack_s8x4(v[g][1], 16.0f / s[g]);
+            s[g] *= 0.0625f;
+        }
+    }
+    q.one_scale = whole == 0xffffffffu;
+}
+
+// One tile of keys against a token: s[2 n + o] is the lane's part of the score of key 8 n + 2 (lane % 4) + o, a sum over its
+// four heads. OneScale: the key's scale is left to the caller.
+template <bool OneScale>
+__device__ __forceinline__ void score_tile_s8(const I8Queries& q, const float (&w)[2][2], const uint16_t* keys,
+                                              const float* key_scale, float (&s)[kI8Rows / 4]) {
+    const int lane = threadIdx.x & 31, r8 = lane & 7, id = lane >> 3;
+#pragma unroll
+    for (int nb = 0; nb < kI8Rows / 16; ++nb) {
+        int c[2][2][4] = {};
+        float f[2][2][4] = {};
+#pragma unroll
+        for (int g = 0; g < kI8Groups; ++g) {
+            uint32_t b[4];
+            ldsm4(b, keys + i8_at(nb * 16 + (id >> 1) * 8 + r8, 2 * g + (id & 1)));
+#pragma unroll
+            for (int half = 0; half < 2; ++half)
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    mma16832_s8(c[n][half], q.a[half][g], b[2 * n], b[2 * n + 1]);
+                    if constexpr (!OneScale)
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float k = key_scale[(nb * 16 + n * 8 + (lane & 3) * 2 + (i & 1)) * kI8Groups + g];
+                            f[n][half][i] += (float) c[n][half][i] * (q.scale[half][i >> 1][g] * k);
+                            c[n][half][i] = 0;
+                        }
+                }
+        }
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+            for (int o = 0; o < 2; ++o) {
+                float sum = 0.f;
+#pragma unroll
+                for (int half = 0; half < 2; ++half)
+#pragma unroll
+                    for (int x = 0; x < 2; ++x) {
+                        const int i = 2 * x + o;
+                        if constexpr (OneScale)
+                            sum += (float) max(c[n][half][i], 0) * (w[half][x] * q.scale[half][x][0]);
+                        else
+                            sum += fmaxf(f[n][half][i], 0.f) * w[half][x];
+                    }
+                s[(nb * 2 + n) * 2 + o] = sum;
+            }
+    }
+}
+
+// Sums over the lanes `D` apart: each keeps one half of the 2 N sums and hands over the other.
+template <int N, int D>
+__device__ __forceinline__ void halve_sums(float (&s)[kI8Rows / 4]) {
+    const bool up = (threadIdx.x & D) != 0;
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const float keep = up ? s[i + N] : s[i], give = up ? s[i] : s[i + N];
+        s[i] = keep + __shfl_xor_sync(0xffffffffu, give, D);
+    }
+}
+
+// Grid (token groups, runs of key tiles): blocks that start together read the same keys.
+__global__ void __launch_bounds__(kI8Threads, 1)
+idx_score_s8_kernel(const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
+                    int n_tokens, const uint8_t* __restrict__ ik, int n_comp, int ratio, float w_scale,
+                    float* __restrict__ scores) {
+    __shared__ __align__(16) uint16_t keys[kI8Rows * kIdxDim / 2];
+    __shared__ float key_scale[kI8Rows * kI8Groups];
+    const int tid = threadIdx.x, lane = tid & 31, t = blockIdx.x * kI8Tok + (tid >> 5);
     const int n_eff = eff_rows(pos, n_tokens, ratio, n_comp);
-    if (blockIdx.x * kBfRows >= n_eff) return;
+    if (blockIdx.y * kI8Rows >= n_eff) return;
 
-    for (int i = tid; i < nt * kIdxHeads * (kIdxDim / 8); i += kBfThreads) {
-        const int r = i >> 4, c = i & 15;
-        const float4* q = reinterpret_cast<const float4*>(iq + ((size_t) t0 * kIdxHeads + r) * kIdxDim + c * 8);
-        const float4 f = q[0], g = q[1];
-        __nv_bfloat162* d = reinterpret_cast<__nv_bfloat162*>(mat + bf_at(r, c));
-        d[0] = __floats2bfloat162_rn(f.x, f.y);
-        d[1] = __floats2bfloat162_rn(f.z, f.w);
-        d[2] = __floats2bfloat162_rn(g.x, g.y);
-        d[3] = __floats2bfloat162_rn(g.z, g.w);
-    }
-    __syncthreads();
-    uint32_t a[kIdxDim / 16][4];
-    float w0 = 0.f, w1 = 0.f;
+    I8Queries q;
+    float w[2][2];
     int nv = 0;
-    if (tok < nt) {
+    if (t < n_tokens) {
+        load_queries_s8(iq + (size_t) t * kIdxHeads * kIdxDim, q);
 #pragma unroll
-        for (int k = 0; k < kIdxDim / 16; ++k) ldsm4(a[k], mat + bf_at(warp * 16 + (id & 1) * 8 + r8, 2 * k + (id >> 1)));
-        const float* w = iw + (size_t) (t0 + tok) * kIdxHeads + half * 16 + (lane >> 2);
-        w0 = w[0] * w_scale;
-        w1 = w[8] * w_scale;
-        nv = (pos[t0 + tok] + 1) / ratio;
+        for (int half = 0; half < 2; ++half)
+#pragma unroll
+            for (int x = 0; x < 2; ++x) w[half][x] = iw[(size_t) t * kIdxHeads + half * 16 + (lane >> 2) + 8 * x] * w_scale;
+        nv = (pos[t] + 1) / ratio;
     }
-    __syncthreads();
 
-    for (int base = blockIdx.x * kBfRows; base < n_eff; base += gridDim.x * kBfRows) {
-        for (int i = tid; i < kBfRows * (kIdxDim / 8); i += kBfThreads) {
-            const int r = i >> 4, c = i & 15, j = base + r;
-            unsigned h[4] = {0, 0, 0, 0};
-            if (j < n_eff) {
-                const uint8_t* row = ik + (size_t) j * kIdxRowBytes;
-                const uint32_t e = row[kIdxDim / 2 + c / 4];   // a power of two: the exponent field as it stands
-                kernels::e2m1x8_bf16x2_scaled(reinterpret_cast<const uint32_t*>(row)[c], (e << 7) | (e << 23), h);
+    constexpr int kWords = kIdxDim / 8, kMine = kI8Rows * kWords / kI8Threads;   // the E2M1 words of a tile a thread unpacks
+    uint32_t codes[kMine], group_scales[kMine];
+    auto fetch = [&](int base) {
+#pragma unroll
+        for (int u = 0; u < kMine; ++u) {
+            const int i = tid + u * kI8Threads, j = base + i / kWords;
+            const uint32_t* row = reinterpret_cast<const uint32_t*>(ik + (size_t) j * kIdxRowBytes);
+            codes[u] = j < n_eff ? row[i % kWords] : 0u;
+            group_scales[u] = j < n_eff ? row[kWords] : 0u;
+        }
+    };
+    const int step = gridDim.y * kI8Rows;
+    fetch(blockIdx.y * kI8Rows);
+    for (int base = blockIdx.y * kI8Rows; base < n_eff; base += step) {
+        bool apart = false;
+#pragma unroll
+        for (int u = 0; u < kMine; ++u) {
+            const int i = tid + u * kI8Threads, r = i / kWords, c = i % kWords, g = c / 4;
+            const uint32_t e4 = group_scales[u];
+            const uint32_t top = max(max(e4 & 0xffu, (e4 >> 8) & 0xffu), max((e4 >> 16) & 0xffu, e4 >> 24));
+            auto below = [&](int k) { return (int) (top - ((e4 >> (8 * k)) & 0xffu)); };
+            const bool one = max(max(below(0), below(1)), max(below(2), below(3))) <= 3;
+            apart = apart || !one;
+            const uint2 v = e2m1x8_s8(codes[u], one ? below(g) : 0);
+            *reinterpret_cast<uint2*>(keys + i8_at(r, c / 2) + (c & 1) * 4) = v;
+            if ((c & 3) == 0) key_scale[r * kI8Groups + g] = rows::ue8m0_value(one ? top : (e4 >> (8 * g)) & 0xffu) * 0.0625f;
+        }
+        if (base + step < n_eff) fetch(base + step);   // arrives while this tile is scored
+        apart = __syncthreads_or(apart);
+        if (t < n_tokens) {
+            float s[kI8Rows / 4];
+            const bool one = q.one_scale && !apart;
+            if (one) score_tile_s8<true>(q, w, keys, key_scale, s);
+            else score_tile_s8<false>(q, w, keys, key_scale, s);
+            halve_sums<kI8Rows / 8, 16>(s);
+            halve_sums<kI8Rows / 16, 8>(s);
+            halve_sums<kI8Rows / 32, 4>(s);
+            float* out = scores + (size_t) t * n_comp;
+#pragma unroll
+            for (int o = 0; o < 2; ++o) {
+                const int r = lane * 2 + o, j = base + r;
+                if (j < n_eff) out[j] = j < nv ? (one ? s[o] * key_scale[r * kI8Groups] : s[o]) : -INFINITY;
             }
-            *reinterpret_cast<uint4*>(mat + bf_at(r, c)) = make_uint4(h[0], h[1], h[2], h[3]);
         }
-        __syncthreads();
-        float s[kBfRows / 8][2];   // lanes 0-3 hold keys 8n + 2 lane and the one after
-        if (tok < nt) {
-#pragma unroll
-            for (int nb = 0; nb < kBfRows / 16; ++nb) {
-                float c0[4] = {0.f, 0.f, 0.f, 0.f}, c1[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-                for (int k = 0; k < kIdxDim / 16; ++k) {
-                    uint32_t b[4];
-                    ldsm4(b, mat + bf_at(nb * 16 + (id >> 1) * 8 + r8, 2 * k + (id & 1)));
-                    mma16816_bf16(c0, a[k], b[0], b[1]);
-                    mma16816_bf16(c1, a[k], b[2], b[3]);
-                }
-                s[2 * nb][0] = fmaxf(c0[0], 0.f) * w0 + fmaxf(c0[2], 0.f) * w1;
-                s[2 * nb][1] = fmaxf(c0[1], 0.f) * w0 + fmaxf(c0[3], 0.f) * w1;
-                s[2 * nb + 1][0] = fmaxf(c1[0], 0.f) * w0 + fmaxf(c1[2], 0.f) * w1;
-                s[2 * nb + 1][1] = fmaxf(c1[1], 0.f) * w0 + fmaxf(c1[3], 0.f) * w1;
-            }
-#pragma unroll
-            for (int n = 0; n < kBfRows / 8; ++n)
-#pragma unroll
-                for (int o = 0; o < 2; ++o)
-#pragma unroll
-                    for (int d = 16; d >= 4; d >>= 1) s[n][o] += __shfl_xor_sync(0xffffffffu, s[n][o], d);
-            if (half == 0 && lane < 4)
-#pragma unroll
-                for (int n = 0; n < kBfRows / 8; ++n)
-                    *reinterpret_cast<float2*>(&part[tok * kBfRows + n * 8 + lane * 2]) = make_float2(s[n][0], s[n][1]);
-        }
-        __syncthreads();
-        if (half == 1 && tok < nt && lane < 4) {
-            float* out = scores + (size_t) (t0 + tok) * n_comp;
-#pragma unroll
-            for (int n = 0; n < kBfRows / 8; ++n)
-#pragma unroll
-                for (int o = 0; o < 2; ++o) {
-                    const int jj = n * 8 + lane * 2 + o, j = base + jj;
-                    if (j < n_eff) out[j] = j < nv ? part[tok * kBfRows + jj] + s[n][o] : -INFINITY;
-                }
-        }
-        __syncthreads();   // the next tile overwrites the keys and the halves
+        __syncthreads();   // the next tile overwrites the keys
     }
 }
 #endif  // BASALT_CUDA_CC < 100
