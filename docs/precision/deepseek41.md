@@ -117,6 +117,14 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. Each laye
 - After skipping rows toward a read's end, state can be saved and a reply decoded from 128 positions before that end onward. A read
   that gave way sooner can go on only to that end or a later one.
 
+### Two chunks a pass
+
+Two chunks that share a pass ([DeepSeek V4.1](../models/deepseek41.md)) go through the same kernels as one. Three things move the rounding:
+the chunks' width, which experts share a launch, and the order a token's experts are added in. Prompts of 28,000 tokens from 36 texts,
+4,608 scored tokens after them, 1214 UD-IQ1_M, against the build that read one chunk a pass (up to 8,192 rows there, 13,471 to 14,336 here), with
+`--diag-tier-frozen --diag-tier-vram 6 --diag-tier-ram 110` so that decode computes every expert in the same place:
+PPL 2.0930 -> 2.0860 (ratio 0.9967, 95% CI by text 0.9916 to 1.0013), mean KL 0.0091, the same top token in 97.5% of positions.
+
 ## Verify windows
 
 `--spec` runs up to 8 rows at once (the default; 6 with `--suffix-draft 0`). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at
