@@ -55,20 +55,18 @@ def other_prompt_after_yield(args, extra):
     if "--no-prompt-skip" in extra:
         print("--no-prompt-skip: a parked read leaves nothing out, so another prompt may go on from it", flush=True)
         return
-    words = [100 + (i * 7919) % 20011 for i in range(20000)]
+    words = [100 + (i * 7919) % 20011 for i in range(24000)]    # a lone prompt of up to 20,480 rows is one part
     with tempfile.TemporaryDirectory(prefix="deepseek_admission_") as tmp:
         eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--prompt-cache", "4",
                       "--max-context", "40000", "--spec", "0", *extra], Path(tmp) / "engine.log")
         try:
             solo(eng, 0, words[-40:])
             eng.send("BGEN 1 8 temperature=0 " + ",".join(map(str, words)))
-            asked, at = False, -1
+            eng.send("BYIELD 1")    # as above: a lone read's first part may already be most of the prompt
+            at = -1
             while True:
                 f = eng.read().split()
-                if f[0] == "PP" and int(f[1]) >= 4096 and not asked:
-                    eng.send("BYIELD 1")
-                    asked = True
-                elif f[0] == "YIELDED":
+                if f[0] == "YIELDED":
                     at = int(f[2])
                 elif f[0] == "BADM":
                     break
@@ -87,11 +85,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("engine")
     ap.add_argument("model")
-    ap.add_argument("--grid", type=int, choices=(4096, 8192), default=8192, help="expected solo admission grid size")
+    ap.add_argument("--grid", type=int, choices=(4096, 8192, 16384), default=16384, help="expected solo admission grid size")
     args, extra = ap.parse_known_args()
     if extra and extra[0] == "--":
         extra = extra[1:]
-    prompt = [5] * 4096 + [9, 12] + [6] * 28672 + [9, 13, 5]
+    prompt = [5] * 4096 + [9, 12] + [6] * 32768 + [9, 13, 5]
     short = [10] * 200 + [9, 13, 5]
     with tempfile.TemporaryDirectory(prefix="deepseek_admission_") as tmp:
         log = Path(tmp) / "engine.log"
@@ -101,19 +99,17 @@ def main():
         try:
             solo(eng, 0, short)
             eng.send("BGEN 1 8 temperature=0 " + ",".join(map(str, prompt)))
-            asked, at = False, -1
+            eng.send("BYIELD 1")    # waiting from the start: the read gives way at its first part's end, which shows the part's size
+            at = -1
             while True:
                 f = eng.read().split()
-                if f[0] == "PP" and int(f[1]) >= 8192 and not asked:
-                    eng.send("BYIELD 1")
-                    asked = True
-                elif f[0] == "YIELDED":
+                if f[0] == "YIELDED":
                     assert f[1] == "1", f
                     at = int(f[2])
                 elif f[0] in ("T", "BT"):
                     raise AssertionError("long admission answered before yielding")
                 elif f[0] == "BADM":
-                    assert f[1:] == ["1", "0"] and asked and 8192 <= at < len(prompt) - 1, (f, at)
+                    assert f[1:] == ["1", "0"] and args.grid <= at < len(prompt) - 1, (f, at)
                     assert at % args.grid == 0, at
                     break
             print(f"secondary admission yielded at {at}", flush=True)
