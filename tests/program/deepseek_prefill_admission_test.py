@@ -55,7 +55,7 @@ def other_prompt_after_yield(args, extra):
     if "--no-prompt-skip" in extra:
         print("--no-prompt-skip: a parked read leaves nothing out, so another prompt may go on from it", flush=True)
         return
-    words = [100 + (i * 7919) % 20011 for i in range(20000)]
+    words = [100 + (i * 7919) % 20011 for i in range(24000)]    # a lone prompt of up to 20,480 rows is one part
     with tempfile.TemporaryDirectory(prefix="deepseek_admission_") as tmp:
         eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--prompt-cache", "4",
                       "--max-context", "40000", "--spec", "0", *extra], Path(tmp) / "engine.log")
