@@ -152,6 +152,8 @@ public:
     uint64_t kv_host_bytes() const { return kv_host_bytes_; }   ///< every slot's cells in host memory at the full context
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
+    // Combine numerical parity with the fixed-cost replay mode.
+    bool canonical_experts() const { return flags_.mxfp4_expert_parity && flags_.reproducible; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }

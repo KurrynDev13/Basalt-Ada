@@ -483,6 +483,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !all_mxfp4(pack_.experts, (int) pack_.experts.size()) ||
             !kernels::mxfp4_relu2_geometry(pack_.experts.front().gu_type, g.n_latent, g.n_ff_exp, g.clamp))
             return fail("--mxfp4-expert-parity requires one GPU, AVX2 and 768 x 4096 MXFP4 experts with cap 16");
+        // Canonical window execution is limited to the supported single-slot Nano geometry.
+        if (canonical_experts() && (req.sessions > 1 || g.n_expert != 512 || g.n_used != 10 || g.n_embd != 3072 ||
+                                    g.n_moe != 28 || req.route.tail_skip != 0 || req.route.prior != 0.0f))
+            return fail("--mxfp4-expert-parity with --reproducible requires single-slot Mistral 5 Nano without lossy routing");
         for (ExpertLayer& el : pack_.experts) el.layout.mxfp4_expert_parity = true;
         basalt::log::info("basalt mistral5", "MXFP4 expert parity: enabled");
     }
@@ -836,6 +840,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         else
             basalt::log::info("basalt mistral5", "MXFP4 expert parity: aligned sparse down on %d/%zu layers",
                               aligned_down, pack_.experts.size());
+        // Refuse the combined mode rather than silently fall back to a different down reduction.
+        if (canonical_experts() && aligned_down != (int) pack_.experts.size())
+            return {model::Status::Error, "mistral5: canonical expert execution requires aligned sparse down on every layer"};
+        if (canonical_experts())
+            basalt::log::info("basalt mistral5", "MXFP4 expert parity: canonical CPU/GPU/router execution enabled");
     }
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     prompt_peer_windows_ = !tier_->peers().empty() && !req.reproducible && !req.diag_tier_frozen &&

@@ -78,10 +78,16 @@ column-major sparse down layout is available, the CPU down projection uses Q8 ac
 GPU reduction order instead of the original FP32 sparse path. Other down layouts retain their arithmetic;
 the startup log reports how many layers use the aligned sparse down path.
 
-This is useful for comparisons with different RAM/VRAM placements and numerical debugging. It is
-independent of `--reproducible`, and does not guarantee bitwise identity for arbitrary inputs, prompt
-paths, or full requests. It costs decode throughput. See the paired quality and performance evidence
-for the exact configuration before enabling it. With the option omitted, the original expert arithmetic is used.
+With `--reproducible`, the same option additionally selects one activation row per CPU job, fixed groups
+of routing choices per token on the GPU, and the standard router projection. Prompt lookup is disabled;
+MTP drafting remains available through `--spec`. This combined mode requires one GPU, one slot, the Nano
+geometry and lossless RAM/VRAM placement, with aligned sparse down on every loaded expert layer.
+Disk checkpoints from different expert arithmetic modes are not interchangeable.
+
+The combined mode is intended for greedy replay under the same model, placement, prompt and sampling settings.
+The paired quality, throughput and end-to-end replay results for this mode are pending. It is not a guarantee of
+bitwise identity across arbitrary hardware, prompt paths or request settings. With both options omitted, the
+original arithmetic and execution paths are used; enabling parity alone retains the usual window execution.
 
 ## Quality against the reference
 

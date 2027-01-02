@@ -35,8 +35,9 @@ What the flag does not cover:
 Output: the card and the CPU pool can round differently, so a frozen run's text can differ from an unfrozen run's.
 For the supported 768 x 4096 gateless MXFP4 experts, [`--mxfp4-expert-parity`](../precision/mistral5.md#optional-mxfp4-expert-arithmetic-parity)
 opts in to aligned AVX2/AVX-VNNI and CUDA projections, canonical squared-ReLU and sparse Q8 down arithmetic.
-The original arithmetic remains the default. This is a scoped numerical parity property, not a guarantee for dense down
-reductions, other geometries, ISAs, quantizations or complete generated text. Existing
+The original arithmetic remains the default. In combination with `--reproducible`, it also fixes expert job grouping,
+uses the standard router projection and turns off prompt lookup. This combined mode refuses unsupported geometry,
+placement and partial sparse down alignment; it is intended for greedy replay, not an unconditional bitwise guarantee. Existing
 identity checks pin the tier this way and add the other pins their page names
 ([DeepSeek](../precision/deepseek41.md), [Hy4-flash](../precision/hy4-flash.md)). That is how those checks are run, not a
 promise for every model, window width or request mix.

@@ -39,6 +39,8 @@ struct TierExperts::Impl {
     int sm_count = 0, mtp_on_card = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
+    // Keep CPU jobs independent of the surrounding window in canonical mode.
+    bool canonical_cpu = false;
     ResidencyState residency;            // on-card count, all_on_card flag, and [layer * n_expert + e] mask
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
@@ -170,7 +172,8 @@ struct TierExperts::Impl {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || residency.on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
-            if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
+            // A canonical job holds a single activation row.
+            if (canonical_cpu || j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 const int miss = j < 0 ? nm++ : job_miss[(size_t) j];
                 missed[miss] = e;
                 j = nj++;
@@ -423,6 +426,11 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const Geometry& g = m.geo();
     const int n_layers = (int) m.pack().experts.size();
     const int rows_cap = m.window_rows();
+    // The canonical path requires RAM/card residency without a peer or file tier.
+    if (m.canonical_experts() && (m.slots() != 1 || m.tp2() || !tier.peers().empty() || tier.reads_open() || tier.route_lossy())) {
+        err = "canonical expert execution requires one card, one slot and lossless RAM/VRAM placement";
+        return nullptr;
+    }
     if (rows_cap < kRows || rows_cap > kBatchCap || g.n_used > 16 || n_layers > 0xff + 1) {
         err = "mistral5: the experts off the card do not fit this geometry";
         return nullptr;
@@ -430,6 +438,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
+    p.canonical_cpu = m.canonical_experts();
     p.n_layers = n_layers;
     p.n_expert = g.n_expert;
     p.k = g.n_used;

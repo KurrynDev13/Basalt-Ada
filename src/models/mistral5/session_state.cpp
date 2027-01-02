@@ -519,6 +519,9 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
 // without words is from before there were any, and may be of either format.
 bool Session::disk_identity_extra(std::string& out) const {
     out = std::string("kv ") + kv_name(m_.kv_fmt());
+    // Do not restore disk checkpoints produced with different expert arithmetic.
+    if (m_.flags().mxfp4_expert_parity)
+        out += m_.canonical_experts() ? " expert-parity-canonical" : " expert-parity";
     return true;
 }
 

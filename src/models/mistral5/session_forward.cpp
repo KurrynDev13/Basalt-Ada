@@ -566,7 +566,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
     if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
-        if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
+        if (!m_.canonical_experts() && ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
             bk::router_logits_3072(x, mw.router.w, rows, w.rlog, stream_);
         else
@@ -589,15 +589,31 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
+    bk::NativeExpertLayout L = m_.pack().experts[(size_t) mw.layer].layout;
+    L.colmajor_down = m_.tier() && m_.tier()->fmt(mw.layer).sparse_down;
+    L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
+    if (m_.canonical_experts()) {
+        // Quantize one row and keep each launch below the staged multi-entry path.
+        // The ten routing choices use the same two groups, whatever the window width.
+        for (int r = 0; r < rows; ++r) {
+            bk::quantize_q8_1_rows(w.lat + (size_t) r * LT, 1, LT, w.exq, stream_, false);
+            for (int j = 0; j < k; j += 5) {
+                const int n = std::min(5, k - j);
+                const size_t pair = (size_t) r * k + j;
+                bk::moe_plan(ids + pair, 1, n, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start,
+                             w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+                bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok,
+                                          n, n, w.exq, w.ex_scr, w.ex_rows + pair * LT, stream_);
+            }
+        }
+        return;
+    }
     if (rows <= kSoloRows && k == 10 && g_.n_expert == 512 && LT == 768) {
         moe_plan_q8(ids, rows, ex.tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     } else {
         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
         bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     }
-    bk::NativeExpertLayout L = m_.pack().experts[(size_t) mw.layer].layout;
-    L.colmajor_down = m_.tier() && m_.tier()->fmt(mw.layer).sparse_down;
-    L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
                               w.ex_scr, w.ex_rows, stream_);
