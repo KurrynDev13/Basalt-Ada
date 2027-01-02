@@ -1,6 +1,8 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
 
+#include <utility>
+
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -364,6 +366,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
         fit.chunk = prefillp::long_chunk(d, span, std::numeric_limits<int>::max(), free_b, long_margin);
         if (fit.chunk > prefillp::kMaxChunk && !m_.prompt_host().reserve_engram(fit.chunk)) fit.chunk = prefillp::kMaxChunk;
     }
+    const int single = fit.chunk;
     // two chunks a pass where they hold more tokens than the one chosen above
     if (!beside && !retained)
         if (const int c = prefillp::plan_pair(d, free_b, margin, span, fit.chunk); c && dual_prompt_ok(span, c, rows_after, text_prompt))
@@ -372,7 +375,8 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
     const auto narrower = [&](int cap) {
         return cap > prefillp::kMaxChunk ? prefillp::long_chunk(d, span, cap, ~0ull, 0) : prefillp::narrower_chunk(cap);
     };
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = narrower(cap)) {
+    bool one_chunk = false;   // a pair's buffers did not open: back to the longest single chunk
+    for (int cap = fit.chunk, next = 0; cap >= prefillp::kMinChunk; cap = next ? std::exchange(next, 0) : narrower(cap)) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
@@ -396,7 +400,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
             cudaGetLastError();   // a larger size that did not fit left its error behind
             const bool pairs = dual_prompt_ok(span, cap, rows_after, text_prompt);
             unpaired_cap_ = pairs ? 0 : cap;
-            if (pairs) {
+            if (pairs && !one_chunk) {
                 // If KV growth or allocator overhead left free VRAM just shy of the dual-chunk threshold,
                 // borrow the deficit from any remaining segmented tier slots before trying to enable dual.
                 const uint64_t want_free = prefillp::dual_enable_free_bytes(d, cap, after, margin);
@@ -411,6 +415,13 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
                     }
                 }
                 if (!prefill_->try_enable_dual(after, margin)) {
+                    if (single > cap) {
+                        prefill_.reset();
+                        cudaGetLastError();
+                        one_chunk = true;
+                        next = single;
+                        continue;
+                    }
                     // Failed setup freed its dual buffers; if a retained read-ahead pool pushed free memory below the
                     // single-chunk budget, rebuild a clean Prefill so non-dual runs keep baseline headroom.
                     bool still_fits = true;
