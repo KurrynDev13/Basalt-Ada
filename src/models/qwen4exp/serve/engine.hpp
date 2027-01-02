@@ -798,6 +798,7 @@ private:
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
     uint64_t slot_preempt_room_wanted(int b, int64_t positions, int64_t prompt_tokens,
                                       const basalt::model::ModelSession* const* idle, int n_idle);
+    bool set_home_read(const PfPart& p);   ///< sets the prompt path up for a read with every expert in its slot; false: it is not
     std::optional<uint64_t> own_chunk_shortfall(int64_t chunk, int64_t tokens);   ///< no result if ownership is unavailable
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);

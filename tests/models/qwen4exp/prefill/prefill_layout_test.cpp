@@ -83,12 +83,12 @@ int main(int argc, char** argv) {
         qs.kv_int8 = true;
         qs.n_pages = 1024;
         ss.qsa_states = &qs;
-        for (int64_t stream_min : {int64_t{1024}, int64_t{6144}}) {
+        for (int64_t stream_min : {int64_t{256}, int64_t{1024}, int64_t{6144}}) {
             Prefill::set_stream_all_min(stream_min);
-            for (int ring : {9, 40, 256, 384}) {
+            for (int ring : {0, 9, 40, 256, 384}) {
                 Prefill::set_ring_depth(ring);
                 uint64_t prev_need = 0;
-                for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 32768}) {
+                for (int64_t T : {1, 63, 255, 256, 257, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 32768}) {
                     const uint64_t need = Prefill::bytes_needed(g, ss, T);
                     if (need < prev_need) {
                         ++fails;

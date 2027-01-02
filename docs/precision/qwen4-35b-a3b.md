@@ -300,6 +300,11 @@ Scored over the full [quality suite](quality-suite.md) (`417` conversations, `20
 
 Paired on the same rows, fused int8 v2 against MMQ is `dKLD +0.000039 ± 0.000032` and `dtop-1 -0.005 ± 0.004` points over all 417 conversations (`+0.0020 ± 0.0013` KLD and `-0.25 ± 0.18` points on the 7 long-prompt conversations, 3 lower and 4 higher, within 95% CI); the 410 shorter conversations match identically.
 
+On one card a prompt read of 256 tokens or more takes the fused int8 path too where every expert is on the card and the read's buffers
+fit in the free VRAM (not under `--reproducible`); the other reads take it from 2,048 tokens on by default, later on a slower link or
+with a second card. Against the path it replaces there, over the suite's conversations up to 5,120 tokens (RTX 3090):
+the 339 with prompts under 256 tokens are byte-identical, and the 71 longer ones move by `+0.000617 ± 0.000328` KLD and `-0.074 ± 0.060` points top-1.
+
 ### Native GGUF `UD-IQ3_XXS` (AVX-512 IQ gate/up rows without VBMI)
 
 Scored over the [quality suite](quality-suite.md) (`410` of `417` conversations, the ones that fit `--max-context 5120`, `201,448` assistant rows, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing `main` (`d45ef318c`) against this change (`3e3c3912e`) on the same `UD-IQ3_XXS` pack, on a CPU with AVX-512 F/BW/VL/DQ/VNNI and no VBMI. Gate/up rows are `IQ3_XXS` in layers 0-23 and `IQ3_S` in layers 32-39 (`IQ4_XS` in layers 24-31, unchanged). The expert cache is capped at `3,000` MiB, so non-resident experts run on the CPU tier: on `main` through the AVX2 rows, with this change through the AVX-512 rows.

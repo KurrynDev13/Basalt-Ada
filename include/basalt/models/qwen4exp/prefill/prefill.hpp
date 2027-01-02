@@ -178,6 +178,14 @@ public:
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
+    /// The size for a read that finds every expert in its slot: nothing streams, so the link does not count, and the
+    /// fused kernels with their grouping on the GPU beat the routed path from short chunks on.
+    static constexpr int64_t kStreamAllMinResident = 256;
+    /// The layouts made from now on are for such a read; false when the fused int8 kernels do not cover the pack.
+    static bool set_resident_read(bool on);
+    /// The size the current layout was made with, which its chunks follow, and the one the next layout takes.
+    int64_t layout_stream_min() const;
+    static int64_t stream_min_now();
     /// Some adapter changes routed experts: the layouts made from now on hold the buffers of their unfused path.
     static void set_adapted_experts(bool on);
 
