@@ -174,6 +174,7 @@ public:
     int64_t mapped_base() const { return cache_.mapped_bytes() + (ext_partial_lend() ? ext_.mapped_bytes() : 0); }
     /// Queue up to n displaced copies for free slots after launch. They land at the next settle().
     void refill(int n);
+    bool refilling() const { return refill_; }   ///< slots may be empty that refill() still fills
     int64_t mapped_ext() const { const int64_t m = ext_.mapped_bytes(); return m > (int64_t) ext_lent_bytes_ ? m - (int64_t) ext_lent_bytes_ : 0; }
     bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
     bool reclaim_to(int64_t boundary, std::string& err);

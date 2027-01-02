@@ -559,7 +559,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     if (failed(err)) return false;
     if (!p.off && p.tables) return true;
     p.nap.wake();
-    if (draft) {
+    if (draft && (p.copies.active() || !p.tier->refilling())) {   // planned once a request, for what a full tier lacks
         const uint64_t before = p.copies.epoch();
         if (!p.copies.advance(*p.tier, err)) return false;
         if (p.copies.epoch() != before) p.tables = false;

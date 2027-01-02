@@ -153,7 +153,7 @@ struct ExpertTierSpec {
     int mxfp4_sector_layers = 0;
     bool weight_home_copies = false;        ///< distribute elastic ext_ copy slots by layer_weights when homes_.main > 0
     bool prefer_copy_on_cold_tie = false;   ///< prefer evicting a cold ext_ copy slot over a base home on equal capacity
-    bool refill_beside_windows = false;     ///< the model calls refill() behind its windows: displaced ext_ copies come back there, a
+    bool refill_beside_windows = false;     ///< the model calls refill() behind its windows: the copies a loan displaced come back there, a
                                             ///< few a window (with experts in the file, whose reads move RAM places, all at once)
     /// Pool replicas may share one canonical RAM region holding every expert (see ExpertTier::shared_*):
     /// set only by a model whose copies-only complete RAM tier needs no write-back into RAM. Off: private tier.
