@@ -301,7 +301,7 @@ void ExpertTier::lend_all() {
     phys_.clear();
     live_.clear();
     base_cap_.clear();
-    lent_bytes_ = 0;
+    lent_bytes_ = loan_used_ = loan_dirty_ = 0;
     ++backing_epoch_;
     cache_.close();
     close_fetch_scratch();

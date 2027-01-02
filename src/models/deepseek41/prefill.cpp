@@ -121,8 +121,7 @@ public:
             if (!cd.batch_open) return false;
             auto buf = [&](auto*& p, size_t count) {
                 void* v = nullptr;
-                if (cudaMalloc(&v, count * sizeof(*p)) != cudaSuccess) return false;
-                cd.allocs.push_back(v);
+                if (!m_.prompt_buffer(&v, count * sizeof(*p), cd.allocs)) return false;
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
@@ -155,7 +154,7 @@ public:
             const EngramInfo& en0 = m_.pack().engram;
             if (!en0.layers.empty()) {
                 cd.stage_raw_bytes = (size_t) cap_ * (size_t) en0.hash.n_cols() * en0.row_bytes;
-                if (cudaMalloc((void**) &cd.stage_raw, cd.stage_raw_bytes) != cudaSuccess) {
+                if (!buf(cd.stage_raw, cd.stage_raw_bytes)) {
                     err = "out of device memory for the Engram rows";
                     return false;
                 }

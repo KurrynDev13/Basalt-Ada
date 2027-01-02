@@ -782,6 +782,14 @@ int main() {
                     const uint64_t mapped = loan.slots_by_card()[0].bytes;
                     CHECK(loan.lend(avail - loan.free_floor() + mapped - seg, /*scratch=*/true));
                     CHECK(loan.slots() == first_empty);
+                    // buffers out of the loan: one after the other, none past its end, all of it again after a reset, none without it
+                    const uint64_t lent = loan.lent_bytes();
+                    uint8_t* const a = (uint8_t*) loan.loan_take(1);
+                    CHECK(lent > 8192 && !loan.loan_take(0) && !loan.loan_take(~0ull) && a == loan.lent_data() && (uint8_t*) loan.loan_take(4096) == a + 4096);
+                    CHECK(loan.loan_left() == lent - 8192 && loan.loan_take(lent - 8191) == nullptr);
+                    CHECK(loan.loan_left() == lent - 8192);
+                    loan.loan_reset();
+                    CHECK(loan.loan_left() == lent && loan.loan_take(lent) == a && loan.loan_left() == 0);
                     int retained = 0;
                     for (int e = 0; e < kExperts; ++e) {
                         if (loan.locate(first_empty - 1, e).dev) ++retained;
@@ -790,8 +798,18 @@ int main() {
                     CHECK(retained == 1);
                     CHECK(loan.locate(first_empty - 1, kExperts - 1).dev != nullptr);
                     CHECK(loan.reclaim(err, /*restore=*/true));
+                    CHECK(loan.loan_left() == 0 && loan.loan_take(1) == nullptr);
                     for (int e = 0; e < kExperts; ++e)
                         CHECK(loan.locate(first_empty, e).dev != nullptr);
+                    // what a buffer left in the loan is cleared when the loan ends
+                    CHECK(core::device_memory(-1, avail, total, err));
+                    CHECK(loan.lend(avail - loan.free_floor() + mapped - seg, /*scratch=*/true));
+                    std::vector<uint8_t> left((size_t) loan.lent_bytes(), 1);
+                    void* const b = loan.loan_take(left.size());
+                    CHECK(b && cudaMemset(b, 0xff, left.size()) == cudaSuccess);
+                    CHECK(loan.reclaim(err, /*restore=*/false));
+                    CHECK(b && cudaMemcpy(left.data(), b, left.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(std::all_of(left.begin(), left.end(), [](uint8_t v) { return v == 0; }));
                 } else {
                     CHECK(false);
                 }

@@ -15,6 +15,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
         reopen_plan_ = 0;
     }
+    if (m_.loan_holder() != this) end_loan();
     in_prompt_ = r.more;
     if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
         std::string err;
@@ -46,7 +47,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool kept = open_prompt_path(plan_tokens);
             // Grow the caches before measuring how much room to borrow for prompt workspaces.
             if (!ensure_positions(r.pos + (ride_chunk(plan_tokens) ? std::max(r.total_tokens, r.n_tokens) : r.n_tokens), err)) return positions_failed(err);
-            if (!prefill_ && !kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
+            if (!prefill_ && !kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens), /*in_loan=*/true);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -67,7 +68,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 }
                 err.clear();
                 short_prompt_ = false;
-                lend_tiers(prefill_lend_bytes(plan_tokens));
+                lend_tiers(prefill_lend_bytes(plan_tokens), !m_.loan_holder());   // a loan did not do: unmap
                 if (!make_prefill_fit(plan_tokens, err)) {
                     err.clear();
                     lend_tiers();
@@ -175,6 +176,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     }
     vision::Image& img = image_->picture;
     if (!vision::decode_image(data, bytes, img, err)) return {model::Status::Error, err};
+    end_loan();   // the encoder takes the tier's room, and images_done ends every loan
     // The encoder's weights and this picture's work buffers go above the VRAM reserve: in what the tier's extra copies
     // leave, else in the room of all its copies; images_done gives it back. The room is read on the encoder's card.
     const auto above_floor = [&] {
@@ -234,6 +236,7 @@ void Session::images_done() {
     }
     if (!vis_borrowed_) return;
     vis_borrowed_ = false;
+    end_loan();
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     vis_.reset();
     std::string e;
@@ -258,6 +261,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     sync_rewind(pos);
     settle_tier();
     std::string err;
+    if (m_.loan_holder() != this) end_loan();
     if (n_rows > prefillp::kShortPrompt) release_short_prompt();
     if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
     reopen_plan_ = 0;
@@ -268,7 +272,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!prefill_ && !make_prefill_fit(n_rows, err)) {
         err.clear();
         short_prompt_ = false;
-        lend_tiers(prefill_lend_bytes(n_rows));
+        lend_tiers(prefill_lend_bytes(n_rows), /*in_loan=*/true);
         if (!make_prefill_fit(n_rows, err)) {
             err.clear();
             lend_tiers();
@@ -331,6 +335,9 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         }
         free_b = std::min(free_b, f);
     }
+    core::ExpertTier* const lender = nc_ == 1 ? ops_->expert_tier(why) : nullptr;
+    const uint64_t beside_loan = free_b;
+    if (lender) lender->loan_reset(), free_b += lender->loan_left();
     // the reserve stays free through the read: the chunk halves to fit above it
     std::string te;
     uint64_t floor_b = 0;
@@ -379,7 +386,11 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
             std::string w;
-            fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            fits = core::device_memory(m_.card_device(c), f, total_b, w);
+            // with a loan out its rest is the margin, but only where the buffers went into it: one allocated beside it took the reserve
+            const uint64_t rest = lender ? lender->loan_left() : 0;
+            if (rest && f + kBesideLoan >= beside_loan) f += rest;
+            fits = fits && f >= after;
             left = f;
         }
         if (fits) {
@@ -396,6 +407,11 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
             return true;
         }
         prefill_.reset();
+        if (lender && lender->lent_bytes()) {
+            core::OnDevice here(m_.card_device(0));
+            cudaDeviceSynchronize();   // its buffers' clears may still run
+            lender->loan_reset();
+        }
         cudaGetLastError();   // nor is its error the next size's: the first kernel launched there would end the engine with it
         if (!e.empty()) err = e;
         if (cap > prefillp::kMaxChunk)
@@ -428,30 +444,59 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
     std::string e;
     const core::ExpertTier* const t = ops_->expert_tier(e);
     const bool ahead = nc_ == 1 && !(t && t->peer()) && !m_.prompt_host().ring;
-    return prefillp::chunk_bytes(d, c, tokens) + (ahead ? prefillp::stq_ahead_bytes(d, std::min(c, tokens)) : 0) + prefillp::kMargin + (256ull << 20);
+    return prefillp::chunk_bytes(d, c, tokens) + (ahead ? prefillp::stq_ahead_bytes(d, std::min(c, tokens)) : 0) + kLendBeside;
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
-// When need_bytes > 0 and segmented VMM lending is active, unmap only enough tail segments for the prompt
-// workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise.
-void Session::lend_tiers(uint64_t need_bytes) {
+// When need_bytes > 0 and segmented VMM lending is active, lend only enough tail segments for the prompt
+// workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise. With `in_loan` the
+// buffers may go into the lent part itself.
+void Session::lend_tiers(uint64_t need_bytes, bool in_loan) {
+    m_.loan_holder() = nullptr;
     std::string te;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) {
-            if (need_bytes > 0 && t->partial_lend() && t->lend(need_bytes)) continue;
+            if (t->lent_bytes()) (void) t->reclaim(te);   // a loan that was too small: nothing stands in it
+            if (need_bytes > 0 && t->partial_lend()) {
+                // On one card the tail stays mapped and the buffers go into it: no unmapping, allocating and freeing of
+                // gigabytes around a read. The loan has to hold them all. The margin may be part of it: beside
+                // it a read makes streams and events, and its kernels' first launch takes from the reserve, as a decode window's does.
+                // Where the caches took the reserve, unmapping gives it back and a loan would not; and with more free above the reserve
+                // than that margin the loan would be too small for the buffers, as it counts what is free.
+                uint64_t free_b = 0, total_b = 0;
+                const bool reserve = in_loan && core::device_memory(-1, free_b, total_b, te) && free_b + kBesideLoan >= t->free_floor() &&
+                                     free_b <= t->free_floor() + kLendBeside;
+                if (reserve && nc_ == 1 && !t->peer() && t->lend(need_bytes, /*scratch=*/true)) {
+                    if (!t->lent_bytes()) continue;
+                    if (t->lent_bytes() + kLendBeside >= need_bytes) {
+                        m_.loan_holder() = this;
+                        continue;
+                    }
+                    (void) t->reclaim(te);
+                }
+                if (t->lend(need_bytes)) continue;
+            }
             t->lend_all();
         }
     }
 }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {
-    for (int pass = 0;; ++pass) {
+    for (bool ended = false, dropped = false;;) {
         int c = 0;
         while (c < nc_ && op_[(size_t) c]->ensure_positions(positions, err)) ++c;
         if (c == nc_) return true;
+        // a prompt's buffers in the tier's loan keep the tier from giving the caches room: the read opens its own again behind them
+        if (!ended && m_.loan_holder() && !op_[(size_t) c]->kv_pool_short()) {
+            ended = true;
+            end_loan();
+            err.clear();
+            continue;
+        }
         // a kept prompt workspace's copy-ahead buffer is room the caches may have: once, then the growth is tried again
-        if (pass || !prefill_ || !prefill_->drop_ahead()) return false;
+        if (dropped || !prefill_ || !prefill_->drop_ahead()) return false;
+        dropped = true;
         basalt::log::info("basalt deepseek41", "copies ahead given back: the caches need their room at %lld positions",
                           (long long) positions);
         err.clear();
@@ -464,11 +509,13 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 model::Result Session::prompt_failed(const std::string& err, model::Status status) {
     in_prompt_ = false;
     reopen_plan_ = 0;
+    if (m_.loan_holder() != this) end_loan();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         cudaStreamSynchronize(stream_on(c));
     }
     const bool owns_shared = m_.short_prompt_holder() == this || (prefill_ && prefill_ == m_.shared_prefill());
+    if (m_.loan_holder() == this) m_.loan_holder() = nullptr;
     if (prefill_) {
         prefill_->detach();
         prefill_.reset();
@@ -557,6 +604,14 @@ void Session::release_short_prompt() {
     m_.clear_shared_prefill();
 }
 
+// Whoever needs the tier while a read has its buffers in the loan closes that read's first: its next chunk opens them again.
+void Session::end_loan() {
+    Session* const holder = static_cast<Session*>(m_.loan_holder());
+    if (!holder) return;
+    if (holder->prefill_) holder->prefill_->cancel_ahead();
+    holder->close_prompt_path(/*reset_prompt=*/false);
+}
+
 // A short read's workspaces stay for the next one: the tier planned for them.
 void Session::close_prompt_path(bool reset_prompt) {
     if (reset_prompt) in_prompt_ = false;
@@ -570,11 +625,13 @@ void Session::close_prompt_path(bool reset_prompt) {
         }
         return;
     }
+    if (m_.loan_holder() != this) end_loan();   // the reclaim below ends every loan
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         cudaStreamSynchronize(stream_on(c));
     }
     const bool owns_shared = m_.short_prompt_holder() == this || (prefill_ && prefill_ == m_.shared_prefill());
+    if (m_.loan_holder() == this) m_.loan_holder() = nullptr;
     if (prefill_) {
         prefill_->detach();
         prefill_.reset();

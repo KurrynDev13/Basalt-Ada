@@ -516,9 +516,8 @@ private:
     template <class P>
     bool alloc(P** p, size_t bytes) {
         void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
+        if (!m_.prompt_buffer(&v, bytes, allocs_)) return false;
         cudaMemset(v, 0, bytes);
-        allocs_.push_back(v);
         *p = (P*) v;
         return true;
     }

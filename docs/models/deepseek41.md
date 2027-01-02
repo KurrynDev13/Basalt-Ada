@@ -157,6 +157,8 @@ modes it runs.
   a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
   order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and
   leaves the rest closed until room returns.
+  On one card a read whose buffers need less than the whole tier leaves the lent part mapped and lays them into it, which saves
+  unmapping, allocating and freeing gigabytes around it; what they used is cleared when it goes back to the tier.
 - On one integrated GPU with all-STQ experts spilling directly to SSD, the read keeps the extra experts that fit beside
   its workspace, KV growth and memory reserve. With virtual memory it can release just the tail of that allocation.
   Returning to decode reuses the weights in compatible slots and reads the remaining experts from disk.

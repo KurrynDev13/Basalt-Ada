@@ -49,7 +49,6 @@ struct Card {
         }
         if (stage_free) { cudaEventDestroy(stage_free); stage_free = nullptr; }
         if (stage_ready) { cudaEventDestroy(stage_ready); stage_ready = nullptr; }
-        if (stage_raw) { cudaFree(stage_raw); stage_raw = nullptr; }
         if (stage_st) { cudaStreamDestroy(stage_st); stage_st = nullptr; }
     }
 };

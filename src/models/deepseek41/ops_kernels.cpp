@@ -327,7 +327,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.adapter = &adapter_;
     auto& shared = m_.shared_attn_batch(card_);
     int& shared_cap = m_.shared_attn_batch_cap(card_);
-    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens);
+    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens) && !m_.loan_holder();   // one in the tier's loan ends with the read
     const bool shared_idle = !shared || shared.use_count() == 1;
     if (cacheable && shared && shared_idle && shared_cap >= max_tokens) {
         shared->rebind(c);
@@ -371,7 +371,7 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         return false;
     }
     if (!ensure_positions(pos + T, err)) return false;
-    if (lent_here_) {
+    if (lent_here_ && !m_.loan_holder()) {   // not under a read's buffers: after it
         // the caches took the tier's slots: what is left above the reserve goes back to it now, as no prompt path
         // closes after a short read
         lent_here_ = false;
@@ -453,6 +453,11 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             pool_short_ = false;
             backed_positions_ = positions;
             return true;
+        }
+        if (tier_ && tier_->lent_bytes()) {   // a prompt's buffers stand in the tier's loan: the session ends it first
+            pool_short_ = false;   // the pool has the room, the card has not
+            err = e;
+            return false;
         }
         if (attempt == 0 && tier_) {
             cudaDeviceSynchronize();
