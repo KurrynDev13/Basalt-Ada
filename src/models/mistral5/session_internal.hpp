@@ -394,8 +394,9 @@ private:
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
-    /// `choose`: a prompt chunk's choices and latents only, its experts run with the pass's (PromptPath::experts_pass).
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool choose = false);
+    /// `choose`: a prompt chunk's choices and latents only, its experts run with the pass's (PromptPath::experts_pass). `behind`: a routed
+    /// read's experts are only sent for, their products run in moe_finish (PromptPath::mixer_first).
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool choose = false, bool behind = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);

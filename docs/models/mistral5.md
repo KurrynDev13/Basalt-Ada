@@ -77,8 +77,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
   routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
-  both end together. Where the card has no room for the read's buffers beside a staging of two halves of 128 experts, halves of
-  64 are tried before the read is left to a pass. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
+  both end together. While the card works towards a layer's choices the link already brings the experts that layer most likely
+  needs, by the reads before, as many as fit into the time the link was free there. The mixer beside the experts reads the same
+  input, so it runs while they arrive. Where the card has no room for the read's buffers beside that staging, it is tried without
+  the experts ahead and then with half the room for a layer's own, before the read is left to a pass.
+  The expert copies on the card stay where they are. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
   off-card expert in. A pass's copies have their own measured time, as they run back to back, and what the last pass borrowed from the
   card's copies counts among them. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
