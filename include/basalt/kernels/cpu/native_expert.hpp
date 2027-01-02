@@ -53,11 +53,13 @@ struct NativeFmt {
     /// mxfp4_512_sparse_down_rows from the FP32 h and not native_down_rows (which reads block rows); set by the owner of
     /// the blobs after permuting them (AVX-512 only).
     bool sparse_down = false;
+    /// Select the CUDA-ordered MXFP4 arithmetic only when requested by the owning model.
+    bool mxfp4_expert_parity = false;
 };
 
 /// True only for the 768 x 4096 column-major geometry qualified by the CUDA-order Q8 sparse down kernel.
 inline bool native_mxfp4_sparse_q8(const NativeFmt& f) {
-    return f.sparse_down && f.relu2_cap == 16.f && f.up_type == GGML_TYPE_MXFP4 &&
+    return f.mxfp4_expert_parity && f.sparse_down && f.relu2_cap == 16.f && f.up_type == GGML_TYPE_MXFP4 &&
            f.d_type == GGML_TYPE_MXFP4 && f.gu_act == GGML_TYPE_Q8_0 && f.d_act == GGML_TYPE_Q8_0 &&
            f.n_embd == 768 && f.n_ff == 4096 && f.n_ffk == f.n_ff;
 }

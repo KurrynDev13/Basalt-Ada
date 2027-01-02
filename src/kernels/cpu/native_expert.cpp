@@ -361,7 +361,8 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 
 // Limit the correction to the supported MXFP4 gateless geometry.
 static bool mxfp4_cuda_order_up(const NativeFmt& f) {
-    return mxfp4_relu2_geometry(f.up_type, f.n_embd, f.n_ff, f.relu2_cap) && f.gu_act == GGML_TYPE_Q8_0;
+    return f.mxfp4_expert_parity && mxfp4_relu2_geometry(f.up_type, f.n_embd, f.n_ff, f.relu2_cap) &&
+           f.gu_act == GGML_TYPE_Q8_0;
 }
 
 // Match the GPU's Q8_1 tie rule and finite scale, storing only the scale and codes needed by the CPU.

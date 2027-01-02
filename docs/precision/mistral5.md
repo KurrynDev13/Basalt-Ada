@@ -70,6 +70,19 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
   Single rows of small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision).
 
+## Optional MXFP4 expert arithmetic parity
+
+`--mxfp4-expert-parity` is off by default. It selects the CUDA-ordered CPU up projection and the common
+ReLU2 activation for the supported 768 x 4096 MXFP4 experts on one card with an AVX2 CPU. Where the
+column-major sparse down layout is available, the CPU down projection uses Q8 activation codes and the
+GPU reduction order instead of the original FP32 sparse path. Other down layouts retain their arithmetic;
+the startup log reports how many layers use the aligned sparse down path.
+
+This is useful for comparisons with different RAM/VRAM placements and numerical debugging. It is
+independent of `--reproducible`, and does not guarantee bitwise identity for arbitrary inputs, prompt
+paths, or full requests. It costs decode throughput. See the paired quality and performance evidence
+for the exact configuration before enabling it. With the option omitted, the original expert arithmetic is used.
+
 ## Quality against the reference
 
 The reference is the release in Mistral's vLLM fork (commit `16916ca8d880553d3fa46e40715654c1b6d2f2c3`, torch 2.14.0 with CUDA 13.0,

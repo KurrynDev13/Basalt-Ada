@@ -23,6 +23,8 @@
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/mxfp4_relu2.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/log.hpp"
@@ -475,6 +477,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const Geometry& g = pack_.geo;
     local_geo_ = g;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
+    // Keep the opt-in within the qualified expert geometry and single-card execution path.
+    if (req.mxfp4_expert_parity) {
+        if (req.gpus.cards.size() != 1 || !kernels::cpu::cpu_avx2_ok() || pack_.experts.empty() ||
+            !all_mxfp4(pack_.experts, (int) pack_.experts.size()) ||
+            !kernels::mxfp4_relu2_geometry(pack_.experts.front().gu_type, g.n_latent, g.n_ff_exp, g.clamp))
+            return fail("--mxfp4-expert-parity requires one GPU, AVX2 and 768 x 4096 MXFP4 experts with cap 16");
+        for (ExpertLayer& el : pack_.experts) el.layout.mxfp4_expert_parity = true;
+        basalt::log::info("basalt mistral5", "MXFP4 expert parity: enabled");
+    }
     const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer && !tensor)
         return fail("a second card runs in --gpu-mode peer or --gpu-mode tensor");
@@ -665,6 +676,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     core::ExpertTierSpec s;
     s.area = "basalt mistral5";
     s.name = "mistral5";
+    s.mxfp4_expert_parity = req.mxfp4_expert_parity;
     s.lead_quantizer = true;   // the decode experts' activations: bk::native_quantize_q8_1 (session_forward.cpp)
     s.n_layers = layers;
     s.n_expert = g.n_expert;
@@ -813,6 +825,18 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     const bool decode_copies = automatic_copies(req) && !req.reproducible;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, decode_copies, err)))
         return {model::Status::Error, "mistral5: " + err};
+    if (req.mxfp4_expert_parity) {
+        // The aligned sparse down kernel only applies to the column-major representation.
+        int aligned_down = 0;
+        for (size_t l = 0; l < pack_.experts.size(); ++l)
+            aligned_down += kernels::cpu::native_mxfp4_sparse_q8(tier_->fmt((int) l)) ? 1 : 0;
+        if (aligned_down != (int) pack_.experts.size())
+            basalt::log::warn("basalt mistral5", "MXFP4 expert parity: aligned sparse down on %d/%zu layers",
+                              aligned_down, pack_.experts.size());
+        else
+            basalt::log::info("basalt mistral5", "MXFP4 expert parity: aligned sparse down on %d/%zu layers",
+                              aligned_down, pack_.experts.size());
+    }
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     prompt_peer_windows_ = !tier_->peers().empty() && !req.reproducible && !req.diag_tier_frozen &&
                            prompt_peer_resident(tier_->gpu_slots(), (int64_t) pack_.geo.n_expert * pack_.geo.n_moe,

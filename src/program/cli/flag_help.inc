@@ -252,6 +252,7 @@
 "  --draft-log FILE     one line per decode window for draft-policy study\n"
 "  --reproducible       decisions use fixed costs instead of measured times, so greedy requests replayed\n"
 "                       one at a time repeat their text and expert placement (benchmarks)\n"
+"  --mxfp4-expert-parity  opt in to aligned CPU/GPU MXFP4 expert arithmetic (default off)\n"
 "  --force-zero-doorbell  TEST: every decode window on the zero-doorbell graph; the routed\n"
 "                       experts not in VRAM drop out, so the output is wrong (serve path)\n"
 "  --ppl-base FILE      llama.cpp KL-divergence base for ppl= requests (wikitext KLD gate)\n"

@@ -566,7 +566,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const bool sw_v1 = v1;
     if constexpr (ACT == Act::Relu2) {
         if (!fused_relu2) {
-            const bool canonical = mxfp4_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap);
+            const bool canonical = L.mxfp4_expert_parity && mxfp4_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap);
             const dim3 gr((unsigned) ((nh + 255) / 256));
             if (sparse_dn && chain)
                 launch_dependent(relu2_q8_1_entries_kernel<true, true>, gr, s, (const float*) gate, (const float*) up, grp_start,

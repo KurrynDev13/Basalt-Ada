@@ -12,10 +12,10 @@
 
 namespace native_expert_parity_test {
 
-static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type) {
+static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type, bool parity = false) {
     constexpr int64_t GH = 768, GF = 4096;
     constexpr float cap = 16.f;
-    std::printf("gateless pair %d/%d\n", (int) up_type, (int) down_type);
+    std::printf("gateless pair %d/%d (parity %s)\n", (int) up_type, (int) down_type, parity ? "on" : "off");
     int failures = 0;
     cpu::NativeFmt f;
     std::string err;
@@ -24,8 +24,10 @@ static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type)
         return 1;
     }
     cpu::native_fmt_gateless(f, cap);
+    f.mxfp4_expert_parity = parity;
     auto L = basalt::kernels::native_expert_layout(up_type, down_type, GH, GF);
     basalt::kernels::native_expert_gateless(L, cap);
+    L.mxfp4_expert_parity = parity;
     if (L.bytes != f.bytes || L.down_off != f.down_off) {
         std::printf("gateless: the GPU layout (%zu, down at %zu) and the CPU's (%zu, down at %zu) disagree\n", L.bytes,
                     L.down_off, f.bytes, f.down_off);
@@ -104,7 +106,7 @@ static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type)
             cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, 211);
             cpu::native_gu_rows(f, blob.data(), a, n, fp, 211, (int) GF);
             for (int k = 0; k < n; ++k) {
-                const bool canonical = basalt::kernels::mxfp4_relu2_geometry(up_type, GH, GF, cap) && f.gu_act == GGML_TYPE_Q8_0 && cpu::cpu_avx2_ok();
+                const bool canonical = parity && basalt::kernels::mxfp4_relu2_geometry(up_type, GH, GF, cap) && f.gu_act == GGML_TYPE_Q8_0 && cpu::cpu_avx2_ok();
                 if (canonical) cpu::mxfp4_256_cuda_order_up_rows_reference(blob.data() + f.up_off, f.up_row, a + k, 1, rp, 0, (int) GF);
                 else cpu::native_down_rows(up, blob.data(), a + k, 1, rp, 0, (int) GF);
                 for (float& u : raw) {
@@ -704,6 +706,8 @@ int check_gateless(cudaStream_t s) {
     };
     int failures = check_relu2(s);
     for (const auto& pair : pairs) failures += gateless_pair(s, pair[0], pair[1]);
+    // Exercise both the default and opt-in arithmetic on the supported geometry.
+    failures += gateless_pair(s, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, true);
     return failures;
 }
 

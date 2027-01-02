@@ -699,6 +699,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
         if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
+        f.mxfp4_expert_parity = s_.mxfp4_expert_parity;
         if (f.bytes > el.blob_bytes) {
             err = s_.name + ": expert format size exceeds declared blob size at layer " + std::to_string(l);
             return false;
@@ -724,6 +725,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                 f.up_softcap = el.up_softcap;
                 f.gelu = el.gelu;
                 if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
+                f.mxfp4_expert_parity = s_.mxfp4_expert_parity;
                 if (f.bytes > blob_bytes_at(l, e)) {
                     err = s_.name + ": per-expert format size exceeds declared blob size at layer " + std::to_string(l);
                     return false;

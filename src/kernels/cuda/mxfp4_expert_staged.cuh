@@ -342,7 +342,7 @@ native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, 
                 const float u = tile[32 * warp + lane];
                 // Keep the fused and separate activation bitwise identical on the Nano geometry.
                 float h;
-                if (mxfp4_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap)) {
+                if (L.mxfp4_expert_parity && mxfp4_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap)) {
                     h = mxfp4_relu2_device(u);
                 } else {
                     const float r = u <= 0.0f ? 0.0f : fmaxf(L.relu2_cap * tanhf(u / L.relu2_cap), 0.0f);

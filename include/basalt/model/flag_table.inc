@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 28b071af5fe1f7c3447d3b8e75fcadff06d9c233eaa59a9b77882244062726f4
+// table sha256 aac7dd20b66899970c3a460e02cf8407e255399e4efa8c4fb8564c4094bd601b
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -101,6 +101,7 @@ BASALT_FLAG(model, "--model", String, true, false, 0x0, 0x0, 0, "", "", "basalt"
 BASALT_FLAG(more_samplers, "--more-samplers", Choice, true, false, 0x0, 0x0, 0, "on|off", "--more-samplers: on or off", "basalt")
 BASALT_FLAG(mtp_max_t, "--mtp-max-t", Int, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(mtp_window, "--mtp-window", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(mxfp4_expert_parity, "--mxfp4-expert-parity", Switch, false, false, 0x200, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ngram_draft, "--ngram-draft", Int, false, false, 0x4ff, 0x7ff, 0, "", "", "basalt")
 BASALT_FLAG(no_capture, "--no-capture", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(no_pool, "--no-pool", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")

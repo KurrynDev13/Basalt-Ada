@@ -112,6 +112,8 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
     if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, H, F, f, err) ||
         !cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, F, H, up, err)) throw std::runtime_error(err);
     cpu::native_fmt_gateless(f, 16.f);
+    if (f.mxfp4_expert_parity) throw std::runtime_error("parity must default to off");
+    f.mxfp4_expert_parity = true;
     up.down_off = f.up_off;
     if (f.gu_act != GGML_TYPE_Q8_0 || f.d_act != GGML_TYPE_Q8_0 ||
         f.act_bytes != H/32*34 || f.h_bytes != F/32*34 || !cpu::cpu_avx2_ok())
@@ -139,6 +141,8 @@ int expert(cudaStream_t s, const std::string& path, int layer, int id) {
     cpu::mxfp4_permute_down_colmajor(cm.data()+f.down_off, H, F);
     auto L=bk::native_expert_layout(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, H, F);
     bk::native_expert_gateless(L,16.f);
+    if (L.mxfp4_expert_parity) throw std::runtime_error("device parity must default to off");
+    L.mxfp4_expert_parity = true;
     if (L.bytes != f.bytes || L.down_off != f.down_off) throw std::runtime_error("CPU/GPU layout mismatch");
     auto Ls=L; Ls.colmajor_down=true;
     Device dw(w.size()), dc(cm.size()), dx(T*F*4), dq(T*F/32*36),

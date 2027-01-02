@@ -38,6 +38,8 @@ struct ExpertTierSpec {
     /// The main card quantizes an expert's input with kernels::native_quantize_q8_1: a second card quantizes the same way, so an
     /// expert gives the same rows on either card.
     bool lead_quantizer = false;
+    /// Carry the owning model's arithmetic choice to each CPU worker format.
+    bool mxfp4_expert_parity = false;
     int n_embd = 0;     ///< width of an expert's input (the layer's input, or the latent a model projects it to)
     int n_ff = 0;       ///< width of an expert's hidden layer
     std::vector<Layer> layers;
