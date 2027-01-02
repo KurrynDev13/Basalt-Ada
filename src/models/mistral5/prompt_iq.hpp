@@ -9,7 +9,7 @@
 
 namespace basalt::models::mistral5::iq {
 
-constexpr int kGroup = 32, kEntries = 1024, kFileEntries = 4096;
+constexpr int kGroup = 32, kEntries = 1024, kFileEntries = 4096, kMmqEntries = 8192;
 
 enum Home { Card, Ram, File };
 
@@ -19,6 +19,7 @@ struct Group {
     int32_t id[kGroup]{};
     int32_t start[kGroup + 2]{};
     unsigned long long ptr[kGroup]{};
+    unsigned long long down[kGroup]{};   // keep both pointer lists alive through the async copies
 };
 
 struct Plan {
