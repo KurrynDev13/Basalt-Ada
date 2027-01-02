@@ -129,8 +129,8 @@ with slices for every read over 320 rows:
 
 Paired, with the flag against without: mean KLD +0.00132 ± 0.00027, top-1 −0.23 ± 0.08 points. Since then the CPU computes
 the experts of few rows in a sliced pass: 40 texts (3,840 scored rows) against the build before on an 8 GB card gave a mean KL of
-0.0085 (0.0055 to 0.0126) and a PPL ratio of 1.0004 (0.9930 to 1.0064), where products changed in their last digit gave 0.0127 and
-1.0019. Also since then reads
+0.0085 (0.0055 to 0.0126), a PPL ratio of 1.0004 (0.9930 to 1.0064) and top-1 agreement of 97.5 % (96.9 to 98.1), where products
+changed in their last digit gave 0.0127, 1.0019 and 96.8 % (96.2 to 97.4). Also since then reads
 of up to 1,024 rows are not sliced ([prompt](../models/mistral5.md#prompt-and-decode)): with the flag they run routed where
 that fits, as they do without it, and no longer as decode windows. Scored on the same card, f0a841c90
 against 3c1651bee, 206 prompts of 325 to 1,019 tokens and the 96 tokens after each (19,776 rows), against full-precision
