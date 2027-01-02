@@ -91,17 +91,26 @@ __global__ void k_gather_f16_scalar(const uint16_t* __restrict__ x, const int32_
     dst[i] = x[(size_t) tok[r] * (size_t) n + (size_t) c];
 }
 
-__global__ void k_swiglu_interleaved_clamped_f16(const float* __restrict__ gu, uint16_t* __restrict__ h, int64_t n,
-                                                 float limit) {
+__device__ float as_f32(float v) { return v; }
+__device__ float as_f32(uint16_t v) { return __half2float(__ushort_as_half(v)); }
+
+template <class T>
+__global__ void k_swiglu_interleaved_clamped_f16(const T* __restrict__ gu, uint16_t* __restrict__ h, int64_t n, float limit) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float g = gu[2 * i], u = gu[2 * i + 1];
+    float g = as_f32(gu[2 * i]), u = as_f32(gu[2 * i + 1]);
     if (limit > 0.f) {
         g = fminf(g, limit);
         u = fminf(fmaxf(u, -limit), limit);
     }
+    g = fmaxf(g, -100.f);   // silu is zero there; of -infinity, where a sum left FP16, it would be NaN
     const float v = g / (1.f + expf(-g)) * u;
     h[i] = __half_as_ushort(__float2half_rn(v));
+}
+
+__global__ void k_widen_f16(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) dst[i] = as_f32(src[i]);
 }
 
 }  // namespace
@@ -141,10 +150,18 @@ void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_
     }
 }
 
-void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream) {
+template <class T>
+void swiglu_interleaved_clamped_f16(const T* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream) {
     const int64_t n = rows * n_ff;
     if (n <= 0) return;
     k_swiglu_interleaved_clamped_f16<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gu, h, n, limit);
+}
+template void swiglu_interleaved_clamped_f16(const float*, uint16_t*, int64_t, int, float, void*);
+template void swiglu_interleaved_clamped_f16(const uint16_t*, uint16_t*, int64_t, int, float, void*);
+
+void widen_f16(const uint16_t* src, float* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    k_widen_f16<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(src, dst, total);
 }
 
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,

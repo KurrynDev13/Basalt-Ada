@@ -206,6 +206,38 @@ void test_engram_dense_rows(dstest::Verdict& v, void* st) {
     v.expect(dmax < 1e-2 * big, "the tiles and the loop agree to the q8 quantization's error");
 }
 
+// The activation and the widening over an FP16 product result: the same as over its FP32 values, for every FP16 pattern but NaN, and with
+// the limit finite for the infinities as well.
+void test_f16_products(dstest::Verdict& v, void* st) {
+    std::vector<uint16_t> bits;
+    for (int b = 0; b < 0x10000; ++b)
+        if ((b & 0x7fff) <= 0x7c00) bits.push_back((uint16_t) b);
+    std::vector<uint16_t> gu16;   // every value once as a gate and once as an up value (3 does not divide their number)
+    for (size_t i = 0; i < bits.size(); ++i) gu16.push_back(bits[i]), gu16.push_back(bits[(i * 3 + 1) % bits.size()]);
+    const int64_t n = (int64_t) gu16.size();
+    Dev<uint16_t> d16(gu16), ha((size_t) n / 2), hb((size_t) n / 2);
+    Dev<float> d32((size_t) n);
+    widen_f16(d16.p, d32.p, n, st);
+    check(cudaStreamSynchronize((cudaStream_t) st), "FP16 rows sync");
+    const std::vector<float> wide = d32.down();
+    bool exact = true;
+    for (int64_t i = 0; i < n; ++i) {
+        const int b = gu16[(size_t) i], e = b >> 10 & 31, m = b & 1023;
+        const float a = e == 31 ? INFINITY : e ? std::ldexp((float) (1024 + m), e - 25) : std::ldexp((float) m, -24);
+        exact &= wide[(size_t) i] == (b & 0x8000 ? -a : a);
+    }
+    v.expect(exact, "FP16 rows widen exactly");
+    for (const float limit : {kLimit, 0.0f}) {
+        swiglu_interleaved_clamped_f16(d16.p, ha.p, 1, (int) (n / 2), limit, st);
+        swiglu_interleaved_clamped_f16(d32.p, hb.p, 1, (int) (n / 2), limit, st);
+        check(cudaStreamSynchronize((cudaStream_t) st), "FP16 activation sync");
+        const std::vector<uint16_t> h = ha.down();
+        v.expect(h == hb.down(), "the SwiGLU of FP16 gate and up values");
+        if (limit > 0)
+            v.expect(std::all_of(h.begin(), h.end(), [](uint16_t b) { return (b & 0x7c00) != 0x7c00; }), "the clamped SwiGLU is finite past FP16");
+    }
+}
+
 // The second card's STQ products over a mixed-rate PAIR1 layer at the real geometry: the same experts the main card
 // would run fused (<= 24 rows) or FP16-dequant + GEMM (> 24 rows), some of their blobs on the peer card, some in
 // pinned RAM, against the single-card reference over the same blobs. Skips cleanly without a second card.
@@ -602,6 +634,7 @@ int main() {
         test_engram_dense_rows(v, st);
     else
         std::printf("engram: skipped on sm_%d%d (main-card work)\n", prop.major, prop.minor);
+    test_f16_products(v, st);
 
     ExpertLayer el;
     el.gu_type = el.d_type = GGML_TYPE_NVFP4;
