@@ -260,7 +260,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
         }
         if (!ver.fold_zero_check(b, e)) return {Status::Error, e};   // check mode: the outgoing state compared before it is erased
     }
-    note_slot_live(b, 0);   // the slot's state is erased: no live span until the next backing call states one
+    release_slot_live(b);   // the slot's state is erased: no live span until the next backing call states one
     bool had_shared = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { had_shared = true; break; }
@@ -373,7 +373,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
             if (!side.state) continue;
             const bool poisoned = !basalt::core::session_kv_usable(*side.state);
             const int64_t back_to = poisoned ? 0 : side.cells;
-            if (back_to == 0) note_slot_live(b, 0);   // rollback to an empty side releases its live span too
+            if (back_to == 0) release_slot_live(b);   // rollback to an empty side releases its live span too
             std::string re;
             if (!kv_release_side(kv_side(j), *side.state, back_to, re, false, back_to == 0 && (poisoned || b > 0)) && !poisoned) {
                 refused = false;
@@ -418,7 +418,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
 
 void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
-    if (positions <= 0) note_slot_live(b, 0);   // full release/reset: the slot holds no live span once this trim lands
+    if (positions <= 0) release_slot_live(b);   // full release/reset: the slot holds no live span once this trim lands
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     // a conversation that leaves its slot leaves its state too (a lazily backed slot's memory goes back with its cells):
     // the fold lets go of the slot first, and nothing replays its pending rows into memory that is gone

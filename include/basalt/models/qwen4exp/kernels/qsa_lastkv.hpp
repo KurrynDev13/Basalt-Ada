@@ -1,8 +1,8 @@
 // include/basalt/models/qwen4exp/kernels/qsa_lastkv.hpp - LastKV consumer-side attention (sliding_1c, xhdual).
 //
 // One decode token at a time, fp32 throughout, over the same paged fp16 pools `qsa_decode_attn` reads.  The
-// selected token ids are split by zone: `j >= pos - chunk_size + 1 || j < sink_tokens` is OWN (own KV pool,
-// plain `qcur`), every other selected id is DONOR (donor layer's KV pools, both donor KV heads read at once
+// selected token ids are split by zone: `j >= step[kStepPos] - chunk_size + 1 || j < sink_tokens` is OWN (own KV
+// pool, plain `qcur`), every other selected id is DONOR (donor layer's KV pools, both donor KV heads read at once
 // by `q_hi0`/`q_hi1`).  ONE softmax normalizes all selected ids jointly, and the three normalized accumulators
 // (`out_own`, `out_h0`, `out_h1`) are then combined:
 //
@@ -45,8 +45,8 @@ void lastkv_project_q(const float* qcur, const LastkvLayerWeights& w, float* q_h
 ///   own     the layer's own KV pools (fp16 `k_pool`/`v_pool`, `page_table`)
 ///   donor   the donor layer's KV pools (same layout; both donor KV heads are read for donor ids)
 ///   ids     (width,) selected logical cells, usually ascending; `cap` is the ids capacity
-///   step    (kStepCount,) device int32 step array (`kStepWidth` = count of selected ids)
-///   pos     the query token's absolute position
+///   step    (kStepCount,) device int32 step array (`kStepPos` = new cell position, `kStepWidth` = count of ids)
+///   pos     unused (retained in the ABI; the zone split reads `step[kStepPos]` so captured graphs replay)
 ///
 /// `out_own`, `out_h0`, `out_h1` are [16,256] fp32, each normalized by the JOINT softmax over all selected ids
 /// (so `out_h0`/`out_h1` are zero when no donor ids are selected).  Feed them to `lastkv_combine`.
@@ -92,8 +92,9 @@ bool lastkv_combine_window(const float* out_own, const float* out_h0, const floa
 /// Prompt (prefill) attention for `n_q` consecutive queries at absolute positions
 /// [batch_start_pos, batch_start_pos + n_q), each with its own selection (`ids + q * cap`, width in
 /// `steps[q * kStepCount + kStepWidth]`).  The zone split is the decode one plus the prefill clamp: for a
-/// consumer before the donor layer (`donor_after_consumer`) selected ids >= batch_start_pos are own-zone, since
-/// the donor cache does not hold this chunk yet.  fp32 queries, pre-gate fp32 outputs [n_q, 16, 256].
+/// consumer before the donor layer (`donor_after_consumer`) selected ids >= the batch's first row
+/// `steps[kStepPos]` are own-zone, since the donor cache does not hold this chunk yet.  `batch_start_pos` is
+/// retained in the ABI and not read by the kernel.  fp32 queries, pre-gate fp32 outputs [n_q, 16, 256].
 void lastkv_attn_batch(const float* q, const LastkvLayerWeights& w, const QsaAttnPools& own,
                        const QsaAttnPools& donor, const int32_t* ids, const int32_t* steps, int64_t cap,
                        int64_t n_q, int64_t batch_start_pos, int64_t chunk_size, int64_t sink_tokens,

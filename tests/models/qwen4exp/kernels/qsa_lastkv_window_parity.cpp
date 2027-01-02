@@ -495,6 +495,60 @@ int main() {
         report(ok && e < 1e-3, name, e);
     }
 
+    // Optional kernel timing for a representative verify window: LASTKV_BENCH=1
+    if (std::getenv("LASTKV_BENCH") != nullptr) {
+        const int T = std::getenv("LASTKV_BENCH_T") ? std::atoi(std::getenv("LASTKV_BENCH_T")) : 8;
+        const int width = std::getenv("LASTKV_BENCH_W") ? std::atoi(std::getenv("LASTKV_BENCH_W")) : 2048;
+        const int ps = 4;
+        const int64_t cap = width, C = 16, sink = 4;
+        const int pages = (width + ps - 1) / ps + 2;
+        const HostPool own = make_pool(pages, ps, rng, 0.6f);
+        const HostPool don = make_pool(pages, ps, rng, 0.6f);
+        DevPool dpo, dpd;
+        dpo.upload(own); dpd.upload(don);
+        std::vector<float> hq((size_t) T * H * D);
+        for (auto& x : hq) x = nd(rng);
+        std::vector<int32_t> hids((size_t) T * cap);
+        std::vector<int32_t> hsteps((size_t) T * k::kStepCount, 0);
+        for (int r = 0; r < T; ++r) {
+            std::vector<int32_t> stp(k::kStepCount);
+            k::qsa_step_fill(stp.data(), width - 1 + r, s);
+            stp[k::kStepWidth] = width;
+            for (int j = 0; j < k::kStepCount; ++j) hsteps[(size_t) r * k::kStepCount + j] = stp[j];
+            for (int j = 0; j < width; ++j) hids[(size_t) r * cap + j] = j;
+        }
+        float *dq = dalloc<float>((size_t) T * H * D), *dq0 = dalloc<float>((size_t) T * H * D),
+              *dq1 = dalloc<float>((size_t) T * H * D), *doo = dalloc<float>((size_t) T * H * D),
+              *dh0 = dalloc<float>((size_t) T * H * D), *dh1 = dalloc<float>((size_t) T * H * D),
+              *dout = dalloc<float>((size_t) T * H * D);
+        int32_t* dids = dalloc<int32_t>((size_t) T * cap);
+        int32_t* dsteps = dalloc<int32_t>((size_t) T * k::kStepCount);
+        up(dq, hq); up(dids, hids); up(dsteps, hsteps);
+        cudaEvent_t ev0, ev1;
+        ck(cudaEventCreate(&ev0), "ev0"); ck(cudaEventCreate(&ev1), "ev1");
+        auto time_ms = [&](auto fn, int iters) {
+            for (int i = 0; i < 2; ++i) fn();
+            ck(cudaEventRecord(ev0, st), "rec0");
+            for (int i = 0; i < iters; ++i) fn();
+            ck(cudaEventRecord(ev1, st), "rec1");
+            ck(cudaEventSynchronize(ev1), "ev sync");
+            float ms = 0.f;
+            ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+            return ms / iters;
+        };
+        const float tp = time_ms([&] { k::lastkv_project_q_window(dq, wb.dev, dq0, dq1, T, st); }, 20);
+        const float ta = time_ms([&] {
+            k::lastkv_attn_window(dq, dq0, dq1, dpo.view, dpd.view, dids, dsteps, cap, T, C, sink, false, s, doo, dh0,
+                                  dh1, st);
+        }, 10);
+        const float tc = time_ms([&] {
+            k::lastkv_combine_window(doo, dh0, dh1, dq, wb.dev, dout, T, st);
+        }, 20);
+        std::printf("bench T=%d width=%d: project %.3f ms  attn %.3f ms  combine %.3f ms  layer total %.3f ms\n",
+                    T, width, tp, ta, tc, tp + ta + tc);
+        ck(cudaEventDestroy(ev0), "evd0"); ck(cudaEventDestroy(ev1), "evd1");
+    }
+
     std::printf("%s\n", g_fail ? "qsa_lastkv_window_parity: FAIL" : "qsa_lastkv_window_parity: OK");
     return g_fail ? 1 : 0;
 }
