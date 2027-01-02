@@ -236,7 +236,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 #define DM_D_FMTS(X) X(20) X(42) X(40) X(46) X(7) X(6) X(8) X(14) X(13) X(12) X(16) X(17) X(18) X(21) X(22) X(23)
 // i-quant down rows (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ3_S 21, IQ2_S 22) and IQ4_XS (23) take dm_down_item's generic
 // row_dot_multi path (each has a Split); the pairs are the per-layer mixes of non-uniform GGUFs (ISTA-DASLab's
-// GSQ-RCO Qwen4-35B-A3B) and IQ3_XXS gate/up with IQ4_XS down
+// GSQ-RCO Qwen4-35B-A3B), IQ3_XXS or IQ3_S gate/up with IQ4_XS down (UD-IQ3_XXS converted packs)
 #define DM_PAIRS(X) \
     X(21, 21) X(22, 21) X(16, 21) X(17, 21) X(18, 21) X(22, 22) X(17, 22) X(21, 22) X(22, 18) X(17, 18) X(18, 18) \
     X(29, 16) X(16, 17) \
@@ -251,7 +251,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(12, 13) X(8, 13) X(13, 13) \
     X(23, 12) X(12, 12) X(14, 12) X(13, 12) \
     X(10, 23) X(11, 23) X(12, 23) X(23, 23) X(11, 12) \
-    X(29, 21) X(18, 23)
+    X(29, 21) X(18, 23) X(21, 23)
 // the mixed gate/up layers (GU_MIX) as (gate, up) for gate/up dispatch and (gate, up, down) for supported triples
 #define DM_MIX_GU_FMTS(X) X(22, 16) X(13, 12) X(12, 13) X(18, 23) X(23, 12)
 #define DM_MIX(X) X(22, 16, 42) X(13, 12, 12) X(12, 13, 12) X(13, 12, 13) X(12, 13, 13) \

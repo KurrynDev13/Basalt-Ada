@@ -93,8 +93,9 @@ int main(int argc, char** argv) {
         fmt[12] = {20, 12}; fmt[13] = {20, 13}; fmt[14] = {21, 12}; fmt[15] = {21, 13}; fmt[16] = {22, 12}; fmt[17] = {22, 13};
         fmt[18] = {18, 23};   // IQ3_XXS gate/up with IQ4_XS down (GGUF packs that mix the two)
         fmt[19] = {10, 23}; fmt[20] = {11, 23}; fmt[21] = {12, 23}; fmt[22] = {23, 23}; fmt[23] = {11, 12};   // the GSQ-RCO Q4_K_S mixes
+        fmt[24] = {21, 23};   // IQ3_S gate/up with IQ4_XS down (the UD-IQ3_XXS converted pack's mixed layers)
         stress_n = 0;
-        for (int i = 0; i < 24; ++i) {
+        for (int i = 0; i < 25; ++i) {
             auto_layers.push_back(i);
             const auto [gt, dt] = fmt[i];
             // Q4_K, Q5_K and IQ4_XS down require whole 256-value blocks on every path.

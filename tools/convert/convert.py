@@ -197,6 +197,7 @@ sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
+import qwen4exp_dm_pairs as DM  # noqa: E402
 import tiktoken_tokenizer as TT  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile  # noqa: E402
 from convert_args import checkpoint_model_type, parse_args  # noqa: E402
@@ -369,6 +370,10 @@ def convert(a) -> None:
         model = dense = experts = mtp = None
         gc.collect()
         die(err)
+    if getattr(arch, "name", None) == "qwen4exp" and experts is not None:
+        # preflight: an expert format the device-planned MoE tail does not list leaves the tail off at decode;
+        # warn now (non-fatal) rather than only in the engine log
+        DM.warn_uncovered(experts.layout)
 
     vision_extra = []
     if vision and base is None and not arch.mmproj_only:
