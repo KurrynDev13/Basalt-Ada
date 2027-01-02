@@ -294,11 +294,18 @@ bool slot_state_remap(SessionState& s, std::string& err) {
                 err = "slot_state_remap: a ring state has no page table";
                 return false;
             }
+            if (!qsa_ring_table_safe(st.n_pages, st.ring_first_page, st.ring_pages, st.n_slots)) {
+                err = "slot_state_remap: unsafe LastKV ring page table";
+                return false;
+            }
             std::vector<int32_t> tab((size_t) st.n_pages);
             for (int64_t pg = 0; pg < st.n_pages; ++pg)
                 tab[(size_t) pg] = (int32_t) (pg < st.ring_first_page
                                                   ? pg
                                                   : st.ring_first_page + (pg - st.ring_first_page) % st.ring_pages);
+            // Safe to upload synchronously: only a fresh (0-cell) side is remapped, after its map and on the serving
+            // thread before the slot's first launch; no verifier stream can have a window of this slot in flight, and a
+            // window of another slot reads only its own state (the arenas are per slot).
             if (cudaMemcpy(st.page_table, tab.data(), tab.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = std::string("slot_state_remap: writing a ring page table failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -354,10 +361,15 @@ int64_t session_kv_cells(const SessionState& s) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.kv_arena == nullptr && st.kv_group == nullptr) return -1;   // not elastic
-        // A LastKV ring arena reports INT64_MAX/4 cells once its kept pages are all mapped; its backing is bounded
-        // by those pages, not the logical capacity, so the non-ring/group arenas carry the session's cells.
-        if (st.kv_arena != nullptr && !st.kv_sink_ring)
-            c = c < 0 ? st.kv_arena->cells() : std::min(c, st.kv_arena->cells());
+        // A LastKV ring arena reports INT64_MAX/4 cells once all its kept pages are mapped: then it wraps and covers
+        // any span (it must not bound the session's cells). While only some kept pages are mapped its physical pages
+        // are the identity for logical pages below them, so its backed cells are a real limit and are audited here:
+        // every ensure/read/trim check over session_kv_cells then sees a ring arena that fell behind the others.
+        if (st.kv_arena != nullptr) {
+            const int64_t have = st.kv_arena->cells();
+            const bool ring_full = st.kv_sink_ring && have >= st.n_slots * st.kv_arena->page_cells();
+            if (!ring_full) c = c < 0 ? have : std::min(c, have);
+        }
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
     return c;

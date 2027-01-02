@@ -474,6 +474,9 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
     bool ok = true, claimed = false, viewed = false, no_room = false;
     mail_.run([&] {
         note_beside({});
+        // the previous round's commit graph (a window with no accepted drafts leaves it open) must land before the
+        // slot is zeroed or privatized below
+        if (!commit_settle(e)) { ok = false; return; }
         const auto refused = [&](const basalt::model::Result& res) {
             if (res.ok()) return false;
             e = res.message;

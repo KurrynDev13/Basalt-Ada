@@ -204,6 +204,16 @@ bool qsa_state_ring_active(const ModelGeometry& g, int64_t max_cells, int64_t la
     return qsa_ring_plan(s, max_cells, 0, layer).active;
 }
 
+bool qsa_ring_table_safe(int64_t n_pages, int64_t first_page, int64_t ring_pages, int64_t phys_pages) {
+    if (n_pages <= 0 || first_page < 0 || ring_pages <= 0 || phys_pages <= 0) return false;
+    if (first_page + ring_pages > phys_pages || phys_pages > n_pages) return false;
+    for (int64_t pg = 0; pg < n_pages; ++pg) {
+        const int64_t phys = pg < first_page ? pg : first_page + (pg - first_page) % ring_pages;
+        if (phys < 0 || phys > pg || phys >= phys_pages) return false;
+    }
+    return true;
+}
+
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 void qsa_set_kv_disk_dir(const std::string& dir) { g_kv_disk_dir = dir; }
@@ -574,6 +584,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         }
     }
     if (rp.active) {
+        if (!qsa_ring_table_safe(pages, rp.first_page, rp.ring_pages, rp.phys_pages)) {
+            basalt::log::error("basalt",
+                               "LastKV ring: unsafe page table (pages %lld, first %lld, ring %lld, phys %lld)",
+                               (long long) pages, (long long) rp.first_page, (long long) rp.ring_pages,
+                               (long long) rp.phys_pages);
+            qsa_state_release(st);
+            return 0;
+        }
         st.page_table = c.take<int32_t>((uint64_t) pages);
         std::vector<int32_t> tab((size_t) pages);
         for (int64_t pg = 0; pg < pages; ++pg)

@@ -404,6 +404,9 @@ void qsa_set_lastkv_ring(const std::vector<int>& consumers, int donor_layer, int
 void qsa_clear_lastkv_ring();
 /// True when this global QSA layer's state gets the LastKV consumer ring under the current configuration.
 bool qsa_state_ring_active(const ModelGeometry& g, int64_t max_cells, int64_t layer);
+/// Whether a LastKV ring page table is safe: every logical page maps to a physical page no higher than itself and below
+/// `phys_pages`, and the sink + ring span fits the kept pages (`phys_pages`).
+bool qsa_ring_table_safe(int64_t n_pages, int64_t first_page, int64_t ring_pages, int64_t phys_pages);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5 / kKvHybrid).
 inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return basalt::kernels::kKvHybrid;
