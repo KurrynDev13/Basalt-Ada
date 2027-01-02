@@ -30,6 +30,7 @@ static bool independent_image_input(const std::string& output, const std::string
 
 // Slot `b` preempted: its cells to RAM and its pool pages back (swap preemption); false when they could not be saved.
 bool SessionRuntime::swap_out(int b) {
+    if ((size_t) b < no_preempt_.size() && no_preempt_[(size_t) b]) return false;
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     basalt::core::RunningState rs;
@@ -41,7 +42,15 @@ bool SessionRuntime::swap_out(int b) {
         if (std::string e; !basalt::core::running_copy_out(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
     }
     if (!r.ok()) {
-        basalt::log::warn("basalt serve", "KV pool: slot %d could not be preempted (%s)", b, r.message.c_str());
+        if (r.status == basalt::model::Status::NotImplemented) {
+            // A LastKV consumer ring slot cannot snapshot its KV tail: it stays running and other slots are chosen.
+            if (no_preempt_.size() <= (size_t) b) no_preempt_.resize((size_t) b + 1, 0);
+            no_preempt_[(size_t) b] = 1;
+            basalt::log::info("basalt serve", "KV pool: slot %d keeps its state and is not preempted (%s)", b,
+                              r.message.c_str());
+        } else {
+            basalt::log::warn("basalt serve", "KV pool: slot %d could not be preempted (%s)", b, r.message.c_str());
+        }
         sl.swap.clear();
         sl.swap_state.clear();
         return false;
@@ -62,7 +71,8 @@ bool SessionRuntime::swap_out(int b) {
 basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basalt::model::Result refused) {
     std::vector<RunningSlotCandidate> running;
     for (int i = 0; i < (int) bs.size(); ++i)
-        if (i != b && bs[(size_t) i].active && !bs[(size_t) i].swapped) {
+        if (i != b && bs[(size_t) i].active && !bs[(size_t) i].swapped &&
+            ((size_t) i >= no_preempt_.size() || !no_preempt_[(size_t) i])) {
             running.push_back({i, bs[(size_t) i].p, (int64_t) bs[(size_t) i].t0.time_since_epoch().count(),
                                sessions_[(size_t) b]->kv_fits_after(positions, *sessions_[(size_t) i])});
         }
@@ -211,6 +221,7 @@ bool SessionRuntime::next_batch_window() {
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
             if (!y.active || y.swapped) continue;
+            if ((size_t) *it < no_preempt_.size() && no_preempt_[(size_t) *it]) continue;
             // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
             bool job_in_flight = false;
             for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);

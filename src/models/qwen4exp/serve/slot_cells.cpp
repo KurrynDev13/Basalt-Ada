@@ -19,6 +19,7 @@ using basalt::model::Status;
 
 // the cells: each stage's layers in turn, the main card's first, then the draft layer's
 size_t Engine::slot_cells_bytes(int b, int64_t positions, size_t* full_segments, std::vector<size_t>* segments) {
+    if (slot_ringed(b)) return 0;   // a ring's KV is not a checkpointable prefix image
     size_t n = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
         const basalt::core::SessionState& u = stage_state(k, b);
@@ -39,6 +40,10 @@ size_t Engine::slot_cells_bytes(int b, int64_t positions, size_t* full_segments,
 bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
                                basalt::core::ConversationSegmentPool* pool,
                                basalt::core::ConversationKvReuse* reuse, size_t* reused_bytes) {
+    if (slot_ringed(b)) {
+        e = "LastKV consumer ring: the slot's KV cells cannot be saved (its tail is a ring)";
+        return false;
+    }
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("saving cells", e))
         return false;
@@ -100,6 +105,8 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
 }
 
 Result Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    if (slot_ringed(b))
+        return {Status::NotImplemented, "LastKV consumer ring: the slot's KV cells cannot be restored from a checkpoint"};
     std::string e;
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e)) return {Status::Error, e};   // as slot_running_state: an open commit writes the indexer's rows
@@ -147,6 +154,8 @@ Result Engine::slot_restore_cells(int b, const std::vector<basalt::core::Convers
 Result Engine::slot_copy_cells(int from, int to, int64_t positions) {
     std::string e;
     if (from == to) return {Status::Error, "a slot copies no cells into itself"};
+    if (slot_ringed(from) || slot_ringed(to))
+        return {Status::NotImplemented, "LastKV consumer ring: KV cells cannot be copied or prefix-shared between slots"};
     if (draft_cells() && !batch_spec) return {Status::Error, "the draft layer's cells have no slot stores"};
     if (draft_cells() && !mtp.can_copy_store(from, positions))
         return {Status::Error, "mtp: the source sequence's draft window has left its store"};
@@ -212,6 +221,10 @@ Result Engine::slot_copy_cells(int from, int to, int64_t positions) {
 
 // As slot_save_cells, with readers of the slot's buffers in place of copies.
 bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e) {
+    if (slot_ringed(b)) {
+        e = "LastKV consumer ring: the slot's KV cells cannot be streamed to disk";
+        return false;
+    }
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
     if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
@@ -237,6 +250,8 @@ bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSo
 // As slot_restore_cells, each layer's bytes copied in as the read delivers them.
 Result Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
                                        basalt::core::ConversationKvRead& kv, int64_t positions) {
+    if (slot_ringed(b))
+        return {Status::NotImplemented, "LastKV consumer ring: the slot's KV cells cannot be restored from disk"};
     std::string e;
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e)) return {Status::Error, e};   // as slot_restore_cells

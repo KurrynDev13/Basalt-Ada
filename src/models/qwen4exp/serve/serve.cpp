@@ -41,6 +41,9 @@ private:
 }  // namespace
 
 int Engine::init_slots() {
+    if (o.prompt_cache > 0 && slot_ringed(0))
+        basalt::log::info("basalt serve", "LastKV consumer ring: prompt checkpoints are off (the ring's KV tail cannot be "
+                          "rewound); --prompt-cache %d is not used", o.prompt_cache);
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1) * (g.adapters != nullptr ? 2 : 1));
     if (tp.active) tp_rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));

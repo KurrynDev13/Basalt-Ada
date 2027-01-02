@@ -36,6 +36,9 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/kv_q4.cu
   src/models/qwen4exp/kernels/fused_gr.cu
   src/models/qwen4exp/kernels/qsa_decode_attn.cu
+  src/models/qwen4exp/kernels/qsa_lastkv.cu
+  src/models/qwen4exp/kernels/qsa_lastkv_prompt.cu
+  src/models/qwen4exp/kernels/qsa_lastkv_window.cu
   src/models/qwen4exp/kernels/qsa_dec_fused.cu
   src/models/qwen4exp/kernels/q5k_head.cu
   src/models/qwen4exp/kernels/q6k_head.cu
@@ -137,6 +140,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/dflash2_load.cpp src/models/qwen4exp/decode/dflash2_vocab.cpp src/models/qwen4exp/decode/dflash2_vocab_map.cpp
   src/models/qwen4exp/decode/dmtp.cpp
   src/models/qwen4exp/decode/dmtp_load.cpp
+  src/models/qwen4exp/decode/lastkv_load.cpp
   src/models/qwen4exp/decode/mtp/context.cpp
   src/models/qwen4exp/decode/mtp/draft.cpp
   src/models/qwen4exp/decode/mtp/stores.cpp

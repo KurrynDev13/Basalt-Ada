@@ -586,6 +586,11 @@ private:
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     basalt::core::SessionState& tp_slot_state(int b);
     void make_tp_view(basalt::core::SessionState& v, int b);
+    /// Binds a carved session or view's LastKV scratch pointers: the adapter weights and its own donor-layer state.
+    void bind_lastkv_state(basalt::core::SessionState& s) const;
+    void bind_view_lastkv(basalt::core::SessionState& v, const basalt::core::SessionState& t) const;
+    /// True when slot b's QSA states include a LastKV consumer ring.
+    bool slot_ringed(int b) const;
     bool tp_regions(int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();

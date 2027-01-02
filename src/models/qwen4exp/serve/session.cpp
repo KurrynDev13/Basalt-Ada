@@ -757,6 +757,7 @@ int64_t Session::prompt_checkpoint_rows() const {
 
 // Gate mid-prompt shared-prefix cuts to full expert residency so short tails do not switch routed experts to CPU/MMQ.
 bool Session::shares_prompt_prefixes() const {
+    if (e_.slot_ringed(b_)) return false;   // ring sessions take no prompt checkpoints or shared-prefix cuts
     if (e_.g.n_expert <= 0 || e_.tp.active) return true;
     const int64_t experts = e_.g.n_layers * e_.g.n_expert;
     return !e_.split_ready && ((int64_t) e_.host_res.size() == experts ? experts_home(e_.host_res, 0, experts)

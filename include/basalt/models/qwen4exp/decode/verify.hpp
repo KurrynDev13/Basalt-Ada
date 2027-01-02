@@ -549,6 +549,7 @@ private:
     basalt::kernels::QsaSeg* d_qrows_ = nullptr;   ///< kQsaSegMaxRows row entries, then the segment entries
     basalt::kernels::QsaSeg* d_qsegs_ = nullptr;
     std::vector<basalt::kernels::QsaSegSlot*> d_qslots_;   ///< per QSA layer ordinal: [slot] (null outside the stage)
+    basalt::kernels::QsaAttnPools* d_donor_slots_ = nullptr;   ///< batch windows' LastKV donor pools, one per slot
     float** d_ple_slots_ = nullptr;        ///< each slot's PLE history
     float* ple_work_ = nullptr;            ///< each row's PLE history while the window runs
     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
@@ -785,6 +786,8 @@ private:
     float* gab_ = nullptr;                                    // a batch window's GDN gates: alpha [T][HV], then beta
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
+    /// LastKV multi-row scratch: per-row projected queries and two-zone attention accumulators, [T, n_head, head_dim]
+    float *q_hi0_ = nullptr, *q_hi1_ = nullptr, *out_own_ = nullptr, *out_h0_ = nullptr, *out_h1_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;

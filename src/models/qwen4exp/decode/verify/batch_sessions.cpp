@@ -28,7 +28,7 @@ namespace {
 
 // init_slots' device arena for S sessions under windows of up to max_t rows: where each of its parts starts, and its bytes
 struct SlotsArena {
-    uint64_t tail_snap, segb, segf, qrows, ple_slots, ple_work, qslots, bytes;
+    uint64_t tail_snap, segb, segf, qrows, ple_slots, ple_work, qslots, donor, bytes;
     SlotsArena(const ModelGeometry& g, int64_t S, int64_t max_t) {
         using namespace basalt::kernels;
         const auto& la = basalt::kernels::loop_adapter();
@@ -42,7 +42,8 @@ struct SlotsArena {
         ple_slots = up(qrows + (uint64_t) (kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg));
         ple_work = up(ple_slots + (uint64_t) S * sizeof(float*));
         qslots = up(ple_work + (uint64_t) max_t * NG_HIST * ple_hc_dim() * sizeof(float));
-        bytes = qslots + (uint64_t) nQ * S * sizeof(QsaSegSlot);
+        donor = up(qslots + (uint64_t) nQ * S * sizeof(QsaSegSlot));
+        bytes = donor + (uint64_t) S * sizeof(QsaAttnPools);
     }
 };
 
@@ -177,6 +178,16 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             d_qslots_[(size_t) qi++] = dev;
             dev += S;
         }
+    }
+    {   // LastKV: each slot's donor-layer fp16 pools, indexed by the row's slot in the segment table
+        basalt::kernels::QsaAttnPools* donor_slots = (basalt::kernels::QsaAttnPools*) ((uint8_t*) d + at.donor);
+        std::vector<basalt::kernels::QsaAttnPools> hs((size_t) S);
+        for (int64_t i = 0; i < S; ++i)
+            if (const QsaState* dst = slots[(size_t) i]->qsa_bufs.lastkv_donor)
+                hs[(size_t) i] = qsa_attn_pools(*dst);
+        basalt::core::device_copy(donor_slots, hs.data(), (size_t) S * sizeof(basalt::kernels::QsaAttnPools),
+                                  cudaMemcpyHostToDevice);
+        d_donor_slots_ = donor_slots;
     }
     slots_ = slots;
     batch_dm_ = dm_ != nullptr;

@@ -73,6 +73,7 @@ bool Engine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t
     w_at = down(base + pc.bytes() - st.image_bytes);
     s_at = down(w_at - basalt::core::prompt_session_bytes(g, cells, l0, l1));
     basalt::core::prompt_session_carve(g, cells, K, s_at, st.ss, l0, l1);
+    bind_lastkv_state(st.ss);   // a stage's carved session runs LastKV only when its donor layer is carved too
     b_at = down(s_at - basalt::prefill::Prefill::bytes_needed(g, st.ss, chunk));
     // the loan leaves the tier a tenth of its slots, as the main card's
     return b_at >= base + pc.bytes() / 10;
