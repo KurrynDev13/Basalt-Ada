@@ -174,7 +174,7 @@
 "                       the converter's --draft-vocab takes them, in place of the pack's list (a\n"
 "                       drafter whose head scores the whole vocabulary refuses it)\n"
 "  --draft-experts N    a DSpark drafter's experts per stage, by model (docs/configuration): one that keeps\n"
-"                       the N most routed by the shipped ranking takes 32, 64, 96 or 128 (default 32; 0 = all);\n"
+"                       the N most routed by the shipped ranking takes a multiple of 16 to 128 (default 16; 0 = all);\n"
 "                       one that caches hot experts on the main card takes its slots, 0 to 128 (more is 128;\n"
 "                       default and any negative N: sized by the card's free VRAM)\n"
 "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
