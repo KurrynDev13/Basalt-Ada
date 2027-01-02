@@ -150,6 +150,7 @@ void PromptPath::experts_pass(int l, int rows, cudaStream_t st) {
     if (cudaMemcpyAsync(bounds_h_.data(), pass_eb_.bounds, bounds_h_.size() * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess)
         throw std::runtime_error("cannot read the prompt's expert ranges back");
+    counted_ = l;
     if (l == 0) pass_rows_ += rows;
     for (int u = first_unit_[(size_t) l]; u < first_unit_[(size_t) l + 1]; ++u) {
         const Unit& unit = stage_units_[(size_t) u];
@@ -171,7 +172,8 @@ void PromptPath::release_unit(int u, int rows, cudaStream_t st) {
     const bool last = u + 1 == (int) stage_units_.size();
     if (last && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;
     cudaEventRecord(done_[u % banks_], st);
-    // Let the first sort and products launch before another transfer can block their first use.
+    // Let the first sort and products launch before another transfer can block their first use (a layer's second unit in
+    // experts_pass is queued before them).
     std::string err;
     if (!last && !selective_ && issued_ == u + 1 && !issue(u + 1, rows, st, err)) throw std::runtime_error(err);
 }
