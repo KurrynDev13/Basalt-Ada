@@ -157,6 +157,8 @@ text token but the first, while prompt and reply together are at most 128 tokens
 - `--short-text-guard` guards every request, `--no-short-text-guard` none.
 - A cached prefix is reused as it was computed, whichever kind of request computed it. A chat request and a raw completion
   that start with the same tokens can therefore share rows, and so can a conversation saved on disk without the guard.
+  The reverse holds too: a conversation saved to disk with guarded rows still resumes with them under
+  `--no-short-text-guard`.
 
 ## Verify windows
 

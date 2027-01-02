@@ -41,6 +41,9 @@ struct Session final : basalt::model::ModelSession {
     bool leaves_rows = false;   // a read's rows are whole only from one window before its stop
     int64_t whole_from = 0;
 
+    bool chat = false;   // set_chat's last
+    void set_chat(bool on) override { chat = on; }
+
     Session(const void* owner, Counts& counts, bool copying) : owner(owner), counts(counts), copying(copying) {}
     static uint64_t step(uint64_t h, int32_t token) { return h * 6364136223846793005ULL + uint32_t(token) + 1; }
     Result feed(const int32_t* tokens, int n, int64_t pos) {
@@ -259,11 +262,12 @@ struct Fixture {
         check(source.save_cells(saved.kv, (int64_t) ids.size()).ok(), "the fixture image has all positional cells");
         return saved;
     }
-    int64_t admit(int slot, uint64_t handle, bool more = false, int outputs = 4, const char* adapter = "") {
+    int64_t admit(int slot, uint64_t handle, bool more = false, int outputs = 4, const char* adapter = "",
+                  const char* keys = "") {
         {
             std::lock_guard<std::mutex> lock(runtime->in_mu);
             runtime->in_lines.push_back("BGEN " + std::to_string(slot) + " " + std::to_string(outputs) +
-                (more ? " more=1" : "") + (adapter[0] ? std::string(" adapter=") + adapter : "") +
+                (more ? " more=1" : "") + (adapter[0] ? std::string(" adapter=") + adapter : "") + keys +
                 " #" + std::to_string(handle));
         }
         check(runtime->dispatch() == Flow::next, "a real batch request returns to dispatch");

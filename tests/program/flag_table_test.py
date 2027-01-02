@@ -6,11 +6,16 @@ usage: flag_table_test.py <flag_dump binary>
 flag_dump ARCH|- ARGS... parses ARGS as the engine does for that model (-: no model open) and prints the exit code a
 refused parse ends with (code=none: accepted) and then every option.
 """
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from model_file import ModelWriter  # noqa: E402
 
 # (model, words, exit code or None, a line of stdout or part of stderr that must be there)
 CASES = [
@@ -78,6 +83,8 @@ CASES = [
     ("deepseek41", ["--prompt-replay"], None, "request.prompt_replay=true"),
     ("deepseek41", [], None, "short_text_guard=0"),
     ("deepseek41", ["--short-text-guard"], None, "short_text_guard=1"),
+    ("deepseek41", ["--short-text-guard"], None, "request.short_text_guard=true"),      # lost once: parsed, never asked for
+    ("deepseek41", [], None, "request.short_text_guard=false"),
     ("deepseek41", ["--no-short-text-guard"], None, "short_text_guard=-1"),
     ("deepseek41", ["--ple-row-cache", "4194304"], None, "engram_cache_rows=4194304"),
     ("deepseek41", ["--ple-row-cache", "-1"], 2, "--ple-row-cache must fit"),
@@ -134,10 +141,33 @@ def word_defaults(dump: str, env: dict) -> list[str]:
     return wrong
 
 
+def guard_cases(folder: str) -> list[tuple]:
+    """The short-text guard's default, which the pack's name decides: packs that hold nothing but that name."""
+    def pack(name: str) -> str:
+        path = os.path.join(folder, name + ".basalt")
+        writer = ModelWriter(path)
+        writer.add_bytes("meta", json.dumps({"gguf_kv": {"general.name": name}}).encode())
+        writer.close()
+        return path
+
+    named, other = pack("DeepSeek-V4.1-Flash-1214"), pack("DeepSeek-V4.1-Flash")
+    cases = []
+    for path, flags, every, chat in ((named, ["--serve"], "false", "true"), (named, [], "false", "false"),
+                                     (named, ["--serve", "--short-text-guard"], "true", "false"),
+                                     (named, ["--serve", "--no-short-text-guard"], "false", "false"),
+                                     (other, ["--serve"], "false", "false")):
+        words = ["--model", path, *flags]
+        cases += [("deepseek41", words, None, f"request.short_text_guard={every}"),
+                  ("deepseek41", words, None, f"request.short_text_chat={chat}")]
+    return cases
+
+
 def main() -> int:
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
     failed = 0
-    for arch, words, code, text in CASES:
+    folder = tempfile.TemporaryDirectory()
+    cases = CASES + guard_cases(folder.name)
+    for arch, words, code, text in cases:
         r = subprocess.run([sys.argv[1], arch, *words], capture_output=True, text=True, env=env, timeout=60)
         lines = r.stdout.splitlines()
         if "this build has no model" in r.stderr:
@@ -147,7 +177,7 @@ def main() -> int:
         if not ok:
             failed += 1
             print(f"FAIL {arch} {' '.join(words)}: code={got}, want {code} and {text!r}\n{r.stderr[-300:]}")
-    print(f"{len(CASES) - failed}/{len(CASES)} cases")
+    print(f"{len(cases) - failed}/{len(cases)} cases")
     wrong = [f"the table's default is not the options': {line}" for line in word_defaults(sys.argv[1], env)]
     wrong += [f"a flag of the table that nothing stores: {line}" for line in unstored(sys.argv[1], env)]
     print("\n".join("FAIL " + line for line in wrong), end="\n" if wrong else "")
