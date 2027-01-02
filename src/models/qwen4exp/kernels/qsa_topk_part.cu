@@ -117,22 +117,19 @@ struct SingleStorage {
         int sums[T / 32 + 1];
         uint32_t maxv[T / 32];
     } warp;
-    uint32_t threshold;
     int cutoff, boundary, keep, found, last_b;
 };
 
-// Emit the cells selected by `m` (32 blocks starting at `start + t * 32`) in ascending block order.
-// Returns the updated running block count for multi-chunk streaming.
+// Emit the cells of the blocks selected by `m` (32 from `t * 32`) in ascending block order.
 template <int T>
-__device__ __forceinline__ int emit_mask_chunk(unsigned m, int start, int base_run, int last_b, int last_cells,
-                                               int* warp_sums, int32_t* out) {
+__device__ __forceinline__ void emit_mask(unsigned m, int last_b, int last_cells, int* warp_sums, int32_t* out) {
     const int t = threadIdx.x;
-    int chunk_total = 0;
-    int run = base_run + block_excl_scan<T>(__popc(m), warp_sums, chunk_total);
+    int total = 0;
+    int run = block_excl_scan<T>(__popc(m), warp_sums, total);
     while (m) {
         const int bit = __ffs(m) - 1;
         m &= m - 1;
-        const int b = start + t * 32 + bit;
+        const int b = t * 32 + bit;
         const int at = run * RB - (b > last_b ? (RB - last_cells) : 0);
         const int nc = (b == last_b) ? last_cells : RB;
 #pragma unroll
@@ -141,7 +138,6 @@ __device__ __forceinline__ int emit_mask_chunk(unsigned m, int start, int base_r
         }
         ++run;
     }
-    return base_run + chunk_total;
 }
 
 template <int T, int R, int MinBlocks>
@@ -149,7 +145,6 @@ __global__ void __launch_bounds__(T, MinBlocks)
 select_single_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps, int64_t max_blocks,
                      int64_t cap, int32_t* __restrict__ ids) {
     static_assert(kHistBins % T == 0 && T <= 1024 && (T % 32) == 0);
-    constexpr int CACHE = T * R;
     constexpr int WARPS = T / 32;
     constexpr int BPT = kHistBins / T;
     __shared__ SingleStorage<T> s;
@@ -164,7 +159,7 @@ select_single_kernel(const float* __restrict__ scores, const int32_t* __restrict
     const int n = q.n_bid;
     const float* sc = scores + qi * max_blocks;
 
-    // Pass 1: load up to CACHE block order-bits into registers and find the row maximum.
+    // Pass 1: load the block order-bits into registers and find the row maximum.
     uint32_t ord[R];
     uint32_t local_max = 0u;
 #pragma unroll
@@ -177,10 +172,6 @@ select_single_kernel(const float* __restrict__ scores, const int32_t* __restrict
         } else {
             ord[j] = 0u;
         }
-    }
-    for (int b = CACHE + t; b < n; b += T) {
-        const uint32_t o = order_bits(__ldg(sc + b));
-        if (o > local_max) local_max = o;
     }
     const uint32_t max_ord = block_max<T>(local_max, s.warp.maxv);
     const uint32_t base = max_ord > kHistSpan ? max_ord - kHistSpan : 0u;
@@ -202,10 +193,6 @@ select_single_kernel(const float* __restrict__ scores, const int32_t* __restrict
             const uint32_t bin = bin_for(ord[j]);
             if (bin > 0u) atomicAdd(&s.u.hist[bin], 1);
         }
-    }
-    for (int b = CACHE + t; b < n; b += T) {
-        const uint32_t bin = bin_for(order_bits(__ldg(sc + b)));
-        if (bin > 0u) atomicAdd(&s.u.hist[bin], 1);
     }
     __syncthreads();
 
@@ -236,88 +223,36 @@ select_single_kernel(const float* __restrict__ scores, const int32_t* __restrict
     __syncthreads();
 
     if (cutoff > 0u && boundary <= kBoundaryLimit) {
-        if (n <= CACHE) {
-            // Fast path (in-register, single pass): build selection bitmap for bins > cutoff while gathering boundary.
+        // Fast path, one pass: build selection bitmap for bins > cutoff while gathering boundary.
 #pragma unroll
-            for (int j = 0; j < R; ++j) {
-                const int b = j * T + t;
-                const bool valid = b < n;
-                const uint32_t bin = valid ? bin_for(ord[j]) : 0u;
-                const unsigned hi = __ballot_sync(0xffffffffu, valid && bin > cutoff);
-                if (lane == 0) s.mask[j * WARPS + wid] = hi;
-                if (valid && bin == cutoff) {
-                    const int slot = atomicAdd(&s.found, 1);
-                    s.u.bnd.ord[slot] = ord[j];
-                    s.u.bnd.id[slot] = b;
-                }
-            }
-            __syncthreads();
-            if (t < boundary) {
-                const uint32_t v = s.u.bnd.ord[t];
-                const int id = s.u.bnd.id[t];
-                int rank = 0;
-                for (int i = 0; i < boundary; ++i) {
-                    const uint32_t ov = s.u.bnd.ord[i];
-                    rank += (ov > v) || (ov == v && s.u.bnd.id[i] < id);
-                }
-                if (rank < keep) atomicOr(&s.mask[id >> 5], 1u << (id & 31));
-                if (rank + 1 == keep) s.last_b = id;
-            }
-            __syncthreads();
-            emit_mask_chunk<T>(s.mask[t], 0, 0, s.last_b, q.last_cells, s.warp.sums, out);
-        } else {
-            // Fast path (streaming past CACHE): gather boundary, find exact (threshold, last_b), then chunked emit.
-#pragma unroll
-            for (int j = 0; j < R; ++j) {
-                const int b = j * T + t;
-                if (b < n && bin_for(ord[j]) == cutoff) {
-                    const int slot = atomicAdd(&s.found, 1);
-                    s.u.bnd.ord[slot] = ord[j];
-                    s.u.bnd.id[slot] = b;
-                }
-            }
-            for (int b = CACHE + t; b < n; b += T) {
-                const uint32_t o = order_bits(__ldg(sc + b));
-                if (bin_for(o) == cutoff) {
-                    const int slot = atomicAdd(&s.found, 1);
-                    s.u.bnd.ord[slot] = o;
-                    s.u.bnd.id[slot] = b;
-                }
-            }
-            __syncthreads();
-            if (t < boundary) {
-                const uint32_t v = s.u.bnd.ord[t];
-                const int id = s.u.bnd.id[t];
-                int rank = 0;
-                for (int i = 0; i < boundary; ++i) {
-                    const uint32_t ov = s.u.bnd.ord[i];
-                    rank += (ov > v) || (ov == v && s.u.bnd.id[i] < id);
-                }
-                if (rank + 1 == keep) {
-                    s.threshold = v;
-                    s.last_b = id;
-                }
-            }
-            __syncthreads();
-            const uint32_t thr = s.threshold;
-            const int last_b = s.last_b;
-            int base_run = 0;
-            for (int start = 0; start < n; start += CACHE) {
-#pragma unroll
-                for (int j = 0; j < R; ++j) {
-                    const int b = start + j * T + t;
-                    const bool valid = b < n;
-                    const uint32_t o = valid ? (start == 0 ? ord[j] : order_bits(__ldg(sc + b))) : 0u;
-                    const unsigned sel = __ballot_sync(0xffffffffu, valid && (o > thr || (o == thr && b <= last_b)));
-                    if (lane == 0) s.mask[j * WARPS + wid] = sel;
-                }
-                __syncthreads();
-                base_run = emit_mask_chunk<T>(s.mask[t], start, base_run, last_b, q.last_cells, s.warp.sums, out);
-                if (start + CACHE < n) __syncthreads();
+        for (int j = 0; j < R; ++j) {
+            const int b = j * T + t;
+            const bool valid = b < n;
+            const uint32_t bin = valid ? bin_for(ord[j]) : 0u;
+            const unsigned hi = __ballot_sync(0xffffffffu, valid && bin > cutoff);
+            if (lane == 0) s.mask[j * WARPS + wid] = hi;
+            if (valid && bin == cutoff) {
+                const int slot = atomicAdd(&s.found, 1);
+                s.u.bnd.ord[slot] = ord[j];
+                s.u.bnd.id[slot] = b;
             }
         }
+        __syncthreads();
+        if (t < boundary) {
+            const uint32_t v = s.u.bnd.ord[t];
+            const int id = s.u.bnd.id[t];
+            int rank = 0;
+            for (int i = 0; i < boundary; ++i) {
+                const uint32_t ov = s.u.bnd.ord[i];
+                rank += (ov > v) || (ov == v && s.u.bnd.id[i] < id);
+            }
+            if (rank < keep) atomicOr(&s.mask[id >> 5], 1u << (id & 31));
+            if (rank + 1 == keep) s.last_b = id;
+        }
+        __syncthreads();
+        emit_mask<T>(s.mask[t], s.last_b, q.last_cells, s.warp.sums, out);
     } else {
-        // Exact fallback: 4-pass 8-bit radix over uint32_t order_bits (cached in ord[] for [0, CACHE), streamed past it).
+        // Exact fallback: 4-pass 8-bit radix over uint32_t order_bits (cached in ord[]).
         uint32_t prefix = 0u;
         int remaining = q.K;
 #pragma unroll
@@ -331,10 +266,6 @@ select_single_kernel(const float* __restrict__ scores, const int32_t* __restrict
             for (int j = 0; j < R; ++j) {
                 if (j * T + t < n && (ord[j] & pmask) == prefix)
                     atomicAdd(&s.u.hist4[copy][(ord[j] >> sh) & 255u], 1);
-            }
-            for (int b = CACHE + t; b < n; b += T) {
-                const uint32_t o = order_bits(__ldg(sc + b));
-                if ((o & pmask) == prefix) atomicAdd(&s.u.hist4[copy][(o >> sh) & 255u], 1);
             }
             __syncthreads();
             int c = 0;
@@ -358,39 +289,31 @@ select_single_kernel(const float* __restrict__ scores, const int32_t* __restrict
         const int budget = remaining;
         if (t == 0) s.last_b = 0x7fffffff;
         __syncthreads();
-        int skip = 0, base_run = 0;
-        for (int start = 0; start < n; start += CACHE) {
 #pragma unroll
-            for (int j = 0; j < R; ++j) {
-                const int b = start + j * T + t;
-                const bool valid = b < n;
-                const uint32_t o = valid ? (start == 0 ? ord[j] : order_bits(__ldg(sc + b))) : 0u;
-                const unsigned gt_w = __ballot_sync(0xffffffffu, valid && o > thr);
-                const unsigned eq_w = __ballot_sync(0xffffffffu, valid && o == thr);
-                if (lane == 0) {
-                    s.mask[j * WARPS + wid] = gt_w;
-                    s.u.eq_mask[j * WARPS + wid] = eq_w;
-                }
+        for (int j = 0; j < R; ++j) {
+            const bool valid = j * T + t < n;
+            const unsigned gt_w = __ballot_sync(0xffffffffu, valid && ord[j] > thr);
+            const unsigned eq_w = __ballot_sync(0xffffffffu, valid && ord[j] == thr);
+            if (lane == 0) {
+                s.mask[j * WARPS + wid] = gt_w;
+                s.u.eq_mask[j * WARPS + wid] = eq_w;
             }
-            __syncthreads();
-            unsigned ties = s.u.eq_mask[t];
-            const int nt = __popc(ties);
-            int chunk_ties = 0;
-            const int ties_before = skip + block_excl_scan<T>(nt, s.warp.sums, chunk_ties);
-            skip += chunk_ties;
-            unsigned m = s.mask[t];
-            const int take = min(nt, max(0, budget - ties_before));
-            for (int i = 0; i < take; ++i) {
-                const unsigned lsb = ties & -ties;
-                m |= lsb;
-                if (i + 1 == take && ties_before + take == budget) s.last_b = start + t * 32 + __ffs(lsb) - 1;
-                ties ^= lsb;
-            }
-            __syncthreads();
-            const int last_b = s.last_b;
-            base_run = emit_mask_chunk<T>(m, start, base_run, last_b, q.last_cells, s.warp.sums, out);
-            if (start + CACHE < n) __syncthreads();
         }
+        __syncthreads();
+        unsigned ties = s.u.eq_mask[t];
+        const int nt = __popc(ties);
+        int all_ties = 0;
+        const int ties_before = block_excl_scan<T>(nt, s.warp.sums, all_ties);
+        unsigned m = s.mask[t];
+        const int take = min(nt, max(0, budget - ties_before));
+        for (int i = 0; i < take; ++i) {
+            const unsigned lsb = ties & -ties;
+            m |= lsb;
+            if (i + 1 == take && ties_before + take == budget) s.last_b = t * 32 + __ffs(lsb) - 1;
+            ties ^= lsb;
+        }
+        __syncthreads();
+        emit_mask<T>(m, s.last_b, q.last_cells, s.warp.sums, out);
     }
 
     const int head = q.width - q.tail_cells;
@@ -754,11 +677,8 @@ bool qsa_prompt_stream(const float* pooled, int64_t stride, const float* query, 
     return true;
 }
 
-uint64_t qsa_block_topk_part_scratch_bytes(int64_t /*nq*/, int64_t /*max_blocks*/) { return 0; }
-
 bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                         const QsaShapes& s, int32_t* ids, void* /*scratch*/, uint64_t /*scratch_bytes*/, void* stream,
-                         int64_t active_blocks) {
+                         const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_capacity(s) || reach > 0x7fffffff ||

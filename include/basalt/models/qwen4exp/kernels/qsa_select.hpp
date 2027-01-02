@@ -57,13 +57,10 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
 /// The prompt path's single-CTA exact block top-k selector (qsa_topk_part.cu):
 /// the same ids as qsa_block_topk (score order over block index, ties to the lower block index). Up to 16,384 (512T) or
 /// 32,768 (1024T) blocks stay in 32-bit registers; past that, select_stream_kernel streams aligned float4 loads in two
-/// passes via a fixed 16-octave histogram and SMEM bitonic sort (with an exact 4-pass radix fallback). Zero global
-/// scratch (`qsa_block_topk_part_scratch_bytes` returns 0), zero candidate buffers, and no merge launch. False (nothing
-/// launched) for an unsupported geometry.
-uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
+/// passes via a fixed 16-octave histogram and SMEM bitonic sort (with an exact 4-pass radix fallback). No global scratch
+/// and no merge launch. False (nothing launched) for an unsupported geometry.
 bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                         const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
-                         int64_t active_blocks);
+                         const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

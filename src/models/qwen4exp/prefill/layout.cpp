@@ -149,31 +149,25 @@ bool qsa_bf16_layout(const core::SessionState& ss, const basalt::kernels::QsaSha
     return kv_ok && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
            s.n_head_kv >= 1 && s.n_head_kv <= 2 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
 }
-// The bytes of `attn`: the attention's FP32 rows, or on the BF16 path (`bf`) the union tiles; in both the partitioned
-// select's candidates, of at least kSelectSlice queries at the capacity's depth.  A short chunk at a long context
-// then selects in full launches (that many queries of more than 16 partitions fill a card) instead of a few queries
-// at a time.
-constexpr int64_t kSelectSlice = 64;
-uint64_t qsa_attn_bytes(size_t T, int64_t max_blocks, bool bf) {
-    const uint64_t rows = bf ? std::max<uint64_t>((uint64_t) T * ZV * sizeof(uint16_t),
-                                                   basalt::kernels::qsa_prompt_union_scratch_bytes((int64_t) T) + 512)
-                             : (uint64_t) T * ZV * sizeof(float);
-    return std::max(rows, basalt::kernels::qsa_block_topk_part_scratch_bytes(std::min<int64_t>((int64_t) T, kSelectSlice),
-                                                                              max_blocks));
+// The bytes of `attn`: the attention's FP32 rows, or on the BF16 path (`bf`) the union tiles.
+uint64_t qsa_attn_bytes(size_t T, bool bf) {
+    return bf ? std::max<uint64_t>((uint64_t) T * ZV * sizeof(uint16_t),
+                                   basalt::kernels::qsa_prompt_union_scratch_bytes((int64_t) T) + 512)
+              : (uint64_t) T * ZV * sizeof(float);
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s, bool bf) {
     Alloc a; a.count_only = true; bool ok = true;
     if (bf) {
         a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 2 * ZV, ok); a.take<uint16_t>(T * ZV, ok);
-        a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T, max_blocks, true), ok);
+        a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T, true), ok);
         a.take<uint16_t>(T * ZV, ok);
         a.take<int32_t>(T * (size_t) cap, ok);
         a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
         return a.used;
     }
     a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 2 * ZV, ok); a.take<float>(T * ZV, ok);
-    a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T, max_blocks, false), ok);
+    a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T, false), ok);
     a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
@@ -505,14 +499,14 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.Kb = b.take<uint16_t>(T * 512, ok); m.Vb = b.take<uint16_t>(T * 512, ok);
             m.Qfb = b.take<uint16_t>(T * 2 * ZV, ok); m.qb = b.take<uint16_t>(T * ZV, ok);
             m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
-            m.attn_bytes = qsa_attn_bytes(T, m.max_blocks, true);
+            m.attn_bytes = qsa_attn_bytes(T, true);
             m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         } else {
             m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
             m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
-            m.attn_bytes = qsa_attn_bytes(T, m.max_blocks, false);
+            m.attn_bytes = qsa_attn_bytes(T, false);
             m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
