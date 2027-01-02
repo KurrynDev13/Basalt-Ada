@@ -182,7 +182,8 @@ public:
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
-    /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
+    /// The CPU's rows of a routed read, or of a sliced pass's layer, into `out` (after experts(), before the rows are combined).
+    /// Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
     // same for any read, and most take a few rows of a short one. So each layer's choices come back to the host first: the
@@ -386,7 +387,7 @@ private:
     size_t gdp_tc_bytes_ = 0;
     uint64_t gdp_tc_calls_ = 0, gdp_tc_fallbacks_ = 0;
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
-    // ---- a routed read (routed_pays())
+    // ---- a routed read (routed_pays()); share_slices() uses its room, its jobs and its merge
     /// Why no read of this start can be a routed one; null when one can.
     const char* routed_unfit() const;
     bool routed_fits() const { return routed_unfit() == nullptr; }
@@ -406,6 +407,8 @@ private:
     };
     void pool_turn();
     void pool_pair(const PoolPair& p);
+    void pool_start(int l, int rows);
+    void share_slices(int l, const float* lat, const int32_t* ids, int rows, cudaStream_t st);
     std::vector<PoolPair> late_;                    // pairs past kRoutedPoolRows: cpu_merge() runs them in turns
     const basalt::kernels::cpu::NativeFmt* late_f_ = nullptr;
     std::vector<std::pair<uint8_t*, const uint8_t*>> held_;   // a layer's copies from memory that is not page-locked
@@ -431,6 +434,7 @@ private:
     int link_timed_ = 0;                            // so many of them,
     bool link_locked_ = true;                       // from page-locked memory or not,
     bool all_locked_ = true;                        // the driver page-locked every layer that has an expert off the card,
+    double slice_job_ms_ = 0;                       // the pool's a full job in sliced passes, whose jobs hold fewer rows
     double job_ms_ = 0, units_ = 0;                 // the pool's a full job (0 before its first batch; units_: those of its turn),
     double card_ms_ = 0, card_rows_ = 0;            // and the card's a layer until its choices are back, over as many rows
     double pass_ms_ = 0;                            // the least a row and layer took in a pass: the card's part is not longer
@@ -443,6 +447,7 @@ private:
     bool judged_ = false;
     bool small_ = false;                            // the path was opened for a routed read: a pass opens it again
     uint64_t r_layers_ = 0, r_copies_ = 0, r_cpu_ = 0, r_off_ = 0;
+    uint64_t s_layers_ = 0, s_experts_ = 0, s_cpu_ = 0;   // the same of a sliced read
 };
 
 }  // namespace basalt::models::mistral5

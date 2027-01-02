@@ -140,16 +140,25 @@ void PromptPath::experts_pass(int l, int rows, cudaStream_t st) {
     const bool colmajor_dn = m_.tier()->fmt(l).sparse_down, dn_sectors = m_.tier()->fmt(l).down_sectors;
     const Chunk& c = chunks_[0];
     mx::quantize_tokens(c.lat, rows, g.n_latent, g.n_latent, pass_xq_, st);
-    bk::moe_sort(c.ids, rows, g.n_used, NE, pass_eb_.sort_scr, pass_eb_.bounds, pass_eb_.tok, pass_eb_.dst, nullptr, st);
+    const auto sort = [&](const int32_t* ids) {
+        bk::moe_sort(ids, rows, g.n_used, NE, pass_eb_.sort_scr, pass_eb_.bounds, pass_eb_.tok, pass_eb_.dst, nullptr, st);
+    };
+    // acts_: the room of the routed reads is open. The layer's first units are queued by the time its choices are known.
+    const bool share = staging_ && acts_ && rows <= kRoutedRows && first_unit_[(size_t) l + 1] - first_unit_[(size_t) l] > banks_;
+    if (!share) sort(c.ids);
     // The read below waits for the layer's dense work. The other bank is free by now: its copies run beside that work.
     if (const int next = first_unit_[(size_t) l] + 1; staging_ && banks_ > 1 && next < (int) stage_units_.size() && issued_ == next) {
         std::string err;
         if (!issue(next, rows, st, err)) throw std::runtime_error(err);
     }
     bounds_h_.resize((size_t) NE + 1);
-    if (cudaMemcpyAsync(bounds_h_.data(), pass_eb_.bounds, bounds_h_.size() * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-        cudaStreamSynchronize(st) != cudaSuccess)
+    if (share) {
+        share_slices(l, c.lat, c.ids, rows, st);
+        sort(ids_d_);
+    } else if (cudaMemcpyAsync(bounds_h_.data(), pass_eb_.bounds, bounds_h_.size() * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+               cudaStreamSynchronize(st) != cudaSuccess) {
         throw std::runtime_error("cannot read the prompt's expert ranges back");
+    }
     counted_ = l;
     if (l == 0) pass_rows_ += rows;
     for (int u = first_unit_[(size_t) l]; u < first_unit_[(size_t) l + 1]; ++u) {
@@ -165,6 +174,7 @@ void PromptPath::experts_pass(int l, int rows, cudaStream_t st) {
         }
         if (staging_) release_unit(u, rows, st);
     }
+    cpu_merge(c.ex_rows, st);
 }
 
 // The bank of stage_units_[u] is free: the next unit's copies may go in.

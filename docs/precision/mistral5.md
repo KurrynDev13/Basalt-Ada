@@ -45,7 +45,7 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   `tanhf` followed by `quantize_tokens`). In a routed
   read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
   FP32 latent rows as in decode, so their pairs round as decoded rows do. Which reads are routed ones depends on measured
-  times, as the split of the experts does. Where the card has room only for staging halves of 64 experts, more of a routed
+  times, as the split of the experts does. The CPU's experts of a [sliced pass](#tight-staging) are read and chosen in the same way. Where the card has room only for staging halves of 64 experts, more of a routed
   read's experts are the CPU's: on an 8 GB card, prompts of 2,450 to 3,000 tokens read that way against the same prompts read as
   sliced passes (1,651 scored tokens) gave a mean KL of 0.0075 to 0.0081 where two runs of the passes gave 0.0037, the true
   token's log-prob within 0.006 either way, and the same top token in 97.0% of positions (97.9% between the two runs). Short reads run as decode windows, how short depends on the placement
@@ -127,7 +127,10 @@ with slices for every read over 320 rows:
 | Top-1 agreement | 97.89 ± 0.14 % | 97.66 ± 0.17 % |
 | PPL ratio | 1.0043 ± 0.0004 | 1.0057 ± 0.0006 |
 
-Paired, with the flag against without: mean KLD +0.00132 ± 0.00027, top-1 −0.23 ± 0.08 points. Since then reads
+Paired, with the flag against without: mean KLD +0.00132 ± 0.00027, top-1 −0.23 ± 0.08 points. Since then the CPU computes
+the experts of few rows in a sliced pass: 40 texts (3,840 scored rows) against the build before on an 8 GB card gave a mean KL of
+0.0085 (0.0055 to 0.0126) and a PPL ratio of 1.0004 (0.9930 to 1.0064), where products changed in their last digit gave 0.0127 and
+1.0019. Also since then reads
 of up to 1,024 rows are not sliced ([prompt](../models/mistral5.md#prompt-and-decode)): with the flag they run routed where
 that fits, as they do without it, and no longer as decode windows. Scored on the same card, f0a841c90
 against 3c1651bee, 206 prompts of 325 to 1,019 tokens and the 96 tokens after each (19,776 rows), against full-precision
