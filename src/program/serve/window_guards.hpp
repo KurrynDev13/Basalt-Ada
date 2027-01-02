@@ -47,6 +47,7 @@ inline constexpr const char* kNoScores =
 ///
 /// Before either: a greedy pick is token 0 for a row without scores (row_without_scores), so a pick of 0 has its row
 /// read.  A sampled pick is 0 only when no score is finite: among equal scores it can be any token, which goes unseen.
+/// The accepted rows are looked at again after the guards, which can redraw a pick as 0 or accept more rows.
 template <typename ScanEndFn, typename CanContinueFn, typename ResampleFn, typename CopyLogitsFn>
 WindowGuardStatus check_window_guards(
     ScriptGuard& script_guard,
@@ -69,15 +70,15 @@ WindowGuardStatus check_window_guards(
     ResampleFn&& resample_row,
     CopyLogitsFn&& copy_logits) {
     std::vector<float> lg;
-    const auto lacks_scores = [&](int from) {   // rows [from, emit_a]
-        for (int i = from; i <= emit_a; ++i) {
+    const auto lacks_scores = [&] {   // rows [e0, emit_a]
+        for (int i = e0; i <= emit_a; ++i) {
             if (out[i] != 0) continue;
             lg.resize((size_t) n_vocab);
             if (copy_logits(i, lg) && row_without_scores(lg)) return true;
         }
         return false;
     };
-    if (lacks_scores(e0)) return WindowGuardStatus::no_scores;
+    if (lacks_scores()) return WindowGuardStatus::no_scores;
     const bool has_grammar = gguard != nullptr && gguard->on();
     if (!has_grammar) {
         if (script_guard.on && script_vocab != nullptr) {
@@ -88,6 +89,7 @@ WindowGuardStatus check_window_guards(
                     })) {
                 return WindowGuardStatus::script_failed;
             }
+            if (lacks_scores()) return WindowGuardStatus::no_scores;
         }
         return WindowGuardStatus::ok;
     }
@@ -193,9 +195,9 @@ WindowGuardStatus check_window_guards(
         while (a < T - 1 && window[a + 1] == out[a]) ++a;
         emit_a = a;
         scan_from = miss + 1;
-        if (lacks_scores(scan_from)) return WindowGuardStatus::no_scores;
+        if (lacks_scores()) return WindowGuardStatus::no_scores;   // before a redraw hides a resumed row's 0
     }
-    return WindowGuardStatus::ok;
+    return lacks_scores() ? WindowGuardStatus::no_scores : WindowGuardStatus::ok;
 }
 
 }  // namespace basalt::program::serve
