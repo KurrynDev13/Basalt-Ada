@@ -1,0 +1,38 @@
+{
+  "submitter": "shea-c4",
+  "date": "2027-01-02",
+  "commit": "b418586e5a",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 4070 Ti SUPER",
+      "vram_gib": 16,
+      "power_w": 295,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 18.9,
+      "sm_mhz": 2745,
+      "mem_mhz": 10251
+    }
+  ],
+  "ram_gib": 128,
+  "cpu": "12th Gen Intel Core i7-12700KF, 12 cores",
+  "ram_gbps": 40.0,
+  "os": "Windows",
+  "quant": "STQ_PAIR1",
+  "kv": "int8",
+  "prefill_16k_tps": 1057.3,
+  "prefill_64k_tps": 991.7,
+  "decode_tps": 277.2,
+  "decode_conv_tps": 126.6,
+  "decode_struct_tps": 655.6,
+  "decode_prose_tps": 95.2,
+  "accept_conv_pct": 19.6,
+  "accept_struct_pct": 95.7,
+  "accept_prose_pct": 12.6,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 24.8,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}
