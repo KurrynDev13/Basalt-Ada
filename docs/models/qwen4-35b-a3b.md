@@ -294,45 +294,5 @@ The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, n
 
 ### LastKV retrofit packs
 
-A Qwen4 pack can carry an optional `lastkv` section holding a LastKV retrofit adapter (the LastKV scheme of
-Zefan-Cai/LastKV, `sliding_1c`): the nine consumer full-attention layers (3, 7, 11, 15, 19, 23, 31, 35, 39) stop keeping
-their own full-context K/V. Each attends instead to its own recent window plus `sink_tokens` (1024) early tokens and to
-the donor layer 27's full K/V through small per-layer F32 adapters (a partial-RoPE/NoPE query projection `mk_nope_hi`,
-`mk_rope_a/b_hi`, optional `dynq`; an output combine `mv_hi` with a bounded SwiGLU residual `dyno`), under one joint
-softmax; chunk size 2048. Layer 27 keeps plain full attention, and the adapters are ignored for every other mode.
-
-**Attach** the released `ZefanCai/LastKV-Qwen4-Preview` alphas (or retrofitted ones) to any BF16 qwen4exp pack
-(base or LoRA-merged):
-
-```sh
-python tools/convert/lastkv_attach.py --into PACK.basalt --lastkv DIR
-```
-
-`DIR` is a prepared directory (`meta.json` plus `layer_<il>.safetensors`, F32 tensors per consumer layer);
-`python tools/convert/lastkv_prep.py --alphas lastkv_alphas.safetensors --config config.json --out DIR` builds it
-from the released `LastKV-Qwen4-Preview` adapter file and model config. The section stores each tensor raw F32 at 256-byte boundaries and records
-`meta.lastkv` (donor, consumers, chunk_size, sink_tokens, prev_chunk_mode, dimensions, tensor offsets). Only packs whose
-full-attention layers equal the consumer layers plus the donor layer are accepted; `--undo-dir` rolls back. No other
-section moves. A pack without the section, or an engine from before it, runs plain full attention.
-
-**Requirements and behaviour.** `--kv fp16` resident pools on one GPU. The pack's own store for a consumer layer becomes
-a ring of sink pages plus window pages (`LastKV ring: QSA layer N own-KV pages X -> Y (sink A + ring B)`); the ring is
-used when the kept pages are fewer than the logical pages (short contexts keep full pools). The donor layer keeps the
-whole context. Ring sessions disable prompt checkpoints, cell copy / prefix sharing / conversation snapshot and slot
-preemption (those fall back to reading the prompt again or keeping the slot); conversation cache, `--kv-resident`,
-`--kv-disk`, non-fp16 K/V, multi-GPU/TP/peer prompt split and debug dump options keep the plain QSA path. Log lines:
-`LastKV: 9 consumer layers, donor layer 27, chunk 2048, sink 1024` and `LastKV ring: consumer pools keep sink 1024 +
-chunk 2048 (bound N cells), donor layer 27 keeps the full context`.
-
-**Measured** (RTX 4070 Ti 12 GiB, fp16, native Windows build): 32K context — each consumer layer keeps 2817 pages
-instead of 8192 (sink 256 + ring 2561; 2 slots: 0.06 GiB/slot of KV and state against about 0.63 GiB plain);
-229,376 context — per slot about 0.85 GiB of KV and state against about 4.7 GiB plain, so two slots fit on a 12 GiB card
-(1.7 GiB ceiling together against 9.4 GiB). Decode throughput: 131.9 tok/s single slot (plain 110–150), 61–63 tok/s per
-slot with two slots running; the LastKV part of a 6–9 row verify window costs 1.85 ms for the nine layers. Adapter
-weights add about 166 MB to the pack and its device buffer.
-
-**Quality.** The released Preview alphas were fitted on the Qwen4-35B-A3B base weights: on a LoRA-merged pack they are a
-small non-identity (teacher-forced A/B: mean NLL penalty +0.001 to +0.002 nats/token, perplexity ratio 1.001–1.003,
-top-1 token agreement 94–97%). A Deep-Chunk-KL retrofit on the pack's own weights (same-weight full-KV teacher, 1-KV
-student) removes the drift. Use such a pack for memory-capacity and multi-session work; compare quality against the pack
-without the section.
+A Qwen4 pack can carry an optional `lastkv` section holding a LastKV retrofit adapter (`sliding_1c`): see
+[LastKV retrofit packs](../lastkv.md) for how it works, how to attach it and its requirements and measured cost.

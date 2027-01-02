@@ -76,7 +76,7 @@ download or any re-quantizing.
   tensors (mk_nope_hi, mk_rope_a/b_hi, mv_hi, dynq_*, dyno_*, optional alpha/lo) attached with
   [tools/convert/lastkv_attach.py](../tools/convert/lastkv_attach.py). The engine ignores sections it does not name, so an
   engine from before it runs such a pack with plain full attention, and a pack without it runs plain on any engine.
-  Requirements and limits: [Qwen4-35B-A3B LastKV retrofit packs](models/qwen4-35b-a3b.md#lastkv-retrofit-packs).
+  Requirements and limits: [LastKV retrofit packs](lastkv.md).
 - **Added `meta.dflash2.mean_layers`, optional, no version change:** in place of `target_layers` when a qwen4exp pack's DFlash 2
   drafter reads the mean of those layers' hyper-connection streams. An engine from before it refuses the drafter;
   `--drafter mtp` runs there.
