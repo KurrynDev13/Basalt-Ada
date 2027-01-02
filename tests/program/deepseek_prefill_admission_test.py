@@ -68,19 +68,17 @@ def main():
         try:
             solo(eng, 0, short)
             eng.send("BGEN 1 8 temperature=0 " + ",".join(map(str, prompt)))
-            asked, at = False, -1
+            eng.send("BYIELD 1")    # waiting from the start: the read gives way at its first part's end, which shows the part's size
+            at = -1
             while True:
                 f = eng.read().split()
-                if f[0] == "PP" and int(f[1]) >= args.grid and not asked:
-                    eng.send("BYIELD 1")
-                    asked = True
-                elif f[0] == "YIELDED":
+                if f[0] == "YIELDED":
                     assert f[1] == "1", f
                     at = int(f[2])
                 elif f[0] in ("T", "BT"):
                     raise AssertionError("long admission answered before yielding")
                 elif f[0] == "BADM":
-                    assert f[1:] == ["1", "0"] and asked and args.grid <= at < len(prompt) - 1, (f, at)
+                    assert f[1:] == ["1", "0"] and args.grid <= at < len(prompt) - 1, (f, at)
                     assert at % args.grid == 0, at
                     break
             print(f"secondary admission yielded at {at}", flush=True)
