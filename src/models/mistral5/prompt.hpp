@@ -302,6 +302,8 @@ private:
     };
     std::vector<Unit> stage_units_;       // in layer order; a whole layer each unless sliced_
     std::vector<int> first_unit_;   // [n_moe + 1]
+    int issued_ = 0;                      // units of this pass whose copies are queued
+    int counted_ = -1;                    // the layer whose sort bounds bounds_h_ holds (-1: none this pass)
     cudaStream_t kv_copy_ = nullptr;
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
@@ -320,6 +322,7 @@ private:
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
         bool file = false;        // only the pack file holds it, `at` this offset (`host` is its mapping): read ahead through file_ring_
         uint64_t at = 0;
+        int e = 0;                // the expert
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
