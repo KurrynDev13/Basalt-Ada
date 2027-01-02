@@ -175,6 +175,17 @@ class QuotedCallValues(unittest.TestCase):
                         self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args" and e.call.id == c.id)),
                                          c.arguments)
 
+    def test_a_value_that_ends_its_call_and_opens_another_is_two_calls(self):
+        # As text this is the same as a call that lacks its closer before the next one, so it is read as that.
+        opened = f"{CALL_START}\n{FUNC_START}write_file>\n{PARAM_START}content>\n"
+        for closer in ("", f"\n{CALL_END}"):
+            text = f"{opened}one\n{PARAM_END}\n{FUNC_END}{closer}\n{opened}two\n{PARAM_END}\n{FUNC_END}\n{CALL_END}"
+            for stream in (False, True):
+                with self.subTest(closer=closer, stream=stream):
+                    parser = OutputParser(thinking=False, tools=[SCHEMA], stream_tools=stream)
+                    events = [e for ch in text for e in parser.feed(ch)] + parser.finish()
+                    self.assertEqual([e.call.arguments["content"] for e in events if e.kind == "tool_call"], ["one", "two"])
+
     def test_a_closer_in_single_characters_ends_an_unstreamed_call(self):
         text = f"{CALL_START}{FUNC_START}write_file>\n{FUNC_END}{CALL_END}after"
         parser = OutputParser(thinking=False, tools=[SCHEMA], stream_tools=False)
