@@ -293,15 +293,28 @@ basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mo
 0.7 GB as Q8_0; the 0.6 GiB it frees goes to the expert tier, and the drafter reads the same head. Off by default; a pack whose
 head is not BF16 refuses it.
 
-STQ 1.75 bpw, one RTX 4090 at 300 W, `--spec 4 --route-tail-skip 2 --reproducible --vram-reserve-mib 384`, 12 requests of 600
-tokens a run, two sets in the order BF16, Q8_0, Q8_0, BF16:
+STQ 1.75 bpw, one RTX 4090, `--pool-workers 32 --vram-reserve-mib 384 --max-context 98304`, `basalt-bench` conversation, structured
+and prose texts, three runs each, in the order BF16, Q8_0, Q8_0, BF16. Median time of a window by its rows, each run (36 experts a
+layer on the card with the BF16 head, 38 with Q8_0):
 
-| Head | ms a window, each run | Mean | Drafts accepted |
-|---|---|---:|---:|
-| BF16 | 29.88, 30.37, 29.63, 29.70 | 29.90 | 75.3% |
-| `--head-q8` | 28.27, 28.15, 28.39, 28.45 | 28.32 | 75.8% |
+| Rows | BF16, ms | `--head-q8`, ms | Change |
+|---:|---:|---:|---:|
+| 1 | 25.1, 25.2 | 24.0, 24.3 | -4.0% |
+| 2 | 34.0, 34.0 | 33.0, 33.5 | -2.4% |
+| 3 | 46.3, 45.4 | 44.5, 44.1 | -3.4% |
+| 4 | 61.4, 59.8 | 60.0, 56.0 | -4.3% |
+| 5 | 69.3, 58.3 | 60.8, 69.5 | +2.1% |
+| 6 | 62.8, 62.6 | 58.8, 59.1 | -6.0% |
+| 7 | 74.3, 74.1 | 71.6, 70.4 | -4.3% |
+| 8 | 83.4, 82.5 | 78.2, 78.4 | -5.7% |
+| all, weighted by the BF16 runs' row counts | 51.2 | 48.7 | -4.8% |
 
-Quality, `tools/ppl_gate.py` against the BF16 model, 100 chunks (25,500 rows), the expert tier frozen in both runs:
+At 4 and 5 rows (few windows) the runs differ by more than the options do; 5 rows shows no gain.
+
+Scores of long prompts, 1,524 rows, against the BF16 head: KL 0.0039 (0.0024 to 0.0055), where one build scored twice gives 0.0035;
+PPL ratio 0.9987 (0.9937 to 1.0037), same top-1 97.5%.
+
+On an earlier version, `tools/ppl_gate.py` against the full BF16 model, 100 chunks (25,500 rows), the expert tier frozen in both runs:
 
 | Head | KLD | Same top-1 | PPL / reference PPL |
 |---|---:|---:|---:|
