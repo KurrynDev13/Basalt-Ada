@@ -17,6 +17,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace basalt;
@@ -732,8 +733,9 @@ int main() {
             }
             // take_in_rows: in a window of up to that many rows a miss the bus brings takes the slot of the least used expert,
             // and the counts that name that expert outlive a prompt. In a larger window (here four rows), and without it,
-            // the miss goes through scratch and every slot keeps its expert.
-            for (const int take_rows : {0, 3, 4}) {
+            // the miss goes through scratch and every slot keeps its expert. `gap`: rows that pass between the uses of the most
+            // used experts and those of the others; the counts halve after take_in_half_life (128), not victim_half_life (64).
+            for (const auto [take_rows, gap] : {std::pair{0, 0}, {3, 0}, {4, 0}, {4, 70}, {4, 130}}) {
                 core::ExpertTierSpec sa = spec;
                 sa.name = "test-take-in";
                 sa.keep_homes = false;
@@ -762,7 +764,9 @@ int main() {
                 // the last four, whose slots fit the misses below, are used most and longest ago: by age alone they go first
                 const size_t most = held.size() - 4;
                 for (int round = 0; round < 6; ++round) look(most);
-                for (size_t i = 0; i < most; i += 4) look(std::min(i, most - 4));
+                if (gap > 0) tier_a->begin_token(gap);
+                for (int round = 0; round < (gap > 0 ? 5 : 1); ++round)
+                    for (size_t i = 0; i < most; i += 4) look(std::min(i, most - 4));
                 if (take_rows > 0) tier_a->forget_use();
                 tier_a->begin_token(4);
                 CHECK(tier_a->lookup(0, cold.data() + cold.size() - 4, 4, lk, err));
@@ -778,7 +782,9 @@ int main() {
                 for (const int32_t e : held) lost += tier_a->locate(0, e).dev == nullptr;
                 CHECK(kept == (take_rows >= 4 ? fetched : 0));
                 CHECK(lost == kept);
-                for (size_t j = most; j < held.size(); ++j) CHECK(tier_a->locate(0, held[j]).dev != nullptr);
+                int most_lost = 0;
+                for (size_t j = most; j < held.size(); ++j) most_lost += tier_a->locate(0, held[j]).dev == nullptr;
+                CHECK(most_lost == (gap > 128 ? kept : 0));   // six uses, halved to three, give way to five
             }
             // v8 3-class VRAM cache (Q8_0 > Q6_K > Q4_K) with layer_weights, multi-hop keep_hottest() augmenting
             // chains across partial lends, and byte-exact data integrity
