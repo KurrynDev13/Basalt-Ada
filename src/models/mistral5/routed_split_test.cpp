@@ -152,6 +152,13 @@ int main() {
     check(near(routed_layer_ms(s, 0.5, 0.07), 50 + 35) && near(routed_layer_ms(s, 0.1, 0.07), 70), "two turns: the second after the card");
     check(near(routed_turn_units(3, 20, 8), routed_units(20, 8)), "a turn's units are those of its jobs");
 
+    // a sliced pass: 2 slices' 4 experts are queued, of 4 more the pool takes those of few rows while it needs at most half of the copies' time
+    const std::vector<int> rare = {0, 3, 2, 1}, of = {1, 400, 16, 8};
+    check(sliced_share(rare, of, 4, 8, 1.0, 1.0) == 2, "0.56 + 1 units against half of 6 copies, 2 more against half of 5");
+    check(sliced_share(rare, of, 4, 8, 1.0, 0.1) == 3, "a faster pool takes one more, not the expert of 50 jobs");
+    check(sliced_share(rare, of, 4, 8, 1.0, 100.0) == 0 && sliced_share({}, of, 4, 8, 1.0, 1.0) == 0, "a slow pool, or nothing left: none");
+    check(sliced_share({0, 1}, {kRoutedPoolRows, 1}, 1000, 8, 1.0, 1e-6) == 1, "its rows stay in the pool's room");
+
     if (failures) return 1;
     std::printf("mistral5 routed split: ok\n");
     return 0;

@@ -102,7 +102,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   `--prompt-tight-staging` ([quality cost](../precision/mistral5.md#tight-staging)) it stays in chunks where slices fit: on
   one card, with MXFP4 experts, more than 64 of a layer's off the card and no VRAM lent out, each layer's experts are staged and multiplied
   in slices of up to 64, and a pass takes up to 48 narrow chunks: every chunk of a block chooses its experts, each slice is
-  copied once and multiplied for all the chunks' rows in one product, then every chunk merges its own. The plan is the one
+  copied once (from a layer's third on without the experts no row chose) and multiplied for all the chunks' rows in one product, then every
+  chunk merges its own. In a pass of several chunks and up to 16,384 rows the CPU pool computes the experts of the fewest rows from the
+  third slice on meanwhile, and they are not copied in (where the room of the routed reads is open). The plan is the one
   with the fewest passes over the read, then the widest slice (64, 32 or 16), then the widest chunk (steps of 512 rows).
   A read of up to 1,024 rows is never sliced, as a sweep over the experts costs more than its windows: it runs routed where that
   fits, else as windows.

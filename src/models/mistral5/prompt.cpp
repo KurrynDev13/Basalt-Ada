@@ -560,7 +560,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         if (!lent && routed_ && routed_stage_ > kRoutedStageMin) {
             // No room for the routed read's staging beside its buffers: half the staging first, where the estimate still has the
-            // read pay with the pool computing what the narrower halves no longer hold. A sliced pass copies every expert in.
+            // read pay with the pool computing what the narrower halves no longer hold. A sliced pass copies in nearly every expert.
             routed_stage_ = kRoutedStageMin, judge_routed();
             routed_ = routed_pays(rows);
             round = -1;
@@ -767,6 +767,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 }
                 const size_t bank = (stage_units_.size() - 1) % (size_t) banks_;
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                x.e = e;
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (x.host && !src.peer && !tier->ram_blob(l, e)) {
                     x.file = true, x.at = m_.pack().experts_range.offset + m_.pack().experts[(size_t) l].offset + (uint64_t) e * x.bytes;
@@ -911,6 +912,7 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 bool PromptPath::issue(int u, int rows, cudaStream_t st, std::string& err) {
     const Unit& unit = stage_units_[(size_t) u];
     const int l = unit.l, b = u % banks_;
+    issued_ = u + 1;
     const std::span<Staged> staged = std::span(ram_[(size_t) l]).subspan((size_t) unit.k0, (size_t) (unit.k1 - unit.k0));
     if (u == 0 && !peer_ping_.empty()) {
         const auto now = std::chrono::steady_clock::now();
@@ -950,6 +952,8 @@ bool PromptPath::issue(int u, int rows, cudaStream_t st, std::string& err) {
     if (file_on_) read_files(l);   // they land while the RAM tier's go over the link
     for (Staged& x : staged) {
         if (!x.host) continue;
+        // (a sliced pass stages a layer's later slices after its choices are read back)
+        if (l == counted_ && bounds_h_[(size_t) x.e] == bounds_h_[(size_t) x.e + 1]) continue;
         if (x.ready) {
             x.ready = false;
         } else if (x.batch) {
@@ -1030,7 +1034,7 @@ bool PromptPath::issue(int u, int rows, cudaStream_t st, std::string& err) {
 
 void PromptPath::start(cudaStream_t st) {
     first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_ && !selective_;
-    pass_rows_ = 0;
+    pass_rows_ = 0, counted_ = -1;
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);

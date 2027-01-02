@@ -81,6 +81,21 @@ inline RoutedSplit routed_split(const std::vector<int>& order, const std::vector
     return s;
 }
 
+/// How many of `order`, experts of a sliced pass's layer with the fewest rows first, the pool takes, while the card gets the others and
+/// `copies` more, which are queued: until its work would take longer than half of all those copies. An expert costs the pool at least about its
+/// copy, and past that the layer waits for the pool. Its rows fit kRoutedPoolRows.
+inline int sliced_share(const std::vector<int>& order, const std::vector<int>& rows, int copies, int job_rows, double copy_ms, double job_ms) {
+    copies += (int) order.size();
+    double units = 0;
+    int n = 0, pool_rows = 0;
+    for (int e : order) {
+        units += routed_units(rows[(size_t) e], job_rows), pool_rows += rows[(size_t) e];
+        if (units * job_ms > 0.5 * (copies - n - 1) * copy_ms || pool_rows > kRoutedPoolRows) break;
+        ++n;
+    }
+    return n;
+}
+
 /// The time of a copy, or of a full job, after a layer in which `n` of them took `ms`. Fewer than 32 scatter and carry what a batch costs by
 /// itself, so they only count when they took less than half as long as thought: a time that a hold-up made far too long leaves that side few,
 /// and they bring it back. One layer raises it by a quarter at most.

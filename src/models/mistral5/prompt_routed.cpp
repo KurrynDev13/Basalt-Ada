@@ -1,5 +1,5 @@
 // src/models/mistral5/prompt_routed.cpp - the prompt path's routed read (PromptPath::routed_pays): a layer's choices back to the
-// host, the experts with the most rows over the link, the others by the CPU pool.
+// host, the experts with the most rows over the link, the others by the CPU pool. A sliced pass shares its rarest experts the same way.
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/card_link.hpp"
@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <future>
+#include <numeric>
 #include <stdexcept>
 
 namespace basalt::models::mistral5 {
@@ -258,7 +259,11 @@ void PromptPath::routed_end() {
                           (double) r_copies_ / r_layers_, (double) r_cpu_ / r_layers_, (double) r_off_ / r_layers_, copy_ms_.locked, held, job_ms_,
                           card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0.);
     }
-    r_layers_ = r_copies_ = r_cpu_ = r_off_ = 0;
+    if (s_layers_)
+        basalt::log::info("basalt mistral5", "prompt path: a sliced read, the pool computed %.0f experts a layer, %.0f pairs (%.3f ms a job)",
+                          (double) s_experts_ / s_layers_, (double) s_cpu_ / s_layers_, slice_job_ms_);
+    r_layers_ = r_copies_ = r_cpu_ = r_off_ = s_layers_ = s_experts_ = s_cpu_ = 0;
+    late_.clear();   // left over only where a read failed before its merge
     routed_ = false;
 }
 
@@ -362,20 +367,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
             quant_[(size_t) (i / g.n_used)] = 1;
             ids_h_[i] = -1;   // the card leaves the pair out
         }
-    units_ = routed_turn_units(jobs_.size(), cpu_n_, bk::cpu::MAXT);
-    if (cpu_n_ > 0) {
-        const bk::cpu::NativeFmt* f = late_f_ = &tier->fmt(l);
-        bk::cpu::ExpertPool* pool = tier->pool();
-        // (a system out of threads runs it when the merge asks for it)
-        cpu_fut_ = std::async(std::launch::async | std::launch::deferred, [this, f, pool, rows, LT] {
-            const auto t = std::chrono::steady_clock::now();
-            for (int r = 0; r < rows; ++r)
-                if (quant_[(size_t) r]) bk::cpu::native_quant_act(*f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * act_stride_);
-            pool->run_split_multi_native(*f, jobs_.data(), (int) jobs_.size());
-            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
-        });
-        cpu_pending_ = true;
-    }
+    pool_start(l, rows);
     // a copy from memory that is not page-locked holds the host: the pool is at work beside it
     if (!locked)
         timed([&] {
@@ -410,11 +402,70 @@ void PromptPath::pool_pair(const PoolPair& p) {
     dst_h_[cpu_n_++] = p.pair;
 }
 
+// The turn in hand runs beside the card: the rows marked in quant_ rounded as the pool reads them, then the jobs.
+void PromptPath::pool_start(int l, int rows) {
+    units_ = routed_turn_units(jobs_.size(), cpu_n_, bk::cpu::MAXT);
+    if (cpu_n_ == 0) return;
+    const bk::cpu::NativeFmt* f = late_f_ = &m_.tier()->fmt(l);
+    bk::cpu::ExpertPool* pool = m_.tier()->pool();
+    // (a system out of threads runs it when the merge asks for it)
+    cpu_fut_ = std::async(std::launch::async | std::launch::deferred, [this, f, pool, rows, LT = (size_t) m_.geo().n_latent] {
+        const auto t = std::chrono::steady_clock::now();
+        for (int r = 0; r < rows; ++r)
+            if (quant_[(size_t) r]) bk::cpu::native_quant_act(*f, lat_h_ + (size_t) r * LT, acts_ + (size_t) r * act_stride_);
+        pool->run_split_multi_native(*f, jobs_.data(), (int) jobs_.size());
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    });
+    cpu_pending_ = true;
+}
+
+// A sliced pass of `rows` rows leaves layer l's experts of the fewest rows to the pool, among those of slices not queued yet: their pairs
+// leave the choices before the card's sort, so that nothing of them is copied in or multiplied there. bounds_h_ gets that sort's bounds.
+void PromptPath::share_slices(int l, const float* lat, const int32_t* ids, int rows, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert, n = rows * g.n_used;
+    const uint8_t* const* host = off_host_.data() + (size_t) l * NE;
+    queue_copy(ids_h_, ids, (size_t) n * 4, cudaMemcpyDeviceToHost, st, "a layer's choices");
+    queue_copy(lat_h_, lat, (size_t) rows * g.n_latent * 4, cudaMemcpyDeviceToHost, st, "a layer's activations");
+    if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("mistral5 prompt: a layer's choices did not come back");
+    std::fill(cnt_.begin(), cnt_.end(), 0);
+    for (int i = 0; i < n; ++i)
+        if (const int e = ids_h_[i]; e >= 0 && e < NE) ++cnt_[(size_t) e];
+    order_.clear();
+    int copies = 0;
+    for (int u = first_unit_[(size_t) l]; u < first_unit_[(size_t) l + 1]; ++u)
+        for (int k = stage_units_[(size_t) u].k0; k < stage_units_[(size_t) u].k1; ++k) {
+            const int e = ram_[(size_t) l][(size_t) k].e;
+            if (u < issued_) ++copies;
+            else if (cnt_[(size_t) e] > 0) order_.push_back(e);
+        }
+    std::stable_sort(order_.begin(), order_.end(), [&](int a, int b) { return cnt_[(size_t) a] < cnt_[(size_t) b]; });
+    const double copy_ms = copy_ms_.of(order_.empty() || m_.tier()->pinned_blob(l, order_[0]) != nullptr);
+    if (slice_job_ms_ <= 0) slice_job_ms_ = copy_ms / 2;   // none was timed yet
+    order_.resize((size_t) sliced_share(order_, cnt_, copies, bk::cpu::MAXT, copy_ms, slice_job_ms_));
+    std::fill(chosen_.begin(), chosen_.end(), 0);
+    for (int e : order_) chosen_[(size_t) e] = 1, cnt_[(size_t) e] = 0;
+    std::fill(quant_.begin(), quant_.begin() + rows, 0);
+    pool_turn();
+    for (int i = 0; i < n; ++i) {
+        const int e = ids_h_[i];
+        if (e < 0 || e >= NE || !chosen_[(size_t) e]) continue;
+        pool_pair({i, e, host[e]});
+        quant_[(size_t) (i / g.n_used)] = 1;
+        ids_h_[i] = -1;   // the card leaves the pair out
+    }
+    queue_copy(ids_d_, ids_h_, (size_t) n * 4, cudaMemcpyHostToDevice, st, "the card's share of the choices");
+    pool_start(l, rows);
+    ++s_layers_, s_experts_ += order_.size(), s_cpu_ += (uint64_t) cpu_n_;
+    bounds_h_[0] = 0;
+    std::partial_sum(cnt_.begin(), cnt_.end(), bounds_h_.begin() + 1);
+}
+
 void PromptPath::cpu_merge(float* out, cudaStream_t st) {
     if (!cpu_pending_) return;
     cpu_pending_ = false;
     const double ms = cpu_fut_.get();
-    if (units_ > 0) job_ms_ = routed_retimed(job_ms_, ms, units_);
+    if (double& job = routed_ ? job_ms_ : slice_job_ms_; units_ > 0) job = routed_retimed(job, ms, units_);
     bk::scatter_rows_f32(cpu_out_, out, dst_h_, cpu_n_, m_.geo().n_latent, st);   // both page-locked: the card reads them in place
     for (size_t at = 0; at < late_.size();) {
         if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the pool's rows did not reach the card");
