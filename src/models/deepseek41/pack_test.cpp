@@ -466,6 +466,22 @@ int main() {
         expect_reject(sp, tname, want);
     }
 
+    // --head-q8 takes a BF16 head of whole Q8_0 blocks and no other
+    for (const auto& [head, want] : std::vector<std::pair<const char*, const char*>>{
+             {R"("type_id":30,"shape":[256,4],"offset":32,"bytes":2048)", ""},
+             {R"("type_id":14,"shape":[256,4],"offset":32,"bytes":2048)", "ggml type 14"},
+             {R"("type_id":30,"shape":[48,4],"offset":32,"bytes":384)", "whole Q8_0 blocks"},
+         }) {
+        Spec sp;
+        sp.gguf_bytes = 4096;
+        sp.tensors = std::string(R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},"output.weight":{)") + head + "}}";
+        Pack p;
+        std::string err;
+        check(try_open(sp, p, err), "the head's pack opens", err);
+        const bool ok = head_to_q8(p, err);
+        check(ok == !*want && (ok ? p.tensors.at("output.weight").to_q8 : err.find(want) != std::string::npos), "--head-q8", err);
+    }
+
     // is_router_weight and f32_range_is_bf16 validation
     {
         check(is_router_weight("blk.0.ffn_gate_inp.weight"), "is_router_weight matches layer router");

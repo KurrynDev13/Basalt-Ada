@@ -119,6 +119,7 @@ public:
             basalt::log::error("basalt deepseek41", "--prompt-replay runs fewer rows than the prompt skip: not with --no-prompt-skip");
             return 2;
         }
+        if (o.head_q8) o.lossy.push_back({"--head-q8", "--head-q8: the BF16 output head is rounded to Q8_0"});
         if (o.prompt_replay)
             o.lossy.push_back({"--prompt-replay", "--prompt-replay: a prompt read runs layers 20 and up on its last rows only, "
                                                   "not the model's full read"});

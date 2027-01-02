@@ -178,6 +178,8 @@ int main(int argc, char** argv) {
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
         const auto o = ds->make_options();
         check(!ds->finish_flags(*o) && o->lossy.empty(), "deepseek41 with no flag is not lossy");
+        o->head_q8 = true;
+        check(!ds->finish_flags(*o) && o->lossy.size() == 1 && o->lossy[0].flag == "--head-q8", "deepseek41 --head-q8 is lossy");
         {
             const auto g = ds->make_options();
             g->spec = 8;

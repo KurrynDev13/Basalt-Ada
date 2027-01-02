@@ -84,6 +84,8 @@
 "                       for the encoder and give them back refilled\n"
 "  --vision-external    --serve takes images whose embeddings come from basalt-vision --model FILE\n"
 "                       (GENI requests)\n"
+"  --head-q8            round a BF16 output head to Q8_0 as it loads: faster windows and VRAM for\n"
+"                       experts, but NOT the pack's own head.  Default off\n"
 "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"
 "                       reads, the same math from the last prompt token on, another batch shape's rounding\n"
 "  --prompt-tight-staging  on a card short of expert staging room, try to keep a long prompt in chunks\n"

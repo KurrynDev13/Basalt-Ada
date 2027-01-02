@@ -424,4 +424,20 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     return true;
 }
 
+bool head_to_q8(Pack& p, std::string& err) {
+    const auto it = p.tensors.find("output.weight");
+    if (it == p.tensors.end() || it->second.type != 30) {
+        err = "--head-q8 rounds a BF16 output head; this pack's is " +
+              (it == p.tensors.end() ? std::string("missing") : "ggml type " + std::to_string(it->second.type));
+        return false;
+    }
+    TensorRef& t = it->second;
+    if (t.shape.size() != 2 || t.shape[0] % 32 != 0 || t.bytes != t.shape[0] * t.shape[1] * 2) {
+        err = "--head-q8: the output head's rows are not whole Q8_0 blocks";
+        return false;
+    }
+    t.to_q8 = true;
+    return true;
+}
+
 }  // namespace basalt::models::deepseek41

@@ -80,6 +80,9 @@ CASES = [
     ("-", ["--ple-row-cache", "0"], 2, "unknown argument: --ple-row-cache"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
+    ("deepseek41", [], None, "head_q8=false"),
+    ("deepseek41", ["--head-q8"], None, "head_q8=true"),
+    ("mistral5", ["--head-q8"], 2, "unknown argument: --head-q8"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),
 ]
