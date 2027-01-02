@@ -51,8 +51,13 @@ void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream)
 void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
 
 /// h[r][k] = fp16(silu(min(g, limit)) * clamp(u, -limit, limit)) over interleaved gu[r][2*k] = g, gu[r][2*k+1] = u
-/// (the layout exl3_dequant_gu_f16 produces). When limit <= 0, plain SwiGLU.
-void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream);
+/// (the layout exl3_dequant_gu_f16 produces), gu in FP32 or FP16 (uint16_t). When limit <= 0, plain SwiGLU.
+template <class T>
+void swiglu_interleaved_clamped_f16(const T* gu, uint16_t* h, int64_t rows, int n_ff, float limit, void* stream);
+/// dst[rows][out] = x[rows][in] * w[out][in]^T through cuBLAS on FP16 weights and rows, summed and written in FP16 (`f16_sums`) or FP32.
+bool stq_product(void* blas, int out, int rows, int in, const void* w, const void* x, void* dst, bool f16_sums);
+/// dst[i] = src[i], FP16 to FP32, for i < total.
+void widen_f16(const uint16_t* src, float* dst, int64_t total, void* stream);
 
 class PrefillFfn {
 public:

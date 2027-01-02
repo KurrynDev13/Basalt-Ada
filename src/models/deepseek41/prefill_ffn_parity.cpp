@@ -206,6 +206,98 @@ void test_engram_dense_rows(dstest::Verdict& v, void* st) {
     v.expect(dmax < 1e-2 * big, "the tiles and the loop agree to the q8 quantization's error");
 }
 
+float half_value(uint16_t b) {
+    const int e = b >> 10 & 31, m = b & 1023;
+    const float a = e == 31 ? INFINITY : e ? std::ldexp((float) (1024 + m), e - 25) : std::ldexp((float) m, -24);
+    return b & 0x8000 ? -a : a;
+}
+uint16_t half_bits(float x) {   // nearest, |x| below the end of FP16
+    const float a = std::fabs(x);
+    const int e = a < 0x1p-14f ? -14 : std::ilogb(a);
+    const int m = (int) std::nearbyint(std::ldexp(a, 10 - e));   // carries into the exponent by itself
+    return (uint16_t) ((x < 0 ? 0x8000 : 0) + (a < 0x1p-14f ? m : ((e + 14) << 10) + m));
+}
+
+// The activation and the widening over an FP16 product result: the same as over its FP32 values, for every FP16 pattern but NaN, and with
+// the limit finite for the infinities as well.
+void test_f16_products(dstest::Verdict& v, void* st) {
+    std::vector<uint16_t> bits;
+    for (int b = 0; b < 0x10000; ++b)
+        if ((b & 0x7fff) <= 0x7c00) bits.push_back((uint16_t) b);
+    std::vector<uint16_t> gu16;   // every value once as a gate and once as an up value (3 does not divide their number)
+    for (size_t i = 0; i < bits.size(); ++i) gu16.push_back(bits[i]), gu16.push_back(bits[(i * 3 + 1) % bits.size()]);
+    const int64_t n = (int64_t) gu16.size();
+    Dev<uint16_t> d16(gu16), ha((size_t) n / 2), hb((size_t) n / 2);
+    Dev<float> d32((size_t) n);
+    widen_f16(d16.p, d32.p, n, st);
+    check(cudaStreamSynchronize((cudaStream_t) st), "FP16 rows sync");
+    const std::vector<float> wide = d32.down();
+    bool exact = true;
+    for (int64_t i = 0; i < n; ++i) exact &= wide[(size_t) i] == half_value(gu16[(size_t) i]);
+    v.expect(exact, "FP16 rows widen exactly");
+    for (const float limit : {kLimit, 0.0f}) {
+        swiglu_interleaved_clamped_f16(d16.p, ha.p, 1, (int) (n / 2), limit, st);
+        swiglu_interleaved_clamped_f16(d32.p, hb.p, 1, (int) (n / 2), limit, st);
+        check(cudaStreamSynchronize((cudaStream_t) st), "FP16 activation sync");
+        const std::vector<uint16_t> h = ha.down();
+        v.expect(h == hb.down(), "the SwiGLU of FP16 gate and up values");
+        if (limit > 0)
+            v.expect(std::all_of(h.begin(), h.end(), [](uint16_t b) { return (b & 0x7c00) != 0x7c00; }), "the clamped SwiGLU is finite past FP16");
+          double off = 0;   // from the double reference, in units of its FP16 step
+        for (size_t i = 0; i < h.size(); ++i) {
+            double g = wide[2 * i], u = wide[2 * i + 1];
+            if (limit > 0) g = std::min(g, (double) limit), u = std::clamp(u, -(double) limit, (double) limit);
+            const double want = (g < -100 ? 0.0 : g / (1 + std::exp(-g))) * u, got = half_value(h[i]);
+            if (!(std::fabs(want) < 65504)) continue;
+            off = std::max(off, std::fabs(got - want) / std::max(std::ldexp(1.0, -24), std::ldexp(1.0, std::ilogb(want == 0 ? 1e-30 : want) - 10)));
+        }
+        std::printf("SwiGLU of FP16 values, limit %g: at most %.3f FP16 steps from the double reference\n", limit, off);
+        v.expect(off <= 0.6, "the SwiGLU of FP16 values against the double reference");
+    }
+}
+
+// An expert's two products at the model's shapes, with FP16 and with FP32 sums, against a double reference: the first rows of calls of
+// 64, 128 and 300 rows, so the same row is also seen on both sides of the length from which the gate+up product sums in FP16.
+void test_stq_products(dstest::Verdict& v, void* st) {
+    constexpr int kRows = 300, kSeen = 3;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> gauss;
+    cublasHandle_t blas = nullptr;
+    v.expect(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS && cublasSetStream(blas, (cudaStream_t) st) == CUBLAS_STATUS_SUCCESS, "cuBLAS");
+    for (const auto& [out, in] : {std::pair{2 * FF, H}, std::pair{H, FF}}) {
+        std::vector<uint16_t> w((size_t) out * in), x((size_t) kRows * in);
+        for (auto& e : w) e = half_bits(0.02f * gauss(rng));
+        for (auto& e : x) e = half_bits(gauss(rng));
+        std::vector<double> want((size_t) kSeen * out);
+        double big = 0;
+        for (int r = 0; r < kSeen; ++r)
+            for (int o = 0; o < out; ++o) {
+                double sum = 0;
+                for (int k = 0; k < in; ++k) sum += half_value(w[(size_t) o * in + k]) * half_value(x[(size_t) r * in + k]);
+                want[(size_t) r * out + o] = sum;
+                big = std::max(big, std::fabs(sum));
+            }
+        Dev<uint16_t> dw(w), dx(x), d16((size_t) kRows * out);
+        Dev<float> d32((size_t) kRows * out), wide((size_t) kRows * out);
+        for (const int rows : {64, 128, kRows})
+            for (const bool half : {false, true}) {
+                v.expect(stq_product(blas, out, rows, in, dw.p, dx.p, half ? (void*) d16.p : d32.p, half), "the expert product runs");
+                if (half) widen_f16(d16.p, wide.p, (int64_t) rows * out, st);
+                check(cudaStreamSynchronize((cudaStream_t) st), "expert product sync");
+                const std::vector<float> got = half ? wide.down() : d32.down();
+                double worst = 0, err2 = 0, ref2 = 0;
+                for (size_t i = 0; i < want.size(); ++i) {
+                    const double d = got[i] - want[i];
+                    worst = std::max(worst, std::fabs(d)), err2 += d * d, ref2 += want[i] * want[i];
+                }
+                const double rel = std::sqrt(err2 / ref2);
+                std::printf("expert product %d x %d, %d rows, FP%d sums: max abs %.2e of %.2f, rms rel %.2e\n", out, in, rows, half ? 16 : 32, worst, big, rel);
+                v.expect(rel < (half ? 1e-2 : 1e-4) && worst < (half ? 3e-2 : 1e-3) * big, "the expert product against the double reference");
+            }
+    }
+    v.expect(cublasDestroy(blas) == CUBLAS_STATUS_SUCCESS, "cuBLAS destroy");
+}
+
 // The second card's STQ products over a mixed-rate PAIR1 layer at the real geometry: the same experts the main card
 // would run fused (<= 24 rows) or FP16-dequant + GEMM (> 24 rows), some of their blobs on the peer card, some in
 // pinned RAM, against the single-card reference over the same blobs. Skips cleanly without a second card.
@@ -602,6 +694,8 @@ int main() {
         test_engram_dense_rows(v, st);
     else
         std::printf("engram: skipped on sm_%d%d (main-card work)\n", prop.major, prop.minor);
+    test_f16_products(v, st);
+    test_stq_products(v, st);
 
     ExpertLayer el;
     el.gu_type = el.d_type = GGML_TYPE_NVFP4;
