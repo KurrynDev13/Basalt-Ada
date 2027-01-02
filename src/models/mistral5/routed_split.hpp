@@ -2,6 +2,8 @@
 // types, so a CPU test can read it).
 #pragma once
 
+#include "pass_plan.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -243,5 +245,11 @@ inline double pass_layer_ms(int off, int staged, double pass_ms, double routed_m
 /// from a pass (negative: neither yet, then taken as long as the split); `copies`, a pass's copies, which the card's work of a pass
 /// can hide behind but not shorten. On a link fast enough that the card's own work outlasts the copies this is never true.
 inline bool routed_pays(double split, double card, double copies) { return split + (card < 0 ? split : card) < copies; }
+
+/// Whether a read, or a longer one's chunk, of `rows` rows is tried as the first routed one although the estimate is against it.
+/// Once an engine start: before one there is only a pass's time to go by, which holds its copies, and such reads would stay passes for good.
+/// What the first one measures decides from then on, so a short read, whose rows cost more each, is not the one tried.
+inline constexpr int kRoutedTry = 6144;
+inline bool routed_first(int rows, bool measured) { return !measured && rows > kPromptChunkFrom && rows <= kRoutedTry; }
 
 }  // namespace basalt::models::mistral5

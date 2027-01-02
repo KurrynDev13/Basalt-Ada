@@ -572,7 +572,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         if (!lent && routed_ && (routed_stage_.any() || routed_stage_.own_most > RoutedStage::kOwnMin)) {
             // No room for the routed read's staging beside its buffers: without experts ahead first, then with half the room for a layer's
-            // own, where the estimate still has the read pay with what is left. A sliced pass copies every expert in.
+            // own, where the estimate still has the read pay with what is left, or it is the one tried first. A sliced pass copies every expert in.
             routed_width(routed_stage_.any() ? RoutedStage::kOwn : RoutedStage::kOwnMin, 0);
             routed_ = routed_pays(rows);
             plan_ahead(0);
