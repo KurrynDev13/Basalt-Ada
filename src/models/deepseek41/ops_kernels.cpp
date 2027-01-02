@@ -327,7 +327,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.adapter = &adapter_;
     auto& shared = m_.shared_attn_batch(card_);
     int& shared_cap = m_.shared_attn_batch_cap(card_);
-    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens);
+    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens) && !m_.loan_holder();   // one in the tier's loan ends with the read
     const bool shared_idle = !shared || shared.use_count() == 1;
     if (cacheable && shared && shared_idle && shared_cap >= max_tokens) {
         shared->rebind(c);

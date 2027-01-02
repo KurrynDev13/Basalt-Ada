@@ -516,12 +516,7 @@ private:
     template <class P>
     bool alloc(P** p, size_t bytes) {
         void* v = nullptr;
-        if (prefillp::attn_batch_cacheable(cap_)) {   // it may outlive the read, and so a loan
-            if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
-            allocs_.push_back(v);
-        } else if (!m_.prompt_buffer(&v, bytes, allocs_)) {
-            return false;
-        }
+        if (!m_.prompt_buffer(&v, bytes, allocs_)) return false;
         cudaMemset(v, 0, bytes);
         *p = (P*) v;
         return true;

@@ -68,7 +68,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 }
                 err.clear();
                 short_prompt_ = false;
-                lend_tiers(prefill_lend_bytes(plan_tokens), !m_.loan_holder() && plan_tokens > prefillp::kShortChunk);   // a loan did not do: unmap
+                lend_tiers(prefill_lend_bytes(plan_tokens), !m_.loan_holder());   // a loan did not do: unmap
                 if (!make_prefill_fit(plan_tokens, err)) {
                     err.clear();
                     lend_tiers();
@@ -272,7 +272,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!prefill_ && !make_prefill_fit(n_rows, err)) {
         err.clear();
         short_prompt_ = false;
-        lend_tiers(prefill_lend_bytes(n_rows), n_rows > prefillp::kShortChunk);
+        lend_tiers(prefill_lend_bytes(n_rows), /*in_loan=*/true);
         if (!make_prefill_fit(n_rows, err)) {
             err.clear();
             lend_tiers();
@@ -450,7 +450,7 @@ uint64_t Session::prefill_lend_bytes(int tokens) const {
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
 // When need_bytes > 0 and segmented VMM lending is active, lend only enough tail segments for the prompt
 // workspaces so the remaining hottest experts stay resident in VRAM; fall back to lend_all() otherwise. With `in_loan` the
-// buffers may go into the lent part itself: not those of a short chunk, whose attention batch stands outside.
+// buffers may go into the lent part itself.
 void Session::lend_tiers(uint64_t need_bytes, bool in_loan) {
     m_.loan_holder() = nullptr;
     std::string te;

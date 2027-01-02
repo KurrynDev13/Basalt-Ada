@@ -153,7 +153,7 @@ public:
     /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
-    /// The session whose long read has its buffers in the tier's loan (Session::end_loan closes them), null without one.
+    /// The session whose read has its buffers in the tier's loan (Session::end_loan closes them), null without one.
     void*& loan_holder() const { return loan_holder_; }
     /// Reusable short-prompt Prefill and AttnBatch workspaces shared across sessions (rebound per slot with zero GPU allocs).
     std::shared_ptr<Prefill>& shared_prefill() const { return shared_prefill_; }
