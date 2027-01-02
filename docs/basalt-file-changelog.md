@@ -71,6 +71,12 @@ download or any re-quantizing.
   pack's `mtp/*` sections and a `gguf_kv.general.name` naming a model a published draft exists for (Qwen4-35B-A3B); the
   engine ignores sections it does not name, so an engine from before it runs such a pack
   plain, and a pack without it runs plain on any engine.
+- **Added `lastkv`, optional, no version change:** a qwen4exp pack's LastKV retrofit adapter: `meta.lastkv` (donor layer,
+  consumer layers, chunk_size, sink_tokens, prev_chunk_mode, dimensions, per-layer tensor offsets) plus per-consumer F32
+  tensors (mk_nope_hi, mk_rope_a/b_hi, mv_hi, dynq_*, dyno_*, optional alpha/lo) attached with
+  [tools/convert/lastkv_attach.py](../tools/convert/lastkv_attach.py). The engine ignores sections it does not name, so an
+  engine from before it runs such a pack with plain full attention, and a pack without it runs plain on any engine.
+  Requirements and limits: [Qwen4-35B-A3B LastKV retrofit packs](models/qwen4-35b-a3b.md#lastkv-retrofit-packs).
 - **Added `meta.dflash2.mean_layers`, optional, no version change:** in place of `target_layers` when a qwen4exp pack's DFlash 2
   drafter reads the mean of those layers' hyper-connection streams. An engine from before it refuses the drafter;
   `--drafter mtp` runs there.
