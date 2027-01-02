@@ -297,7 +297,9 @@ int main() {
             while (wider > c && narrower_chunk(wider) > c) wider = narrower_chunk(wider);
             const auto total = [&](int k) { return chunk_bytes(one, k, 200000) + dual_extra_bytes(one, k) + kPairSlack + kMargin; };
             CHECK(total(c) <= room);
-            CHECK(c == kMaxChunk || total(wider) > room);
+            CHECK(c == kMaxChunk || total(wider) > room || (200000 + wider - 1) / wider == (200000 + c - 1) / c);
+            const int last = 200000 % c;   // no chunk is left with a few tokens
+            CHECK(last == 0 || last > c - 200000 / c - 1);
         }
     }
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk

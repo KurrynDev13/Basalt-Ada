@@ -428,13 +428,17 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
 constexpr uint64_t kPairSlack = 64ull << 20;
 
 /// The chunk two at a time read a prompt of `tokens` in, where they hold more than `single` does in one pass over the
-/// experts; 0 when one chunk does as well or no pair fits.
+/// experts; 0 when one chunk does as well or no pair fits. The prompt spreads evenly over the chunks: the last pass reads
+/// every layer's experts however few tokens it has, so a short last chunk would leave its work to the passes before it.
 inline int plan_pair(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int single) {
     if (tokens <= single) return 0;
     for (int c = kMaxChunk; c >= kMinChunk && 2 * c > single; c = narrower_chunk(c)) {
         if (tokens < c + kDualMinChunkTokens || (int64_t) c * d.n_used < kAheadPairs) continue;
         const uint64_t extra = dual_extra_bytes(d, c);
-        if (extra > 0 && chunk_bytes(d, c, tokens) + extra + kPairSlack + margin <= free_bytes) return c;
+        if (extra > 0 && chunk_bytes(d, c, tokens) + extra + kPairSlack + margin <= free_bytes) {
+            const int chunks = (tokens + c - 1) / c, even = (tokens + chunks - 1) / chunks;
+            return (int64_t) even * d.n_used >= kAheadPairs ? even : c;
+        }
     }
     return 0;
 }
