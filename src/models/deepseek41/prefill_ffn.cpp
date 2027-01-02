@@ -109,7 +109,7 @@ void PrefillFfnImpl::take_ahead() {
     const uint64_t margin = std::max<uint64_t>(prefillp::kMargin, tier_->free_floor());
     size_t free_b = 0, total_b = 0;
     const bool known = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
-    const bool room = known && free_b >= bytes + margin;
+    const bool room = known && (tier_->loan_left() >= bytes || free_b >= bytes + margin);
     const bool on = room && dev(nx_buf_, bytes) &&
                     cudaEventCreateWithFlags(&nx_ready_, cudaEventDisableTiming) == cudaSuccess &&
                     cudaEventCreateWithFlags(&nx_free_, cudaEventDisableTiming) == cudaSuccess;
@@ -127,11 +127,14 @@ void PrefillFfnImpl::take_ahead() {
 }
 
 bool PrefillFfnImpl::drop_ahead() {
-    const bool held = nx_buf_ != nullptr;
-    if (held) {
+    bool held = false;   // its memory goes back to the card: not that of a buffer in the tier's loan
+    if (nx_buf_) {
         cudaDeviceSynchronize();   // nothing queued reads or fills it
-        cudaFree(nx_buf_);
-        dev_.erase(std::remove(dev_.begin(), dev_.end(), (void*) nx_buf_), dev_.end());
+        if (const auto at = std::find(dev_.begin(), dev_.end(), (void*) nx_buf_); at != dev_.end()) {
+            held = true;
+            cudaFree(nx_buf_);
+            dev_.erase(at);
+        }
         nx_buf_ = nullptr;
         nx_layer_ = -1;
     }

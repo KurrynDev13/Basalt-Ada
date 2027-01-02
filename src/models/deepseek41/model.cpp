@@ -1011,5 +1011,12 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
 
 model::PeerHooks* DsModel::peer() const { return cut_ > 0 ? nullptr : shared_tier_[0].tier.get(); }
 
+bool DsModel::prompt_buffer(void** p, size_t bytes, std::vector<void*>& owned) const {
+    core::ExpertTier* const tier = shared_tier_[0].tier.get();   // only a run on one card takes a scratch loan
+    if (tier && (*p = tier->loan_take(bytes))) return true;
+    if (cudaMalloc(p, bytes) != cudaSuccess) return false;
+    owned.push_back(*p);
+    return true;
+}
 
 }  // namespace basalt::models::deepseek41

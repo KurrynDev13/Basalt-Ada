@@ -139,6 +139,8 @@ public:
         float* h_x = nullptr;
         float* h_rows = nullptr;
     };
+    /// Device memory for a prompt's buffer: out of the tier's scratch loan while that has room, else allocated and put in `owned`.
+    bool prompt_buffer(void** p, size_t bytes, std::vector<void*>& owned) const;
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// Card `card`'s decode indexer workspace (it grows with the context): one call's scratch, so every session's ops share it
     /// (a session call syncs before it returns); allocated by the first session's ops on the card.
@@ -151,6 +153,8 @@ public:
     /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
+    /// The session whose long read has its buffers in the tier's loan (Session::end_loan closes them), null without one.
+    void*& loan_holder() const { return loan_holder_; }
     /// Reusable short-prompt Prefill and AttnBatch workspaces shared across sessions (rebound per slot with zero GPU allocs).
     std::shared_ptr<Prefill>& shared_prefill() const { return shared_prefill_; }
     std::shared_ptr<AttnBatch>& shared_attn_batch(int card) const { return shared_attn_batch_[(size_t) card]; }
@@ -274,6 +278,7 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
     mutable void* short_holder_ = nullptr;
+    mutable void* loan_holder_ = nullptr;
     mutable std::shared_ptr<Prefill> shared_prefill_;
     mutable std::array<std::shared_ptr<AttnBatch>, 2> shared_attn_batch_;
     mutable std::array<int, 2> shared_attn_batch_cap_{0, 0};

@@ -169,6 +169,18 @@ public:
     uint64_t lent_bytes() const { return lent_bytes_ + ext_lent_bytes_; }
     uint64_t ext_lent_bytes() const { return ext_lent_bytes_; }
     uint8_t* lent_data() { return ext_lent_bytes_ ? ext_.device_slot(0) + (ext_.bytes() - ext_lent_bytes_) : lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
+    /// The next `bytes` of the scratch loan, for a buffer that ends with it; null without a loan or without that much left.
+    /// A loan that buffers were taken from is ended, not extended by another lend().
+    void* loan_take(uint64_t bytes) {
+        const uint64_t left = loan_left(), need = bytes && bytes <= left ? (bytes + 4095) / 4096 * 4096 : ~0ull;
+        if (need > left) return nullptr;
+        loan_used_ += need;
+        loan_dirty_ = std::max(loan_dirty_, loan_used_);
+        return lent_data() + (loan_used_ - need);
+    }
+    uint64_t loan_left() const { return lent_bytes_ > loan_used_ ? lent_bytes_ - loan_used_ : 0; }
+    /// The loan is empty again: nothing uses the buffers taken from it.
+    void loan_reset() { loan_used_ = 0; }
     /// During an external loan, even the free VRAM can already be promised. Borrow scratch entirely from the
     /// remaining copies and restore only up to the saved segmented arena boundary when the scratch is released.
     int64_t mapped_base() const { return cache_.mapped_bytes() + (ext_partial_lend() ? ext_.mapped_bytes() : 0); }
@@ -647,6 +659,8 @@ private:
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
     std::vector<const uint8_t*> lent_copies_;   ///< [layer * n_expert + e] displaced copies in the mapped tail
+    uint64_t loan_used_ = 0;               ///< of lent_bytes_, taken by loan_take()
+    uint64_t loan_dirty_ = 0;              ///< of lent_bytes_, the most that was taken: cleared when the loan ends
     uint64_t lent_bytes_ = 0;              ///< the arena's mapped tail on loan as scratch
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
