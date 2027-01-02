@@ -3,6 +3,7 @@
 // each, so two builds of the parser can be compared on the same arguments. A value the parser refuses ends the
 // process the way the engine's start would (an error line on stderr and exit code 2).
 #include "arguments.hpp"
+#include "program/generate/session_model.hpp"
 
 #include "basalt/core/diag_names.hpp"
 #include "basalt/model/adapter.hpp"
@@ -168,6 +169,12 @@ int main(int argc, char** argv) {
 #if BASALT_MODEL_QWEN4EXP
     if (const auto* q = dynamic_cast<const basalt::models::qwen4exp::Options*>(o.get())) dump_qwen4exp(*q);
 #endif
+    if (adapter != nullptr && !code) {   // what the options ask the model for
+        basalt::model::LoadRequest request;
+        std::string no_profile;   // the last step looks for the shipped profile beside bin/, which a build tree has not
+        (void) basalt::program::generate::load_request(*o, basalt::core::ModelFile(), *adapter, request, no_profile);
+        put("request.prompt_skip", request.prompt_skip); put("request.prompt_replay", request.prompt_replay);
+    }
     dump_globals();
     return code ? *code : 0;
 }

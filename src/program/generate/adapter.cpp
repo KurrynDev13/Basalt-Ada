@@ -404,9 +404,6 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
         if (lreq.expert_profile.empty() && basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0)
             lreq.expert_profile = o.expert_profile_save;
     }
-    if (!basalt::model::resolve_shipped_profile(model_file.meta(), adapter, basalt::platform::install_root() + "/data/profiles",
-                                                lreq.expert_profile, err))
-        return false;
     lreq.expert_cache = o.expert_cache;
     lreq.resident_budget = o.resident_budget;
     lreq.pool_workers = o.pool_workers;
@@ -417,6 +414,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.peer_reserves_mib = o.peer_reserves_mib;
     lreq.prompt_skip = !o.no_prompt_skip;
     lreq.prompt_cache_every = o.prompt_cache_every;
+    lreq.prompt_replay = o.prompt_replay;
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
@@ -440,7 +438,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.kv_floor = o.kv_floor;
     lreq.diag_rows = o.diag_rows;
     lreq.ablate_file = o.ablate_file;
-    return true;
+    return basalt::model::resolve_shipped_profile(model_file.meta(), adapter, basalt::platform::install_root() + "/data/profiles",
+                                                  lreq.expert_profile, err);
 }
 
 std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& adapter) {
