@@ -270,6 +270,28 @@ void test_indexer(Verdict& v, int n_comp, int windows, Apart apart = Apart::None
             return f;
         }(wb.down());
         const size_t d_head = (size_t) kMaxT * b_head;
+        if (apart == Apart::Queries) {   // every query has a head with a code that the scale of its largest group cannot hold
+            int held = 0;
+            for (int t = 0; t < N; ++t) {
+                bool any = false;
+                for (int h = 0; h < kIdxHeads; ++h) {
+                    const float* q = bf.data() + ((size_t) t * kIdxHeads + h) * kIdxDim;
+                    float s[4];
+                    for (int g = 0; g < 4; ++g) {
+                        float m = 0;
+                        for (int c = 0; c < 32; ++c) m = std::max(m, std::fabs(q[g * 32 + c]));
+                        s[g] = pow2_ceil(m / 6.f);
+                    }
+                    const float top = *std::max_element(s, s + 4);
+                    const auto has = [&](float code) {
+                        return std::any_of(q, q + 32, [&](float x) { return std::fabs(x) == code * s[0]; });
+                    };
+                    any = any || (has(0.5f) && has(6.f) && 8.f * s[0] < top);
+                }
+                held += any;
+            }
+            v.expect(held == N, "every query needs a scale for each group");
+        }
         const double w_scale = 1.0 / std::sqrt((double) (kIdxHeads * kIdxDim));
         Dev<char> w1(indexer_workspace_bytes(n_comp));
         std::vector<float> batch_s, dec_s;
