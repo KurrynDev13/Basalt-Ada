@@ -170,6 +170,9 @@ class Qwen4Parser(frontend.OutputParser):
             while rest.startswith(self.call_open):
                 close = text.find(self.call_close, stop)
                 if close < 0:
+                    if final and self.capped:
+                        # A second opener can complete a call, but the cap cannot tell us the thinking ended.
+                        return out + [self._reasoning(text)]
                     if final:                               # cut inside a call: the base parser settles it
                         return out + super().feed(text, final=True)
                     self.buf, self.holding = text, True

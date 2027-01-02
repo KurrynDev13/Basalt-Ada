@@ -161,6 +161,16 @@ class ReplyIdsTest(unittest.TestCase):
                 self.assertEqual(sum(e.kind == "tool_call" for e in evs), calls)
                 self.assertEqual({e.kind for e in evs}, {"reasoning", "tool_call"} if calls else {"reasoning"})
 
+    def test_cap_at_next_opener_keeps_an_unclosed_call_in_thinking(self):
+        pieces = self.CALL[:-1] + self.CALL[:1]
+        marked = "hm\n" + "".join(MARK.get(text, text) for text, _ in pieces)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                p = Qwen4Parser(thinking=True, tools=self.TOOLS, stream_tools=stream)
+                evs = [e for ch in marked for e in p.feed(ch)] + p.finish(capped=True)
+                self.assertEqual({e.kind for e in evs}, {"reasoning"})
+                self.assertEqual("".join(e.text for e in evs), "hm\n" + "".join(text for text, _ in pieces))
+
     def test_a_call_written_as_text_while_thinking_stays_thinking(self):
         call = "<tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n</function>\n</tool_call>"
         self.assertEqual(self.read([("hm\n" + call + "\n", False), ("</think>", True), ("done", False)]),
