@@ -102,7 +102,7 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 - **Copies give way by use:** an expert that earns a main card slot takes the one whose expert was looked up least lately (every
   lookup counts, up to 15; the counts halve every 256 tokens and start again with each prompt), the one used longest ago among
   equals. An expert that recurs every few tokens keeps its copy through runs of experts that come once, and the experts of an
-  earlier topic do not hold the card through the next one. DeepSeek's slots give way by age alone.
+  earlier topic do not hold the card through the next one.
 - **Cards:** the main card holds the dense weights (6.76 GiB with the Q8_0 head), the caches and the drafter (0.87 GiB); the other cards
   are peers ([cards](#cards)).
 - **Waits:** while a decode layer's expert sum waits for the CPU's and a peer's rows, the main card's memory is idle

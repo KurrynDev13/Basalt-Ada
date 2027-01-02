@@ -51,6 +51,12 @@ constexpr int kClaimsPerRow = 128;
 // tokens keep their slots through runs of experts that come once (core::ExpertTierSpec::victim_half_life; a prompt clears
 // the counts, session_prompt.cpp)
 constexpr int kVictimHalfLife = 256;
+// on one card of copies what the bus brings in a window of up to this many rows keeps a slot (core::ExpertTierSpec::
+// take_in_rows); structured text runs mostly in larger windows, whose bursts of misses would push out experts in use. The counts
+// live on from prompt to prompt there, as an agent's turn is too short to learn them anew, and halve sooner, so that
+// another topic replaces them in a few hundred tokens
+constexpr int kTakeInRows = 5;
+constexpr int kTakeInHalfLife = 128;
 // how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
 constexpr int kAdmitMargin = 2;
 // The 40 MoE layers' decode routing demand: damped 0.5 + 0.5 * ratio and mean-normalized to 1.000. Early layers (0-2),
@@ -315,6 +321,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     }));
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
+    if (cards() == 1) {   // the cards of a split keep the rule above
+        s.take_in_rows = kTakeInRows;
+        s.take_in_half_life = kTakeInHalfLife;
+    }
     s.admit_margin = kAdmitMargin;
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)

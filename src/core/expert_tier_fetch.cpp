@@ -348,10 +348,12 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // On admit_uses == 0 tiers, narrow/medium windows (T <= 3: conv/prose) warm permanent VRAM slots first and use
     // fetch_scratch only as overflow when claim() returns < 0; wide speculative bursts (T >= 4: struct) gate
     // permanent admission behind earns_slot() so burst misses stream through scratch without thrashing warm LRU.
-    const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
+    // A tier that takes_in() admits every fetched miss of a window of up to take_in_rows, here and for the single miss below.
+    const bool take_in = takes_in() && win_tok <= s_.take_in_rows;
+    const bool protect_lru = !take_in && (s_.admit_uses > 0 || win_tok >= 4);
     // Single-miss PCIe fetches in short windows (m == 1, T <= 3) stream through non-evicting fetch_scratch
     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
-    const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
+    const bool single_miss_scratch = !take_in && use_scratch && np == 1 && nf == 0 && win_tok < 4;
     const float share = bus_share_[regime].load(std::memory_order_relaxed);
     bool observe = true;
     int left;
@@ -381,7 +383,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             if (vs < 0 || best == tick_) return false;
             const int32_t vo = owner_[(size_t) vs];
             const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-            // Only protect warm slots (lv > 0): untouched slots after prompt/clear_looks() must warm immediately.
+            // Only protect warm slots (lv > 0): untouched slots, as after cleared counts, must warm at once. Where the counts
+            // live on across prompts (takes_in()), a large window after a prompt meets this gate too.
             if (lv > 0 && (int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return false;
         }
         return true;
@@ -414,6 +417,11 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             const int na = use ? use[a].nt : start ? start[a + 1] - start[a] : 1;
             const int nb = use ? use[b].nt : start ? start[b + 1] - start[b] : 1;
             if (na != nb) return na > nb;
+            if (take_in) {
+                const size_t offset = (size_t) layer * n_expert_;
+                const int ua = looks_[offset + lk.experts[a]], ub = looks_[offset + lk.experts[b]];
+                if (ua != ub) return ua > ub;
+            }
             if (per_exp) {
                 if (ord_earns[a] != ord_earns[b]) return ord_earns[a];
                 if (ord_bytes[a] != ord_bytes[b]) return ord_bytes[a] < ord_bytes[b];

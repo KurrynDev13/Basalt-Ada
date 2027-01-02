@@ -101,6 +101,16 @@ struct ExpertTierSpec {
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
     /// over hundreds of tokens keeps its slot through a run of experts that come once.
     int victim_half_life = 0;
+    /// With victim_half_life and admit_uses 0, where the main card holds copies only, RAM holds every expert and there are no
+    /// peers: in a window of up to this many rows (those of all batch slots together) a miss the bus brings takes the slot
+    /// of the layer's least used expert, whatever the two counts (fetch_scratch is left for a miss that finds no slot), and
+    /// of misses with as many rows the most used comes first. The lookup counts live on from prompt to prompt, in larger
+    /// windows too. Those, and every window with 0, keep the older gate: a miss of a window of four rows or more, or a layer's
+    /// only miss once it repeats, takes the slot of an expert that was looked up since only by beating its count by
+    /// admit_margin.
+    int take_in_rows = 0;
+    /// Where take_in_rows applies, the rows after which the lookup counts halve, in place of victim_half_life.
+    int take_in_half_life = 0;
     /// The main card's copies per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
     /// ran them. Main card homes are always the same in every layer.

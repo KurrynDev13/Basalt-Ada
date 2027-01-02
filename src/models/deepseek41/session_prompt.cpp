@@ -528,7 +528,8 @@ void Session::settle_tier() {
 }
 
 // A prompt starts, which may change the topic: the lookup counts that pick each card's main card victims start
-// again (core::ExpertTier::forget_use; the slots keep their experts).
+// again (core::ExpertTier::forget_use; the slots keep their experts), except on a single card of copies with every
+// expert in RAM: its counts live on (core::ExpertTierSpec::take_in_rows).
 void Session::forget_tier_use() {
     std::string e;
     if (prefill_) prefill_->forget_rows();

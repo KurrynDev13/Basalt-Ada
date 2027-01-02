@@ -167,7 +167,9 @@ void ExpertTier::settle(bool drain_restore) {
 void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
-    const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
+    const int half_life = takes_in() && s_.take_in_half_life > 0
+                              ? s_.take_in_half_life
+                              : core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
@@ -179,7 +181,7 @@ void ExpertTier::begin_token(int n_tokens) {
 void ExpertTier::forget_use() {
     prompt_hits_.clear();
     prompt_until_.clear();
-    std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
+    if (!takes_in()) std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
