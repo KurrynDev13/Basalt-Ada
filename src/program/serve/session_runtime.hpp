@@ -469,6 +469,7 @@ private:
     Flow make_room() override;
     bool release_room() override;
     void set_adapter(uint64_t id) override { rt_.session().set_adapter(id); }
+    void set_chat(bool chat) override { rt_.session().set_chat(chat); }
     bool capture_neutral_snap(int64_t to, ConvCheckpoint& out) override;
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;

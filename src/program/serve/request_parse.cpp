@@ -70,6 +70,7 @@ Flow Request::parse() {
     req_score = -1;
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
+    req_chat = false;   // chat=1: a chat template made the prompt (ModelSession::set_chat)
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
     std::string adapter_name;   // adapter=NAME: the adapter this request runs with
     auto req_script_filter = runtime_.o.script_filter;
@@ -130,6 +131,7 @@ Flow Request::parse() {
             else if (key == "seed") { req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10); req_seed_given = true; }
             else if (key == "relax") req_relax = fv;
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "chat") req_chat = std::atoi(tok.c_str() + eq + 1) != 0;
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl_t") req_ppl_t = std::atoi(tok.c_str() + eq + 1);

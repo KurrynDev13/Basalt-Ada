@@ -207,6 +207,8 @@ public:
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
+        cut_ = std::max(cut_, replay_from_);
+        replay_from_ = 0;
         stop_ = yl > 0 && rows_after >= 0 ? pos0 + n + rows_after : -1;
         // the last layer starts latest: it can leave rows short where skip_layer() runs them all
         left_rows_ = std::max(cut_, stop_ >= 0 ? prefillp::far_below(stop_, g_.n_layers, g_.n_layers - 1, kWindow) : 0) > pos0;
@@ -448,9 +450,10 @@ public:
     }
 
     bool left_rows() const override { return left_rows_; }
+    void set_replay_from(int64_t from) override { replay_from_ = from; }
 
     // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
-    int skip_layer() const {
+    int skip_layer() const override {
         if (!m_.tiers().prompt_skip) return -1;
         int yl = -1;
         for (int il = 0; il < g_.n_layers && yl < 0; ++il)
@@ -614,6 +617,7 @@ private:
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
     int64_t stop_ = -1;   ///< the position after a read's last row (-1: the read runs every row)
+    int64_t replay_from_ = 0;
     bool left_rows_ = false;
     static constexpr size_t kEngramThreads = 8;
 
@@ -902,8 +906,11 @@ private:
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
+                const float* own = bias;
+                if (short_text && !embd) bias = m_.guarded_bias(il);
                 const float* nx = cd.normed + (size_t) rf * n;
                 route_tokens(m_, il, nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st, Tf >= 256 && n % 32 == 0);
+                if (bias != own && pos0 + rf == 0) router_select(cd.rlogits, own, 1, ra, cd.ids, cd.rw, st);   // its first token keeps them
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);

@@ -142,8 +142,13 @@ public:
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_adapter(adapter_);
     }
 
+    void set_chat(bool chat) override { chat_ = chat; }
+    /// Whether the request in this session keeps off the first token's experts while its text is short.
+    bool guarded() const { return guards_request(m_.tiers().short_text_guard, m_.tiers().short_text_chat, chat_); }
+
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    int window_limit(int64_t pos) const override { return guarded() ? short_text_window_limit(pos) : 0; }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
@@ -218,7 +223,11 @@ public:
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     bool can_resume(int64_t pos, int64_t stop) const override {
-        return prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow);
+        constexpr int rewind = kWindowSlots - kWindow;
+        const int64_t top = ring_top(), deepest = top - rewind;
+        return prefillp::may_step_back(pos, top, replay_floor_, deepest) &&   // the last two: only under --prompt-replay's floor
+               (prefillp::may_go(pos, top, whole_from_, replay_floor_, deepest) ||
+                prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow, replay_floor_ > 0 ? kWindow : 0, rewind));
     }
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
@@ -426,7 +435,8 @@ private:
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
     int adapter_ = adapter::Bank::kBase;  ///< the conversation's (set_adapter)
-    // --short-text-guard: the captured heads read their router bias here, [layer] on its card (empty without the option)
+    bool chat_ = false;                   ///< the request came through a chat template (set_chat)
+    // --short-text-guard: the captured heads read their router bias here, [layer] on its card (empty where no request is guarded)
     std::vector<float*> head_bias_;
     int head_guarded_ = -1;      // whether head_bias_ holds the guarded biases (-1: not filled yet)
     int64_t read_end_ = 0;       // the length of the prompt being read, its last token (the first window's) included
@@ -482,9 +492,10 @@ private:
     int64_t replay_floor_ = 0;   ///< --prompt-replay: windows from layer replay_layer_ on start here at the earliest
     int replay_layer_ = 0;
     int64_t ring_top_ = 0;   ///< the furthest position written since the start or a restore, as far as the window rings remember
-    bool may_go(int64_t pos) {
-        ring_top_ = std::max(ring_top_, (int64_t) hist_.size());   // before a step back shortens what is held
-        return prefillp::may_resume_floor(pos, ring_top_, whole_from_, replay_floor_, ring_top_ - (kWindowSlots - kWindow));
+    int64_t ring_top() const { return std::max(ring_top_, (int64_t) hist_.size()); }
+    bool may_go(int64_t pos) {   // a decode step
+        ring_top_ = ring_top();   // before a step back shortens what is held
+        return prefillp::may_go(pos, ring_top_, whole_from_, replay_floor_, ring_top_ - (kWindowSlots - kWindow));
     }
     void set_replay_floor(int64_t floor) {
         if (floor == 0 && replay_floor_ > 0) whole_from_ = 0;   // back at the start, or restored: no replayed row is held

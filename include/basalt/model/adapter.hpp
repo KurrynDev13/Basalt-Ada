@@ -115,6 +115,7 @@ struct LoadRequest {
     bool peer_reserve_given = false;  // honour an explicit reserve even when it equals the default
     std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
+    bool prompt_replay = false;       ///< a read's layers past that one run its last window of rows only (changes output)
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
@@ -139,6 +140,7 @@ struct LoadRequest {
     int64_t prompt_cache_every = 0;   ///< token interval for checkpoints inside a long prompt (0: off)
     bool reproducible = false;        ///< avoid placement decisions based on transfer completion times
     bool short_text_guard = false;    ///< a short text's rows keep off the experts of its first token (changes output)
+    bool short_text_chat = false;     ///< the same for chat requests only (ModelSession::set_chat)
     bool draft_follow = true;         ///< those experts follow the text (not with --reproducible: they arrive by disk time)
     std::string lptune_file;          ///< --lptune-file: the adapter file (empty: beside the pack)
     float lptune_strength = 0.f;      ///< --lptune-strength: the edit scale (0: the edit does not run)
@@ -389,6 +391,8 @@ public:
     virtual bool adapter_decode_only(uint64_t id) const { (void) id; return false; }
     /// The session's tokens from here run with this adapter.
     virtual void set_adapter(uint64_t id) { (void) id; }
+    /// Whether the request the session runs from here on came through a chat template (the request line's chat=1).
+    virtual void set_chat(bool chat) { (void) chat; }
     /// Extra model-owned identity words for the disk conversation store (e.g. how the running state
     /// lies over the cards, so a conversation saved over other cards is never taken for one of this start's).
     /// Returns false when a configured external input cannot be identified and disk caching must stay off.

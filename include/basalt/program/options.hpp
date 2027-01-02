@@ -63,7 +63,8 @@ struct CommonOptions {
     /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
     std::string ablate_file;
     bool prompt_replay = false;   ///< --prompt-replay: a prompt read's later layers run its last window of rows only
-    bool short_text_guard = false;   ///< --short-text-guard: a short text's rows keep off the experts of its first token
+    int short_text_guard = 0;     ///< 1: --short-text-guard, -1: --no-short-text-guard, 0: the checkpoint's own default
+    bool short_text_chat = false;  ///< that default guards chat requests (set by the model's finish_flags)
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;

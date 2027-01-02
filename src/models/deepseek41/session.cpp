@@ -149,7 +149,7 @@ bool Session::init(std::string& err) {
     }
     h_dfeat_ = wr.h_dfeat;
     h_feat_ = wr.h_feat;
-    if (m_.tiers().short_text_guard) {   // the first window fills them: the weights may not be on the card yet
+    if (m_.tiers().short_text_guard || m_.tiers().short_text_chat) {   // the first window fills them: the weights may not be on the card yet
         head_bias_.assign((size_t) g_.n_layers, nullptr);
         for (int il = 0; il < g_.n_layers; ++il) {
             ToCard there(*this, m_.card_of(il));

@@ -4,6 +4,17 @@ using namespace serving_session_test;
 
 void serving_session_lifetime() {
     const std::vector<int32_t> prompt(8193, 17);
+    {   // chat=1 is the request's own: each slot's session keeps its request's, and the next request without it resets
+        Fixture fixture(false);
+        const auto handle = fixture.hold(prompt);
+        fixture.admit(0, handle, false, 4, "", " chat=1");
+        fixture.admit(1, fixture.hold(std::vector<int32_t>(8193, 23)));
+        check(fixture.sessions[0]->chat && !fixture.sessions[1]->chat, "two slots keep their own chat setting");
+        fixture.finish();
+        fixture.admit(0, handle);
+        check(!fixture.sessions[0]->chat, "a request without chat=1 resets its session");
+        fixture.finish();
+    }
     for (const bool evicted : {false, true}) {
         Fixture fixture(true);
         const auto handle = fixture.hold(prompt);
