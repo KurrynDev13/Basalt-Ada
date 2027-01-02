@@ -86,7 +86,7 @@ int sessions(Context& context) {
     const bool tp_on = context.tp != nullptr && context.tp->active;
     const bool lastkv_multi_device = multi_gpu || tp_on || o.peer_device >= 1 || !o.peer_devices.empty();
     const bool lastkv_debug_dump = !o.dump_residual.empty() || !o.dump_mixed.empty() || !o.dump_routing.empty() ||
-                                   !o.dump_final_r.empty() || std::getenv("BASALT_QSA_DUMP") != nullptr;
+                                   !o.dump_final_r.empty();
     context.lastkv_owned = std::make_unique<basalt::core::LastkvWeights>();
     auto& lastkv = *context.lastkv_owned;
     if (!srcs.lastkv.empty() && !g.dense() && !lastkv_multi_device && !lastkv_debug_dump) {

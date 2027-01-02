@@ -315,7 +315,14 @@ std::vector<int32_t> make_ids(int pos, int win_start, std::mt19937& rng, int64_t
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool bench = false;
+    int bench_t = 8, bench_w = 2048;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        else if (std::strcmp(argv[i], "--bench-t") == 0 && i + 1 < argc) bench_t = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--bench-w") == 0 && i + 1 < argc) bench_w = std::atoi(argv[++i]);
+    }
     std::mt19937 rng(4242);
     std::normal_distribution<float> nd(0.f, 1.f);
     const k::QsaShapes s = [] {
@@ -495,10 +502,9 @@ int main() {
         report(ok && e < 1e-3, name, e);
     }
 
-    // Optional kernel timing for a representative verify window: LASTKV_BENCH=1
-    if (std::getenv("LASTKV_BENCH") != nullptr) {
-        const int T = std::getenv("LASTKV_BENCH_T") ? std::atoi(std::getenv("LASTKV_BENCH_T")) : 8;
-        const int width = std::getenv("LASTKV_BENCH_W") ? std::atoi(std::getenv("LASTKV_BENCH_W")) : 2048;
+    // Optional kernel timing for a representative verify window: --bench [--bench-t N] [--bench-w N]
+    if (bench) {
+        const int T = bench_t, width = bench_w;
         const int ps = 4;
         const int64_t cap = width, C = 16, sink = 4;
         const int pages = (width + ps - 1) / ps + 2;

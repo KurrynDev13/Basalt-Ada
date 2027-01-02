@@ -2,8 +2,7 @@
 // against a straightforward CPU double reference, on random synthetic pools, weights, positions and ids.
 //   qsa_lastkv_parity
 //
-// Math mirrored from D:/xsw-labs/lastkv/ref/lastkv_ref.py (xhdual_project_q / xhdual_project_o) and the
-// production combine order (joint-softmax normalization of out_own/out_h0/out_h1, then mv_hi + bounded dyno).
+// Production combine order: joint-softmax normalization of out_own/out_h0/out_h1, then mv_hi + bounded dyno.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_lastkv.hpp"
@@ -313,7 +312,10 @@ void ref_combine(const std::vector<float>& out_own, const std::vector<float>& h0
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) bench = true;
     std::mt19937 rng(2027);
     std::normal_distribution<float> nd(0.f, 1.f);
     const k::QsaShapes s = [] {
@@ -488,8 +490,8 @@ int main() {
         report(e < 1e-3, "end-to-end project_q+attn+combine", e);
     }
 
-    // Optional single-token kernel timing: LASTKV_BENCH=1
-    if (std::getenv("LASTKV_BENCH") != nullptr) {
+    // Optional single-token kernel timing: --bench
+    if (bench) {
         const int width = 2048, ps = 4;
         const int64_t C = 16, sink = 4;
         const int pages = (width + ps - 1) / ps + 2;
