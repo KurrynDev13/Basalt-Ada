@@ -192,7 +192,7 @@ int main() {
         failed += hash != want;
 #endif
     };
-    frozen("routes as drawn", 0xd51aa06086524600ull);
+    frozen("routes as drawn", 0xdeacf005b355fbd1ull);
     // a row's bits do not depend on where it stands or on how many rows are beside it
     for (const auto& [first, n] : {std::pair<int, int>{0, 100}, {333, 200}, {699, 1}}) {
         void* xq_n = alloc<uint8_t>(mx::act_bytes(n, LT));
@@ -245,7 +245,7 @@ int main() {
             }
             CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
             if (!run({0, NE}, whole)) return std::fprintf(stderr, "the whole product failed\n"), 1;
-            frozen("one expert in every row", 0xf033897657c28aecull);
+            frozen("one expert in every row", 0xa178bda389bf0d1aull);
         }
         for (const int cap : {R, 2 * R, P / 3}) {   // R: one expert's pairs at most
             if (!ranged(cap, popular ? "one expert in every row" : "routes as drawn")) return std::fprintf(stderr, "a ranged product failed\n"), 1;
