@@ -211,10 +211,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const auto ring = session_ring_bytes(g, want, fp8, int8, nvfp4, 0, 0);
     const uint64_t own = session_bytes(g, want, fp8, int8, nvfp4, 0, 0) - ring + (drafter ? dspark_session_bytes(pack) : 0);
     const auto one_at = [&](int64_t positions, uint64_t round) {
-        return pool_bytes(g, positions, fp8, int8, nvfp4, round, 0, 0) + (drafter ? dspark_pool_bytes(pack, positions, round, int8) : 0);
+        return pool_bytes(g, positions, fp8, int8, nvfp4, round, 0, 0) + (drafter ? dspark_pool_bytes(pack, positions, round, fp8 || int8 || nvfp4) : 0);
     };
     const auto pool_at = [&](int64_t positions) { return one_at(positions, gran) + ring; };
-    const core::KvFloorShape floor_shape = kv_floor_shape(g, want, fp8, int8, nvfp4, gran, 0, 0, n_sess_asked, "");
+    core::KvFloorShape floor_shape = kv_floor_shape(g, want, fp8, int8, nvfp4, gran, 0, 0, n_sess_asked, "");
+    // Include the drafter's elastic pages in each slot's budget, as at startup.
+    floor_shape.plan.conv = pool_at;
     int n_sess = n_sess_asked;
     int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit tries smaller ones)
     const auto pool_on = [&] { return std::max(pool_at(want), core::kv_floor_size(floor_tok, n_sess, want, floor_shape.plan.conv)); };
@@ -314,7 +316,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     for (const auto& [l, e] : spill.ram) p.host.expert_bytes += stride[(size_t) l];
     if (p.why.empty() && ask.host_available && p.host.expert_bytes > ask.host_available)
         p.why = "inkling2: spilled experts need " + std::to_string(p.host.expert_bytes >> 20) +
-                " MiB of host RAM but only " + std::to_string(ask.host_available >> 20) +
+                " MiB of RAM but only " + std::to_string(ask.host_available >> 20) +
                 " MiB of physical memory are available";
 }
 

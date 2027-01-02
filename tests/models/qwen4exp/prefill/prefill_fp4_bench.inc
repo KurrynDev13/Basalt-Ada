@@ -40,9 +40,9 @@ void bench(cudaStream_t s) {
     ck(cudaMemcpy(m_gu.data(), b.gu.p, m_gu.size() * 4, cudaMemcpyDeviceToHost), "d");
     ck(cudaMemcpy(m_dm.data(), b.dm.p, m_dm.size() * 4, cudaMemcpyDeviceToHost), "d");
     F4 f(rows, L.order.size());
-    for (int w = 0; w < 2; ++w) run_fp4(f, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, s);
+    for (int w = 0; w < 2; ++w) run_fp4(f, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, s, false);
     cudaEventRecord(e0, s);
-    for (int r = 0; r < R; ++r) run_fp4(f, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, s);
+    for (int r = 0; r < R; ++r) run_fp4(f, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, s, false);
     cudaEventRecord(e1, s);
     ck(cudaEventSynchronize(e1), "bench fp4");
     float ms4 = 0;
@@ -71,7 +71,7 @@ void bench(cudaStream_t s) {
     std::printf("bench: FP4 expert path, %d tokens x top %d over %d experts: quantize per row + plain gate/up + SwiGLU "
                 "%.1f us (%.1f TFLOP/s), token planes + fused SwiGLU %.1f us (%.1f TFLOP/s), x%.2f\n", T, K, E,
                 1e3 * ms4 / R, flop4 / (1e3 * ms4 / R) * 1e-6, 1e3 * msp / R, flop4 / (1e3 * msp / R) * 1e-6, ms4 / msp);
-    if (fp4::batch_supported()) {
+    if (fp4::batch_supported(N, FF)) {
         std::vector<float> p_dm(cmp_rows * N);
         ck(cudaMemcpy(p_dm.data(), b.dm.p, p_dm.size() * 4, cudaMemcpyDeviceToHost), "p_dm");
         Dev a4x_b(fp4::token_bytes(T, N)), gsx_b((size_t) T * 4);

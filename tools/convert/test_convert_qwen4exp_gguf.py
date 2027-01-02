@@ -5,6 +5,7 @@ a dense one has n_expert 0): the weights it merges are split back, a dense model
     python3 -m unittest discover -s tools/convert -p 'test_convert_qwen4exp_gguf.py'
     BASALT_QWEN4_GGUF_DIR=<dir with moe/moe.gguf, nople/nople.gguf, dense/dense.gguf> ...   # also converts the real tiny GGUFs
     (those come from ~/poc/qwen4/mk_gguf.py: tiny transformers checkpoints through llama.cpp's convert_hf_to_gguf.py at 74e7f4465)"""
+import argparse
 import json
 import os
 import subprocess
@@ -258,7 +259,7 @@ class Bf16ProjTest(unittest.TestCase):
                 p.write_bytes(data)
                 files.append(p)
             convert.export_tokenizer = lambda *_: files
-            args = convert.argparse.Namespace(
+            args = argparse.Namespace(
                 gguf=[str(gguf)], mmproj=None, hf_dir=None, dspark=None, dfly=None,
                 out=str(out), mtp_source=None, mtp_dense=None, draft_vocab=None,
                 name="Tiny", compat_bf16=compat_bf16, no_vision=True, force=True,
@@ -268,7 +269,7 @@ class Bf16ProjTest(unittest.TestCase):
             convert.convert(args)
         finally:
             convert.export_tokenizer = orig_exp
-            return out, gguf
+        return out, gguf
 
     def test_bf16_attn_k_and_v_stay_bf16_while_other_native_projs_quantize_to_q8_0(self):
         import verify_pack
@@ -305,6 +306,70 @@ class Bf16ProjTest(unittest.TestCase):
             self.assertEqual(tk["bytes"], 64 * 16 * 2)
             self.assertNotIn("blk.0.attn_k.weight", {r["name"] for r in meta["conversions"]["tensors"]})
             self.assertTrue(verify_pack.verify(str(out), str(gguf), workers=1))
+
+    def test_sections_from_preserves_dflash2_data(self):
+        from gguf_writer import GGUFWriter
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            rng = np.random.default_rng(7)
+            g = GGUFWriter()
+            g.add("general.architecture", "qwen4exp")
+            g.add("qwen4exp.block_count", 1, "u32")
+            g.add("qwen4exp.embedding_length", 64, "u32")
+            g.add("qwen4exp.ssm.state_size", 8, "u32")
+            g.add("qwen4exp.ssm.group_count", 2, "u32")
+            g.add("qwen4exp.ssm.time_step_rank", 4, "u32")
+            g.add("qwen4exp.hyper_connection.low_rank", 6, "u32")
+            g.add("qwen4exp.hyper_connection.count", 4, "u32")
+            g.add("tokenizer.ggml.tokens", ["<a>", "<b>"])
+            g.add("tokenizer.chat_template", "{{ x }}")
+            w_f32 = (rng.standard_normal((16, 64)) * 0.2).astype(np.float32)
+            w_bf16 = ((w_f32.view(np.uint32) >> 16) & 0xFFFF).astype("<u2")
+            g.add_raw("blk.0.attn_k.weight", [64, 16], "BF16", w_bf16.tobytes())
+            g.add_f32("blk.0.ffn_gate_inp.weight", rng.standard_normal((2, 64)).astype(np.float32))
+            gguf = g.write(d / "m-00001-of-00001.gguf")
+
+            base_pack = d / "base.basalt"
+            out_pack = d / "out.basalt"
+            bw = ModelWriter(str(base_pack))
+            bw.add_bytes("dflash2/data", b"DFLASH2_PAYLOAD_" * 16)
+            bw.add_bytes("meta", json.dumps({
+                "format": "basalt", "version": 2, "arch": "qwen4exp",
+                "gguf_kv": {"tokenizer.ggml.tokens": ["<a>", "<b>"]},
+                "dflash2": {"section": "dflash2/data", "source": "dflash2-test"},
+            }).encode("utf-8"))
+            bw.close()
+
+            orig_exp = convert.export_tokenizer
+            try:
+                tok_dir = d / "tok"
+                tok_dir.mkdir()
+                files = []
+                for name, data in (("tokenizer.json", b"{}"), ("vocab.json", b'{"<a>":0,"<b>":1}'),
+                                   ("merges.txt", b""), ("token_type.json", b"[1,1]"),
+                                   ("chat_template.jinja", b"{{ x }}")):
+                    p = tok_dir / name
+                    p.write_bytes(data)
+                    files.append(p)
+                convert.export_tokenizer = lambda *_: files
+                for dry in (True, False):
+                    args = argparse.Namespace(
+                        gguf=[str(gguf)], mmproj=None, hf_dir=None, dspark=None, dfly=None,
+                        out=str(out_pack), mtp_source=None, mtp_dense=None, draft_vocab=None,
+                        name="Tiny", compat_bf16=True, no_vision=False, force=True,
+                        sections_from=str(base_pack), dry_run=dry, workers=1, dense_q6k=False,
+                        nvfp4=False, checkpoint=None, dflash2=None, legacy_pack=False,
+                    )
+                    convert.convert(args)
+            finally:
+                convert.export_tokenizer = orig_exp
+
+            mf = ModelFile(str(out_pack))
+            self.assertIn("dflash2/data", mf.names())
+            self.assertEqual(mf.read("dflash2/data"), b"DFLASH2_PAYLOAD_" * 16)
+            meta = json.loads(mf.read("meta"))
+            self.assertEqual(meta["dflash2"]["section"], "dflash2/data")
 
 
 class PleTypeCheckTest(unittest.TestCase):

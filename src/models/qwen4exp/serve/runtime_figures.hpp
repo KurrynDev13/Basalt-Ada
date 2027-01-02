@@ -31,8 +31,23 @@ namespace serve {
 
 /// The reserve (MiB) that the pipelined batch's second chain takes beyond the model's spare, on the first card.
 inline constexpr int kPipeReserveMib = 280;
-/// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's).
+/// The device memory a slot's set of solo window graphs is charged (every window width's graph and the commit's) for windows
+/// of one glue tile's rows, what a set with wider ones takes once more, and what each width past the tile adds to it.
 inline constexpr uint64_t kSoloGraphBytes = 48ull << 20;
+inline constexpr uint64_t kWideSetBytes = 32ull << 20;
+inline constexpr uint64_t kWideGraphBytes = 9ull << 20;
+/// That set's charge when its widest window holds `rows` rows.
+constexpr uint64_t solo_graph_bytes(int rows) {
+    const int wide = rows - basalt::kernels::kGlueMaxT;
+    return kSoloGraphBytes + (wide > 0 ? kWideSetBytes + (uint64_t) wide * kWideGraphBytes : 0);
+}
+/// What the home session's set takes past its charge, for windows nobody asked for: they leave the experts all their room.
+inline constexpr uint64_t kHomeSetPast = 48ull << 20;
+/// The rows of the widest window the home session holds a graph for, beside slots that run up to `rows`. One slot runs every
+/// lone window on a set of its own (Engine::solo_enter), so the home session keeps one glue tile's widths.
+constexpr int home_graph_rows(int slots, int rows) {
+    return slots == 1 && rows > basalt::kernels::kGlueMaxT ? basalt::kernels::kGlueMaxT : rows;
+}
 /// The device memory the draft layer's graphs take (MtpDrafter::prewarm: each draft-head tier's, every window width).
 inline constexpr uint64_t kDraftGraphBytes = 56ull << 20;
 /// The device memory the CUDA runtime itself takes while the windows are set up: their streams and events, the kernel
@@ -48,6 +63,8 @@ inline constexpr uint64_t kBatchGraphBytes = 21ull << 18;
 /// its cache is sized (Gemm::prepare_handle, Verifier::prepare_device), as measured on Qwen4-35B-A3B; the dry run counts
 /// this figure.
 inline constexpr uint64_t kPromptHandleBytes = 62ull << 20;
+/// The same on each card of tensor mode: 44 to 48 MiB as measured on Qwen4-35B-A3B.
+inline constexpr uint64_t kTensorHandleBytes = 48ull << 20;
 /// The penalty history's entries: a window of the widest penalty span for every row of the widest verify window.
 inline constexpr size_t kHistSlots = (size_t) basalt::program::serve::Runtime::kPenaltyWindowCap * (size_t) basalt::kernels::kVerifyMaxT;
 
@@ -65,6 +82,7 @@ struct Context {
     const bool& no_spec;
     std::string& err;
     double& main_link_gbps;
+    double peer_link_gbps;
     basalt::core::ModelGeometry& g;
     int64_t& K;
     std::vector<std::pair<int32_t, int32_t>>& profile;
@@ -74,13 +92,12 @@ struct Context {
     basalt::core::WeightTable& wt;
     int32_t*& d_mrope;
     std::vector<int32_t>& mrope_host;
-    std::string& cvec_summary;
-    std::string& ablate_summary;
     basalt::core::SessionState& ss;
     cudaStream_t& main_stream;
     void* const& main_cs;
     basalt::kernels::PleTable& ple_table;
     basalt::vision::CudaEncoder& vis_enc;
+    basalt::vision::CudaEncoder* aux_vis_enc;
     std::vector<std::unique_ptr<engine_local::GpuStage>>& stages;
     engine_local::GpuStage* const& last_st;
     engine_local::TpPeer& tp;

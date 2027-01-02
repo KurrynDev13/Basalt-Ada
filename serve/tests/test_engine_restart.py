@@ -52,6 +52,7 @@ class SharingTheGpu(unittest.TestCase):
         tok = ByteTokenizer()
         self.engine = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.svc.min_free_vram_wait_s = 3.0                 # a refused load still waits, just not for 15 s
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -116,7 +117,7 @@ class SharingTheGpu(unittest.TestCase):
         self.assertEqual(s, 503)
         self.assertIn("in use by another program", b["error"]["message"])
         self.assertFalse(self.engine.alive())
-        self.assertGreater(time.time() - t0, 10)                    # waited for memory being given back first
+        self.assertGreater(time.time() - t0, 2.5)                   # waited its min_free_vram_wait_s for memory first
         self.svc.free_vram_mib = lambda: 9000
         self.assertEqual(self.chat()[0], 200)
 
@@ -125,6 +126,47 @@ class SharingTheGpu(unittest.TestCase):
         self.svc.free_vram_mib = lambda: None                       # no NVML: never refuse
         self.svc.unload()
         self.assertEqual(self.chat()[0], 200)
+
+    def test_min_free_vram_wait_without_limit_loads_when_the_memory_returns(self):
+        self.svc.min_free_vram_mib = 8000
+        self.svc.min_free_vram_wait_s = 0                           # no ceiling: the request waits it out
+        seen = threading.Event()                                    # the first low reading: the wait is running
+
+        def card_full():
+            seen.set()
+            return 2000
+        self.svc.free_vram_mib = card_full
+        self.svc.unload()
+
+        def frees_once_the_wait_has_seen_it():
+            seen.wait(10)
+            self.svc.free_vram_mib = lambda: 9000
+        threading.Thread(target=frees_once_the_wait_has_seen_it, daemon=True).start()
+        s, _ = self.chat()
+        self.assertEqual(s, 200)
+        self.assertTrue(self.engine.alive())
+        self.assertTrue(seen.is_set())                              # it waited on a full card, and woke on the memory
+
+    def test_min_free_vram_wait_without_limit_ends_at_shutdown(self):
+        self.svc.min_free_vram_mib = 8000
+        self.svc.min_free_vram_wait_s = 0
+        seen = threading.Event()
+
+        def card_full():
+            seen.set()
+            return 2000
+        self.svc.free_vram_mib = card_full
+        self.svc.unload()
+
+        def stops_once_the_wait_has_seen_it():
+            seen.wait(10)
+            self.svc.stop()
+        threading.Thread(target=stops_once_the_wait_has_seen_it, daemon=True).start()
+        s, b = self.chat()
+        self.assertEqual(s, 503)
+        self.assertIn("stopping", b["error"]["message"])
+        self.assertFalse(self.engine.alive())
+        self.assertTrue(seen.is_set())                              # the stop landed inside the wait, not before it
 
     def test_before_load_runs_first(self):
         mark = Path(tempfile.mkdtemp()) / "ran"
@@ -408,7 +450,7 @@ class RestartWindow(unittest.TestCase):
                     self.assertFalse(fail.exists(), "the failing start never ran")
                     warnings = [x for x in out.getvalue().splitlines() if "did not start" in x]
                     self.assertEqual(warnings, ["[server] warning: the engine did not start (try 1 of 3): the engine exited "
-                                                "before it was ready; retrying in 0 s"])
+                                                "(code 1) before it was ready; retrying in 0 s"])
                     self.assertTrue(eng.alive())
                     self.assertEqual(eng.max_context, 4096)
                     self.assertFalse(eng.starting)
@@ -433,8 +475,9 @@ class RestartWindow(unittest.TestCase):
                     refuse.touch()                        # every start from here refuses its settings
                     eng.proc.kill()
                     eng.proc.wait(10)
-                    with mock.patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(EngineStartError):
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(EngineStartError) as cm:
                         eng.restart(tries=3)
+                    self.assertEqual(str(cm.exception), "the engine exited (code 78) before it was ready")
                     self.assertEqual(starts.read_text(), "xx", "the refused start was retried")   # the first start and one more
                     self.assertNotIn("did not start", out.getvalue())
                     self.assertFalse(eng.alive())

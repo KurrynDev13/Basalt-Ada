@@ -158,8 +158,106 @@ public:
         return saturated;
     }
 
+    /// Pools of layers whose experts are one size (`pool_of` a layer, `pools` of them): a slot takes any expert of its pool, so
+    /// the VRAM follows the layers the text uses most. An expert comes in once it was used `kPoolGain` more than the one it
+    /// replaces.
+    static constexpr float kPoolGain = 1.0f;
+    bool by_pool(const SwapRankInput& input, std::span<const int32_t> pool_of, int pools, size_t cap, size_t saturation,
+                 std::vector<Swap>& swaps) {
+        swaps.clear();
+        pool_cand_.resize((size_t) pools);
+        pool_vict_.resize((size_t) pools);
+        for (int p = 0; p < pools; ++p) { pool_cand_[(size_t) p].clear(); pool_vict_[(size_t) p].clear(); }
+        for (int32_t l = 0; l < input.layers; ++l) {
+            const size_t off = (size_t) l * input.experts, p = (size_t) pool_of[(size_t) l];
+            for (int32_t e = 0; e < input.experts; ++e) {
+                const size_t i = off + e;
+                if (input.reserved(i)) continue;
+                const float u = input.usage[i];
+                if (input.res[i] >= 0) pool_vict_[p].push_back({u, input.profile[i], l, e});
+                else if (u >= kPoolGain) pool_cand_[p].push_back({u, input.profile[i], l, e});
+            }
+        }
+        for (int p = 0; p < pools; ++p) {
+            std::vector<Entry>& cand = pool_cand_[(size_t) p];
+            std::vector<Entry>& vict = pool_vict_[(size_t) p];
+            const size_t pairs = std::min({cand.size(), vict.size(), std::max(cap, saturation)});
+            sort_prefix(cand, pairs, better);
+            sort_prefix(vict, pairs, worse);
+            for (size_t i = 0; i < pairs && cand[i].usage >= vict[i].usage + kPoolGain; ++i)
+                swaps.push_back({cand[i].usage - vict[i].usage, cand[i].layer, cand[i].expert, vict[i].expert, vict[i].layer});
+        }
+        std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) {
+            return a.gain != b.gain ? a.gain > b.gain : std::tie(a.layer, a.in) < std::tie(b.layer, b.in);
+        });
+        const bool saturated = swaps.size() >= saturation;
+        if (swaps.size() > cap) swaps.resize(cap);
+        return saturated;
+    }
+
+    /// Packs whose experts differ in size inside a layer (EXL3 and STQ v8): a slot only takes an expert that fits it, so a
+    /// wanted expert takes the least used slot among those large enough, not the one its rank happens to meet. Of slots used
+    /// about as little (`kSizedTight`), it takes the smallest, which leaves the large ones to the experts that need them.
+    /// A slot may pass to another layer, as with `across`. `bytes`: each expert's size. `room`: the size of the slot a
+    /// resident expert is in (0 when it is in none).
+    static constexpr float kSizedGain = 1.5f, kSizedTight = 0.25f;
+    bool sized(const SwapRankInput& input, std::span<const uint32_t> bytes, std::span<const uint32_t> room, size_t cap,
+               size_t saturation, std::vector<Swap>& swaps) {
+        swaps.clear();
+        const size_t want = std::max(cap, saturation);
+        cand_.clear();
+        for (auto& c : rooms_) { c.slots.clear(); c.next = 0; }
+        for (int32_t l = 0; l < input.layers; ++l) {
+            const size_t off = (size_t) l * input.experts;
+            for (int32_t e = 0; e < input.experts; ++e) {
+                const size_t i = off + e;
+                if (input.reserved(i)) continue;
+                const float u = input.usage[i];
+                if (input.res[i] >= 0) { if (room[i] > 0) room_class(room[i]).slots.push_back({u, input.profile[i], l, e}); }
+                else if (u >= kSizedGain) cand_.push_back({input.on_peer(i) ? u - kPromoteMargin : u, input.profile[i], l, e});
+            }
+        }
+        std::sort(cand_.begin(), cand_.end(), better);
+        for (auto& c : rooms_) sort_prefix(c.slots, std::min({c.slots.size(), cand_.size(), want}), worse);
+        for (const Entry& c : cand_) {
+            if (swaps.size() >= want) break;
+            const uint32_t need = bytes[(size_t) c.layer * input.experts + c.expert];
+            const auto open = [&](const RoomClass& r) {
+                return r.room >= need && r.next < std::min({r.slots.size(), cand_.size(), want});
+            };
+            float least = 0.0f;
+            bool any = false;
+            for (const auto& r : rooms_)
+                if (open(r) && (!any || r.slots[r.next].usage < least)) { least = r.slots[r.next].usage; any = true; }
+            if (!any || c.usage < least + kSizedGain) continue;   // a smaller expert may still find its slot
+            for (auto& r : rooms_) {   // ascending rooms: the first one is the smallest
+                if (!open(r)) continue;
+                const Entry& v = r.slots[r.next];
+                if (v.usage > least + kSizedTight || c.usage < v.usage + kSizedGain) continue;
+                swaps.push_back({c.usage - v.usage, c.layer, c.expert, v.expert, v.layer});
+                ++r.next;
+                break;
+            }
+        }
+        std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) {
+            return a.gain != b.gain ? a.gain > b.gain : std::tie(a.layer, a.in) < std::tie(b.layer, b.in);
+        });
+        const bool saturated = swaps.size() >= saturation;
+        if (swaps.size() > cap) swaps.resize(cap);
+        return saturated;
+    }
+
 private:
     struct Entry { float usage; int32_t rank, layer, expert; };
+    struct RoomClass { uint32_t room; std::vector<Entry> slots; size_t next; };
+    std::vector<RoomClass> rooms_;   // the slots by size, ascending: a pack has a handful of sizes
+
+    RoomClass& room_class(uint32_t room) {
+        auto it = std::lower_bound(rooms_.begin(), rooms_.end(), room, [](const RoomClass& c, uint32_t r) { return c.room < r; });
+        if (it == rooms_.end() || it->room != room) it = rooms_.insert(it, RoomClass{room, {}, 0});
+        return *it;
+    }
+    std::vector<std::vector<Entry>> pool_cand_, pool_vict_;
     std::vector<Entry> cand_, vict_, once_;
     std::vector<std::pair<float, int32_t>> layer_cand_, layer_vict_;
 

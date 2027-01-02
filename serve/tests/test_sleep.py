@@ -18,7 +18,31 @@ from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service_core import RamShort
 from serve.service import Service
+from serve.service_sleep import available_ram_mib
 from serve.util.text import ByteTokenizer
+
+
+class FreeRam(unittest.TestCase):
+    def read(self, files):
+        def fake_open(path, *_args, **_kw):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return io.StringIO(files[path])
+        with mock.patch("builtins.open", fake_open):
+            return available_ram_mib()
+
+    def test_what_the_zfs_cache_gives_back_counts_as_free(self):
+        def arc(size, data, meta):
+            rows = {"size": size, "c_min": 4096, "mru_evictable_data": data, "mru_evictable_metadata": meta,
+                    "mfu_evictable_data": 0, "mfu_evictable_metadata": 0}
+            return "13 1 0x01 6 1632 1 2\nname type data\n" + "".join(f"{k} 4 {v << 20}\n" for k, v in rows.items())
+        mem = {"/proc/meminfo": "MemTotal: 134217728 kB\nMemAvailable: 20971520 kB\n"}
+        stats = "/proc/spl/kstat/zfs/arcstats"
+        self.assertEqual(self.read(mem), 20480)
+        self.assertEqual(self.read({**mem, stats: arc(26624, 12288, 2048)}), 20480 + 14336)
+        self.assertEqual(self.read({**mem, stats: arc(16384, 13312, 1024)}), 20480 + 12288)    # down to its minimum size
+        self.assertEqual(self.read({**mem, stats: "name type data\nsize 4 1\n"}), 20480)
+        self.assertIsNone(self.read({stats: arc(26624, 12288, 2048)}))
 
 
 class SleepyEngine(ProcessEngine):
@@ -119,7 +143,7 @@ class IdleSleep(unittest.TestCase):
         self.engine.parked = {0: 30000}
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
             self.assertEqual(self.svc.sleep(), "asleep")
-        self.svc.WAKE_VRAM_WAIT_S = 0.0
+        self.svc.min_free_vram_wait_s = 0.1                # the wait is short here: the memory never comes back
         with mock.patch("serve.service_load.vram.free_mib", return_value=1000), \
                 mock.patch("serve.service_load.vram.holders", return_value="pid 7 (some-program) 25.0 GiB on GPU 0"):
             body = {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
@@ -138,7 +162,7 @@ class IdleSleep(unittest.TestCase):
         self.assertEqual(self.engine.wakes, 1)
 
     def test_the_wake_check_is_per_card(self):
-        self.svc.WAKE_VRAM_WAIT_S = 0.0
+        self.svc.min_free_vram_wait_s = 0.1                # the wait is short here: the memory never comes back
         free = {0: 1000, 1: 60000}                                       # a idle second card must not hide a full main one
         with mock.patch("serve.service_load.vram.free_mib", side_effect=lambda g: free[g]), \
                 mock.patch("serve.service_load.vram.holders", return_value="pid 9 (x) 28.0 GiB on GPU 0"):
@@ -148,6 +172,20 @@ class IdleSleep(unittest.TestCase):
             free[0] = 31000
             self.assertIsNone(self.svc._wake_vram_check({0: 30000, 1: 5000}))
             self.assertIsNone(self.svc._wake_vram_check(None))           # nothing known: nothing refused
+
+    def test_an_unlimited_wake_wait_ends_at_the_shutdown(self):
+        self.engine.parked = {0: 30000}
+        with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
+            self.assertEqual(self.svc.sleep(), "asleep")
+        self.svc.min_free_vram_wait_s = 0                                # no ceiling: only a shutdown ends the wait
+        self.svc.stop()
+        with mock.patch("serve.service_load.vram.free_mib", return_value=1000):   # a card that could not take it back
+            with self.assertRaises(EngineDied):                          # the shutdown, not the shortage message
+                self.svc._wake_vram_check({0: 30000})
+            with self.assertRaises(EngineDied):                          # and the failed wake does not swallow it
+                self.svc._wake()
+        self.assertEqual(self.engine.wakes, 0)                           # nothing was restored into a full card
+        self.assertTrue(self.engine.asleep)
 
     def test_an_unlisted_engine_falls_back_to_the_cards_used_memory(self):
         self.engine.proc = SimpleNamespace(pid=4242)
@@ -168,7 +206,7 @@ class IdleSleep(unittest.TestCase):
     def test_unload_does_not_wake_it(self):
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
             self.assertEqual(self.svc.sleep(), "asleep")
-        self.svc.WAKE_VRAM_WAIT_S = 0.0
+        self.svc.min_free_vram_wait_s = 0.1                # the wait is short here: the memory never comes back
         with mock.patch("serve.service_load.vram.free_mib", return_value=1000):   # a card that could not take a wake
             self.assertEqual(self.svc.unload(), "unloaded")
         self.assertEqual((self.engine.wakes, self.engine.closes), (0, 1))   # close() resumes or kills it itself

@@ -1,7 +1,6 @@
 // tests/program/tokenizer_test.cpp - the C++ tokenizer: a synthetic vocabulary (always), and, given a pack's tokenizer
 // directory and a golden file made by tokenizer_parity.py, exact ids against the reference tokenizer.
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -9,6 +8,7 @@
 #include <sstream>
 #include <string>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/program/tokenizer.hpp"
@@ -177,10 +177,30 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{257}));
     CHECK(whole.encode("abcx", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
+    // A proposal uses the same whole pieces and short merges as ordinary text, with its own scratch.
+    std::vector<int32_t> proposal;
+    for (const char* text : {"abc", "abcx", "ABC,42\nabcx,53\n", "<|ctl|><usr>"}) {
+        const std::string_view view(text);
+        CHECK(whole.encode(view, false, {{0, view.size()}}, {}, ids, err));
+        CHECK(whole.encode_proposal(view, proposal) && proposal == ids);
+    }
+    CHECK(!t.encode_proposal("abc", proposal));
+    CHECK(!whole.encode_proposal("", proposal));
+    CHECK(!whole.encode_proposal(std::string(513, 'a'), proposal));
+    CHECK(!whole.encode_proposal(std::string(49, 'x'), proposal));
     CHECK(whole.encode("x<|ctl|>y", true, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
+    CHECK(!t.load("{\"a\":-1}", "", "[1]", bad));
+    CHECK(!t.load("{\"a\":2147483648}", "", "[1]", bad));
+    CHECK(!t.load("{\"a\":9223372036854775808}", "", "[1]", bad));
+    CHECK(!t.load("{\"a\":18446744073709551615}", "", "[1]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[-1]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[128]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[259]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[9223372036854775808]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[18446744073709551615]", bad));
     // a merges.txt saved with CRLF line ends reads like the LF one
     Tokenizer crlf;
     crlf.set_pretokenize(kQwen35);
@@ -701,8 +721,12 @@ void json_scan_edges() {
         check_ok("\"" + p + "\\n\\t\\r\\b\\f\\\"\\\\\\/tail\"", p + "\n\t\r\b\f\"\\/tail");
         check_ok("\"" + p + "\\u0041\\u00e9\\u4E2D\\uD83D\\uDE00end\"", p + "A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80" "end");
     }
-    // Lone high surrogate and adjacent escapes
+    // Lone high surrogate, valid surrogate pair, high surrogate followed by non-low surrogates, and adjacent escapes
     check_ok("\"\\uD83Dabc\"", "\xED\xA0\xBD" "abc");
+    check_ok("\"\\uD83D\\uDE00\"", "\xF0\x9F\x98\x80");
+    check_ok("\"\\uD83D\\u0041\"", "\xED\xA0\xBD" "A");
+    check_ok("\"\\uD83D\\uFFFF\"", "\xED\xA0\xBD\xEF\xBF\xBF");
+    check_ok("\"\\uD83D\\uD83D\\uDE00\"", "\xED\xA0\xBD\xF0\x9F\x98\x80");
     check_ok("\"\\\\\\\\\\\"\\\"\"", "\\\\\"\"");
     // Embedded NUL byte inside JSON string
     {
@@ -720,6 +744,20 @@ void json_scan_edges() {
     check_bad("\"bad\\u123G\"");
     check_bad("\"bad\\uD83D\\u12\"");
     check_bad("\"bad\\uD83D\\uZZZZ\"");
+
+    // integer(): INT64_MAX fits; 2^63, UINT64_MAX, and negative values fail
+    {
+        int64_t v = -1;
+        Scan s_zero{"0"};
+        CHECK(s_zero.integer(v) && v == 0 && s_zero.i == 1);
+        Scan s_max{"9223372036854775807"};
+        CHECK(s_max.integer(v) && v == INT64_MAX && s_max.i == 19);
+        for (std::string_view bad_num : {"9223372036854775808", "18446744073709551615", "99999999999999999999", "-1"}) {
+            Scan s_bad{bad_num};
+            v = 123;
+            CHECK(!s_bad.integer(v) && v == 123);
+        }
+    }
 }
 
 void memo_and_map_edges() {
@@ -838,6 +876,11 @@ void memo_and_map_edges() {
     CHECK(t.encode("ab", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{2}));
     CHECK(t.encode("z", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{10}));
     CHECK(!t.encode("x", false, {}, {}, ids, err));   // missing single byte returns false cleanly
+
+    // Overflowing / oversized token IDs in vocab.json must be rejected cleanly
+    CHECK(!t.load("{\"a\":18446744073709551615}", "", "[]", err));
+    CHECK(!t.load("{\"a\":999999999999}", "", "[]", err));
+    CHECK(!t.load("{\"a\":16777217}", "", "[]", err));
 }
 
 }  // namespace

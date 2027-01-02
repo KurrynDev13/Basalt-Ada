@@ -2,6 +2,7 @@
 // layers' to the second), the embedding to mapped host memory, then the context sized from what the weights leave.
 #include "models/inkling2/model_internal.hpp"
 #include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -45,7 +46,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -159,10 +159,7 @@ InklingModel::~InklingModel() {
     if (loan_addr_) cudaFreeHost(loan_addr_);
     release_expert_ranges();
     for (unsigned long long h : staging_) core::vmm::release(h);
-    if (spill_host_) {
-        if (spill_map_base_) platform::free_region(spill_map_base_, spill_map_bytes_);
-        else cudaFreeHost(spill_host_);
-    }
+    if (spill_host_) (void) free_spill_host(spill_host_, spill_host_pinned_);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
@@ -442,8 +439,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         }
         // the experts' layout; they load once the context has said how many stay on the card
         const ExpertLayer& el = pack_.experts[(size_t) l];
-        if ((el.gu_type == GGML_TYPE_NVFP4) != (el.d_type == GGML_TYPE_NVFP4))
-            return fail("layer " + std::to_string(l) + ": prefill requires NVFP4 on all three projections or none");
+        const bool iq_gu = el.gu_type == GGML_TYPE_IQ1_S || el.gu_type == GGML_TYPE_IQ2_XXS ||
+                           el.gu_type == GGML_TYPE_IQ2_XS || el.gu_type == GGML_TYPE_IQ2_S;
+        if ((el.gu_type == GGML_TYPE_NVFP4) != (el.d_type == GGML_TYPE_NVFP4) &&
+            !(iq_gu && el.d_type == GGML_TYPE_NVFP4))
+            return fail("layer " + std::to_string(l) + ": prefill requires NVFP4 on all three projections, "
+                        "or an IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S gate/up with NVFP4 down");
         if (!basalt::kernels::native_expert_supported(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp))
             return fail("layer " + std::to_string(l) + ": no grouped expert kernels for gate/up type " +
                         std::to_string(el.gu_type) + ", down type " + std::to_string(el.d_type));
@@ -502,7 +503,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         };
         // a pool of `positions` positions of one session (its granules rounded as `round` says)
         const auto one_on = [&](int c, int64_t positions, uint64_t round) {
-            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, int8_) : 0);
+            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, drafter_int8()) : 0);
         };
         // the least pool: one session at the whole context with its rings (the pool takes what is left after the experts, and
         // the card's idle room holds expert copies that give way as caches grow; a conversation beyond the pool waits for room
@@ -510,17 +511,24 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const auto pool_at = [&](int c, int64_t positions) { return one_on(c, positions, gran) + ring_on(c); };
         // --kv-pool full|N: the floor held from start (card c's pages, kv_floor_shape), which the pool is at least; it is
         // sized for the slots asked
-        const auto floor_shape = [&](int c) {
+        const auto held_shape = [&](int c) {
             return kv_floor_shape(g, want, fp8_, int8_, nvfp4_, gran, cut_, c, std::max(req.sessions, 1),
                                   cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string());
+        };
+        // The drafter backs its own pages, but charges the same pool as the target.
+        // Budget both for every promised slot. Only target pages belong in the reservoir.
+        const auto floor_shape = [&](int c) {
+            auto shape = held_shape(c);
+            shape.plan.conv = [&, c](int64_t positions) { return pool_at(c, positions); };
+            return shape;
         };
         int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit below tries smaller ones)
         const auto floor_on = [&](int c) { return core::kv_floor_size(floor_tok, n_sess, want, floor_shape(c).plan.conv); };
         const auto pool_on = [&](int c) { return std::max(pool_at(c, want), floor_on(c)); };
-        // Q8 block buffers held by the drafter until attach() -> finish() folds them to NVFP4 planes.
-        // Only credited when no KV floor is allocated inside plan() (floor_tok == 0), so no pages are mapped before finish().
+        // Q8 block buffers the drafter holds until attach() -> finish() folds them to NVFP4 planes. Counted only without a KV
+        // floor (floor_tok == 0): plan() then maps no pool pages before finish().
         const auto reclaim_on = [&](int c) -> uint64_t {
-            return (c == 0 && dspark_ && floor_tok == 0) ? dspark_->fold_reclaim_bytes() : 0;
+            return c == 0 && dspark_ && floor_tok == 0 ? dspark_->fold_reclaim_bytes() : 0;
         };
         // a position's bytes in card c's pool, granules aside
         const auto per_on = [&](int c) { return one_on(c, 2, 1) - one_on(c, 1, 1); };
@@ -548,7 +556,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             if (floor_tok != 0) {
                 core::OnDevice here(card_device(c));
                 std::string e;
-                if (!core::hold_kv_floor(kv_pool_[c], floor_tok, floor_shape(c), kv_pool_[c].pool.budget(), e)) return {model::Status::Error, e};
+                if (floor_on(c) > free_b - kept) {
+                    auto shape = floor_shape(c);
+                    shape.plan.slots = n_sess;
+                    return {model::Status::Error, core::kv_floor_refusal(floor_tok, {{shape.label, shape.plan, free_b - kept}})};
+                }
+                if (!core::hold_kv_floor(kv_pool_[c], floor_tok, held_shape(c), kv_pool_[c].pool.budget(), e)) return {model::Status::Error, e};
             }
             return {};
         };
@@ -729,8 +742,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                     break;
                 }
                 if (attempt == 3) return budget;
-                const uint64_t avail_b = free_b + reclaim_on(0);
-                const uint64_t need_b = kept_on(0) + pool_on(0);
+                const uint64_t need_b = kept_on(0) + pool_on(0), avail_b = free_b + reclaim_on(0);
                 const uint64_t shortfall = need_b > avail_b ? need_b - avail_b : 0;
                 short_b = retry_spill_need(full, has_spill_ ? spill_.device : full, shortfall, pool_on(0));
                 basalt::log::warn("basalt inkling2",

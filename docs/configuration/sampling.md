@@ -32,25 +32,34 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 
 Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `reasoning_effort`,
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
+An earlier assistant message's thinking is read from `reasoning_content`, or from `reasoning` when that is absent.
 
 llama.cpp clients also work: `POST /tokenize` (`content`, `parse_special`) and `/detokenize` (`tokens`) use the model's tokenizer, `/props` reports `chat_template_caps` for the model (tool calls, parallel calls, reasoning effort,
-system role, preserve reasoning), `chat_template_kwargs.preserve_reasoning` keeps earlier turns' thinking in the prompt, and
+system role, preserve reasoning, reasoning effort levels, reasoning effort rejected), `chat_template_kwargs.preserve_reasoning` keeps earlier turns' thinking in the prompt, and
 `reasoning_budget` is read on the chat endpoint: `0` is thinking off, `-1` is no cap at the highest effort, and N > 0 is an N-token
 budget at the level it names (up to 2048 low, up to 8192 medium, else high; DeepSeek renders medium as high, 75 of 100; Hy4-flash renders low and medium as high). When fields disagree, off from any of them wins, then
 `chat_template_kwargs.reasoning_effort`, then `reasoning_effort`, then the level a `reasoning_budget` implies, and last the entry's
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
 
-When the server closes the thinking itself, the usage says why in `reasoning_wrap_up`: `budget` (the token budget was reached) or
-`loop` (a repeated token or code block). It is in `usage.completion_tokens_details` on the chat endpoint, in `usage.output_tokens_details` on
-`/v1/responses` and in `usage` on the Messages endpoint, and is absent when the thinking ended on its own. It adds no text to the reply.
+For Mistral 5, setting `chat_template_kwargs.preserve_reasoning` to `false` on `/v1/chat/completions` or
+`/apply-template` drops earlier assistant reasoning, including reasoning from calls followed by tool results. A trailing
+assistant reply in the prompt keeps its reasoning.
+
+`chat_template_kwargs.terse` (Qwen4) appends the Qwen Sharp terse block to the last leading client system message (or
+its own system turn after the effort/tools turn when none leads); off by default, `true` asks for it. The server's
+`terse` option (config `"terse": true`, `--terse`) makes it the default for requests that set no `terse` switch.
+Turning it on, or changing it within a conversation, changes the first system turn, so a stored conversation or its
+checkpoint misses once and the prompt is read again.
+
+`reasoning_wrap_up` reports the first budget or loop stop in a reply: `budget` for the token budget, `loop` for a repeated
+token, the code-block limit or thinking reopened after the server closed it. It is in `usage.completion_tokens_details` on
+the chat endpoint, `usage.output_tokens_details` on `/v1/responses` and `usage` on the Messages endpoint. It is absent
+when neither stop occurred and adds no text to the reply.
 
 A conversation whose last message is the assistant's own text (no tool calls), with thinking off, is a prefill: the reply goes on
 from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking
 off still opens a short thinking block, such a message stays a finished turn and the reply starts after it.
-
-For Edit and Continue on Qwen4, send the edited text as the final assistant message and set
-`"enable_thinking": false` or `"reasoning_effort": "none"` on that request. Append only the newly streamed text to the edit.
 
 ### Varying the thinking budget in a Qwen4 conversation
 
@@ -64,12 +73,13 @@ keep a separate conversation for each level.
 
 ## Prompt progress
 
-A streamed Chat Completions request with `return_progress: true` (llama.cpp's field) gets `prompt_progress` on the chunks sent
+A streamed Chat Completions or `/v1/responses` request with `return_progress: true` (llama.cpp's field) gets `prompt_progress`
 while the prompt is read: `{total, cache, processed, time_ms}`. `total` is the prompt's tokens, `cache` the ones taken from the
 conversation cache, `processed` the ones read so far including the cache, and `time_ms` the milliseconds spent reading. The overall
-progress is `processed / total`, the timed progress `(processed - cache) / (total - cache)`. As in llama.cpp, such a chunk has the
-delta `{"role": "assistant", "content": null}`; the last one has `processed` equal to `total`. Without the field, or when it is
-`false`, the stream is unchanged; a value that is not a boolean is a 400.
+progress is `processed / total`, the timed progress `(processed - cache) / (total - cache)`. On Chat Completions, as in llama.cpp,
+each progress chunk has the delta `{"role": "assistant", "content": null}`; on `/v1/responses`, it arrives on `response.in_progress`
+events. In both, the last one has `processed` equal to `total`. Without the field, or when it is `false`, the stream is unchanged;
+a value that is not a boolean is a 400.
 
 ## Logprobs
 
@@ -173,6 +183,8 @@ generated token.
 
 - **Single-token loops:** when one token repeats 256 times inside the thinking, the server closes the thinking and the model answers
   (`thinking-loop-tokens`, `0` turns it off). Only the thinking is watched. `finish_reason` stays honest.
+- **A few words over and over:** the same setting ends a thinking that repeats a passage of up to 64 tokens word for word, back to back,
+  over that many tokens and at least 8 times. A passage written with changes in between does not count.
 - **Repeated code-block drafts:** `thinking-max-codeblocks` (default `0`, off; e.g. `6` to `8`) closes the thinking once it completes
   that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
   the thinking state.

@@ -6,6 +6,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core {
+class ExpertTier;
+}  // namespace basalt::core
+
 namespace basalt::prefill {
 class PeerShare;
 struct ShareRates;
@@ -66,6 +70,10 @@ public:
     /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer
     /// split, the card's own layers, in its order (the first is the model's layer tier_lo(card)).
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;
+    /// A prompt starts: what the last one's chunks routed says nothing about this one's (the copies ahead pick by it).
+    virtual void forget_rows() {}
+    /// Gives the copy-ahead buffer back to the card; the workspace reads on without copies ahead. False: it held none.
+    virtual bool drop_ahead() { return false; }
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Attaches an optional temporary split-mode PeerShare borrowing the idle partner GPU during --gpu-mode split
@@ -84,6 +92,10 @@ public:
     /// instead of a matrix-vector product per 8 tokens. False, with nothing done, when MMQ does not cover W's format.
     virtual bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int n_tokens, float* out,
                             void* stream) = 0;
+    /// Detaches from the current session's LayerOps, stopping prefetch and draining internal streams.
+    virtual void detach() = 0;
+    /// Rebinds to another session's LayerOps without reallocating GPU workspaces.
+    virtual bool rebind(LayerOps& ops, std::string& err) = 0;
 };
 
 /// FFN built over `ops`' expert tier (layer_ops.hpp). With gpu-mode split, `card` says which card's layers it runs: its
@@ -91,5 +103,10 @@ public:
 /// single card runs them.
 std::unique_ptr<PrefillFfn> make_prefill_ffn(const DsModel& model, LayerOps& ops, int max_tokens, std::string& err,
                                              int card = 0);
+
+/// Pre-calibrates per-format CPU prefill rates during model attach so the first eligible prompt request incurs zero
+/// calibration latency. No-op when adaptive CPU prefill is not eligible (peer/split/STQ/reproducible/single-worker/
+/// integrated GPU/insufficient RAM experts).
+void warm_cpu_prefill_rates(const DsModel& model, core::ExpertTier& tier, int device, int tier_lo, int run_layers);
 
 }  // namespace basalt::models::deepseek41

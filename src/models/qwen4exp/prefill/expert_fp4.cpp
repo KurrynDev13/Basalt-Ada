@@ -21,18 +21,17 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     }
     const int E = (int) m.g->n_expert;
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
-    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
-    else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
+    fp4::quantize_batch_tokens(m.mixed32_ok ? m.mixed : nullptr, m.mixed_h, T, (int) N, (int) FF, fp.a4x, fp.gsx, m.cs);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
-    fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate);
+    fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate, fp.map);
     // the TMA down product leaves BF16 slot rows in Dm's region
     const bool tma = fp4::tma_fits((int) N, (int) FF);
     const auto& f = lay.fmt[(size_t) l];
     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
-    size_t k = seq_start[(size_t) l];
-    const size_t kend = seq_start[(size_t) l + 1];
+    size_t k = seq_start[(size_t) cur_step];
+    const size_t kend = seq_start[(size_t) cur_step + 1];
     // TP=2: the layer's batches run together (run_batches_tp), their down input scaled by both ranks' amax; every
     // expert is resident under TP
     const bool tp = m.tp_sync != nullptr;
@@ -70,6 +69,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.tile_off = fp.tile_off + e0;
         b.blk_off = fp.blk_off + e0;
         b.blk_gate = fp.blk_gate + e0;
+        b.map = fp.map;
+        b.first = e0;
         b.ids = m.src_dev;
         b.a4x = fp.a4x;
         b.gsx = fp.gsx;
@@ -90,6 +91,16 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         if (tp && k == k0) { tp_batches.push_back(b); continue; }
         if (tp) { err = "prefill: a streamed expert under gpu-mode tensor"; return false; }
         fp4::run_batch(b, m.cs);
+        if (chunk.expert_steps) {
+            int32_t of[fp4::kMaxBatch];
+            const float* scale[fp4::kMaxBatch];
+            for (int i = 0; i < b.n; ++i) {
+                of[i] = e0 + i;
+                scale[i] = reinterpret_cast<const float*>(b.blob[i] + b.tail_off) + 2;   // s_down
+            }
+            chunk.adapt_experts(l, of, b.n, T * K * b.n / E, b.bounds, b.h_bf16, basalt::adapter::Num::BF16, 0, m.Dm,
+                                tma ? basalt::adapter::Num::BF16 : basalt::adapter::Num::F32, scale);
+        }
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
             if (!chunk.record_used(rel, m.cs)) return false;
@@ -127,7 +138,17 @@ bool Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.h = m.H; fg.dm = m.Dm;
     fg.n_embd = (int) N; fg.ff = (int) FF;
     fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
-    fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
+    if (!chunk.expert_steps) fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
+    else
+        for (int i0 = 0; i0 < fg.n;) {   // the same runs: H holds one at a time
+            const int n = fp4::run_length(fg, i0, (int64_t) group_rows_cap((size_t) m.T));
+            fp4::run_experts(fg, i0, n, m.cs);
+            const float* scale[MMQ_GROUP];
+            for (int i = 0; i < n; ++i) scale[i] = reinterpret_cast<const float*>(fg.blob[i0 + i] + fg.tail_off) + 2;   // s_down
+            chunk.adapt_experts(l, order.data() + fp4_j0 + (size_t) i0, n, fg.bounds_host[i0 + n] - fg.bounds_host[i0], fg.bounds_dev + i0, m.H,
+                                fp4::group_h_f16() ? basalt::adapter::Num::F16 : basalt::adapter::Num::F32, fg.bounds_host[i0], m.Dm, basalt::adapter::Num::F32, scale);
+            i0 += n;
+        }
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
         if (!experts.chunk.record_used(rel_slot, m.cs)) return false;

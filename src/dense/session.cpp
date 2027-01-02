@@ -1,6 +1,9 @@
 // src/dense/session.cpp - a dense session's state on its cards (init_state, drop_graphs, free_state), the session's start,
 // and make_session.
 #include "session_internal.hpp"
+#include "basalt/program/community_row.hpp"
+#include <filesystem>
+#include <fstream>
 
 namespace basalt::dense {
 
@@ -74,7 +77,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             host = (uint8_t*) (f.v + n_far);
         }
     };
-    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
+    // one cell of a layer in the cache's format: its K and V, the codes and their scales (the drafter's own cells are fp16)
+    const KvCellParts parts = kv_cell_parts(g, m.o.kv_format()), draft = kv_cell_parts(g, 0);
     // with the KV pool every per-position cache of the session shares one range of the whole context, a position's cells
     // side by side (core::PooledKv::add_cells), backed on demand (kv_back); the caches in the order the loop below takes them
     std::vector<void*> cells_at;
@@ -93,18 +97,12 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.far_kv.emplace_back();
         if (n_far > 0) far_view(st.far_kv.back());
         if (m.o.kv_quantized()) {
-            const bool f4 = m.o.kv_fp4;
-            q8.fp4 = f4;
+            q8.fp4 = m.o.kv_fp4;
             q8.k8v5 = m.o.kv_k8v5;
-            if (m.o.kv_k8v5) {
-                q8.k = (int8_t*) cache(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
-            } else {
-                q8.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
-            }
+            q8.k = (int8_t*) cache(parts.k, (uint64_t) near_cells);
+            q8.v = (int8_t*) cache(parts.v, (uint64_t) near_cells);
+            if (parts.ks) q8.ks = (uint16_t*) cache(parts.ks, (uint64_t) near_cells);
+            if (parts.vs) q8.vs = (uint16_t*) cache(parts.vs, (uint64_t) near_cells);
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
             if (!q8.v) {
@@ -112,15 +110,15 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
                 return false;
             }
         } else {
-            st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
-            st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
+            st.kc.push_back((uint16_t*) cache(parts.k, (uint64_t) near_cells));
+            st.vc.push_back((uint16_t*) cache(parts.v, (uint64_t) near_cells));
         }
         q8.cs = st.pooled.stride();   // (the fp16 caches' too)
         st.kq.push_back(q8);
     }
     if (mtp) {
-        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
-        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        st.mtp_kc = (uint16_t*) cache(draft.k, (uint64_t) m.o.max_context);
+        st.mtp_vc = (uint16_t*) cache(draft.v, (uint64_t) m.o.max_context);
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
@@ -210,6 +208,7 @@ void free_state(SessionState& st) {
 }
 
 Session::~Session() {
+    if (lptune_weights_) cudaFree(lptune_weights_);
     if (shape_windows_) basalt::log::info("basalt dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
     st_.peer.reset();
     free_state(st_);
@@ -218,7 +217,43 @@ Session::~Session() {
     if (h_picks_) cudaFreeHost(h_picks_);
 }
 
+cudaError_t lptune_apply(float*, size_t, const float*, float, cudaStream_t);
+
+bool Session::apply_lptune(int64_t pos, std::string& err) {
+    if (!lptune_weights_) return true;
+    if (pos < 1 || !st_.gdn || st_.peer || !join_commit() || !sync_chain(st_)) {
+        err = "LPTune requires complete committed prompt state";
+        return false;
+    }
+    auto rc = lptune_apply(st_.gdn, st_.gdn_floats, lptune_weights_, m_.o.lptune_strength, st_.stream);
+    if (rc == cudaSuccess) rc = cudaStreamSynchronize(st_.stream);
+    if (rc != cudaSuccess) { err = cudaGetErrorString(rc); return false; }
+    basalt::log::info("basalt lptune", "applied position=%lld layers=48 strength=%.8g",
+                      (long long)pos, (double)m_.o.lptune_strength);
+    return true;
+}
+
+model::Result Session::replay_lptune(int64_t pos) {
+    std::string err;
+    if (!apply_lptune(pos, err)) return {model::Status::Error, err};
+    return {};
+}
+
 bool Session::init(std::string& err) {
+    if (m_.o.lptune_strength > 0.f) {
+        constexpr size_t header = 288, payload = 48 * 48 * 128 * 129 * sizeof(float);
+        std::ifstream f(std::filesystem::u8path(m_.o.lptune_file), std::ios::binary);
+        std::string bytes(header + payload, '\0');
+        if (!f.read(bytes.data(), (std::streamsize)bytes.size()) || f.peek() != std::ifstream::traits_type::eof() ||
+            basalt::program::sha256_hex(bytes) != "2f7da371c4c2ed3d7c440b36f830f39e708ab0a90a58930f6c43777384adb195") {
+            err = "LPTune dense adapter size or SHA-256 mismatch";
+            return false;
+        }
+        auto rc = cudaMalloc((void**)&lptune_weights_, payload);
+        if (rc == cudaSuccess) rc = cudaMemcpy(lptune_weights_, bytes.data() + header, payload, cudaMemcpyHostToDevice);
+        if (rc != cudaSuccess) { err = cudaGetErrorString(rc); return false; }
+        basalt::log::info("basalt lptune", "LPTune dense adapter verified, prefill checkpoints only");
+    }
     drafter_ = m_.o.drafter == Drafter::Mtp;
     block_ = m_.o.drafter == Drafter::Block;
     draws_.init((int) g_.n_vocab, [this](size_t bytes) -> void* {

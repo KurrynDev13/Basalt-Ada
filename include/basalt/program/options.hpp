@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -58,28 +59,34 @@ struct CommonOptions {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
-    bool prompt_replay = false;   ///< --prompt-replay: a prompt read's later layers run its last window of rows only
-    std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
+    std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name: taken by the models that have places for them
     /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
     std::string ablate_file;
+    bool prompt_replay = false;   ///< --prompt-replay: a prompt read's later layers run its last window of rows only
+    bool short_text_guard = false;   ///< --short-text-guard: a short text's rows keep off the experts of its first token
+    std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)
     basalt::model::RouteFlags route;
-    /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
-    /// VRAM), for the models that take it
-    int64_t kv_resident = model::flag_default::kv_resident;
+    /// --kv-resident N|host: K/V streaming (N cells in VRAM, rest in page-locked RAM; 0: all in VRAM) or host NUMA VMM
+    /// backing for the models that take it
+    int64_t kv_resident = 0;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
+    int64_t engram_cache_rows = model::flag_default::ple_row_cache;
     bool ple_io_given = false;        ///< Explicit --ple-io suppresses automatic selection.
     int diag_rows = model::flag_default::diag_rows;
     /// --diag-gpu-cut N: diagnostic, a two-card split's second card from layer N on, whatever the shares give (0: off)
     int diag_gpu_cut = model::flag_default::diag_gpu_cut;
-    /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof where the adapter takes it by default),
+    /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof, cli::profile_key),
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;
+    /// Where to save learned expert placement between requests and at server shutdown.
+    std::string expert_profile_save;
+    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
     /// --vram-reserve-mib: the VRAM the main card leaves free, read once --vram-reserve-mib is given; unset, each model
     /// takes its own default (models/vram_reserve.hpp).
     int vram_reserve_mib = model::flag_default::vram_reserve_mib;
@@ -138,6 +145,15 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = model::flag_default::suffix_draft;
+    /// --suffix-draft on the command line: a model that runs lookup-only beside its drafter tells the flag apart from
+    /// its default (Muse Glimmer).
+    bool suffix_draft_given = false;
+    /// The n-gram pool lookup (--ngram-draft): the length of the context window hashed as the key (0 = off). It opens
+    /// the lookup window on its own (--spec N with --ngram-draft on; no --suffix-draft needed, and beside a drafter)
+    /// and proposes from a flat table of the n-gram windows of its history, competing with the suffix drafter through
+    /// the draft policy (basalt/spec/ngram_pool.hpp). Muse Glimmer: a positive value (like an explicit positive
+    /// --suffix-draft) replaces its drafter with lookup-only windows, and runs only with --serve.
+    int ngram_draft = model::flag_default::ngram_draft;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     /// Read by the models with an MTP; the serve INFO line reports it for every model.
     int mtp_max_t = model::flag_default::mtp_max_t;
@@ -150,6 +166,9 @@ struct CommonOptions {
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
+    bool kv_host_vmm = false;          ///< --kv-resident host|auto: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    bool kv_host_vmm_auto = false;     ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM
+    bool mmap_experts = false;         ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     bool diag_sleep_refuse = false;    ///< --diag-sleep-refuse: a SLEEP is refused after the peer tiers sleep
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
@@ -180,6 +199,17 @@ struct CommonOptions {
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = model::flag_default::prompt_cache;
+    /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
+    int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
+    /// --serve: keep an earlier boundary for edits near the end of a long text read.
+    bool late_edit_checkpoint = false;
+    // Keep only exact prefill snapshots when the decoder changes recurrent state.
+    bool prefill_only_cache = false;
+    // LPTune: the learned recurrent-state edit, one per continuing response. Opt-in; off by default.
+    bool lptune = false;
+    std::string lptune_file;
+    float lptune_strength = 1.0f;
+    bool lptune_strength_given = false;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;

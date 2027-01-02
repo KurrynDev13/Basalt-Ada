@@ -35,7 +35,8 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system, stable_tool_order
+from serve.frontend import (IMAGE_PARTS, VIDEO_OPTIONS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system,
+                            stable_tool_order)
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
 COMPACTION_ITEMS = ("compaction", "context_compaction")
@@ -110,7 +111,7 @@ def _content(content, param):
             if not isinstance(part.get("video_url"), str) or not part["video_url"]:
                 raise ResponsesError("only videos given as video_url (a data: or http(s) URL) are supported; "
                                      "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
-            parts.append({**{k: part[k] for k in ("fps", "max_frames") if k in part},
+            parts.append({**{k: part[k] for k in VIDEO_OPTIONS if k in part},
                           "type": "input_video", "video_url": part["video_url"]})
         else:
             raise ResponsesError(f"content parts of type {kind!r} are not supported (text, images, videos and files are)",
@@ -210,7 +211,7 @@ def _search_arguments(raw) -> dict:
 def _tool_output(item, param):
     out = item.get("output")
     if isinstance(out, dict):
-        if out.get("type") in IMAGE_PARTS or out.get("type") == "input_file":
+        if out.get("type") in IMAGE_PARTS + VIDEO_PARTS or out.get("type") == "input_file":
             return _content([out], param + ".output")
         return json.dumps(out, ensure_ascii=False)   # some clients send a JSON result as an object
     return out if isinstance(out, str) else _content(out, param + ".output")
@@ -428,14 +429,17 @@ def request_tools(req: dict):
         if ns_description:
             description = ns_description + ("\n\n" + description if description else "")
         if kind == "function":
-            params = tool.get("parameters")
+            # Match the Chat and Messages adapters for MCP functions in mixed lists.
+            key = "inputSchema" if "inputSchema" in tool and "parameters" not in tool else "parameters"
+            params = tool.get(key)
             if params is not None and not isinstance(params, dict):
-                raise ResponsesError(f'tool "{name}": "parameters" must be an object (its JSON schema)',
-                                     param + ".parameters")
+                raise ResponsesError(f'tool "{name}": "{key}" must be an object (its JSON schema)',
+                                     f"{param}.{key}")
             if isinstance(params, dict) and params.get("properties") is not None and not isinstance(params["properties"], dict):
-                raise ResponsesError(f'tool "{name}": "parameters.properties" must be an object',
-                                     param + ".parameters.properties")
-            params = params or {"type": "object", "properties": {}}
+                raise ResponsesError(f'tool "{name}": "{key}.properties" must be an object',
+                                     f"{param}.{key}.properties")
+            if params is None or (not params and tool.get("strict") is not True):
+                params = {"type": "object", "properties": {}}
         else:                                        # custom: free-form text, maybe in a grammar the model reads
             fmt = tool.get("format") or {}
             if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
@@ -446,7 +450,10 @@ def request_tools(req: dict):
                 description += f"\n\nThe input must follow this {syntax or ''} grammar:\n{defn}"
             params = {"type": "object", "properties": {"input": {"type": "string", "description": "the raw input"}},
                       "required": ["input"]}
-        tools.append({"name": flat, "description": description, "parameters": params})
+        entry = {"name": flat, "description": description, "parameters": params}
+        if kind == "function" and tool.get("strict") is True:
+            entry["strict"] = True
+        tools.append(entry)
         names[flat] = (namespace, name, kind)
 
     for tool, param in declared:
@@ -525,12 +532,14 @@ def request_tools(req: dict):
             flat = f"{namespace}.{name}" if namespace else name
             if flat in names:
                 return
-            params = entry.get("parameters")
+            params = entry.get("parameters", entry.get("inputSchema"))
             desc = entry.get("description")
-            add({"type": "function", "name": name,
-                 "description": desc if isinstance(desc, str) else "",
-                 "parameters": params if isinstance(params, dict) else None},
-                "input.tool_search_output.tools", namespace, ns_description)
+            redeclared = {"type": "function", "name": name,
+                          "description": desc if isinstance(desc, str) else "",
+                          "parameters": params if isinstance(params, dict) else None}
+            if entry.get("strict") is True:
+                redeclared["strict"] = True
+            add(redeclared, "input.tool_search_output.tools", namespace, ns_description)
 
         for item in input_items:
             if isinstance(item, dict) and item.get("type") == "tool_search_output":
@@ -538,9 +547,6 @@ def request_tools(req: dict):
                 if isinstance(found, list):
                     for entry in found:
                         redeclare(entry)
-    choice = req.get("tool_choice")
-    if choice == "none":
-        return None, names, skipped
     return (stable_tool_order(tools, lambda t: t["name"]) if tools else None), names, skipped
 
 
@@ -641,6 +647,9 @@ def template_kwargs(req: dict) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ output
+CALL_ITEMS = ("function_call", "custom_tool_call", "tool_search_call")
+
+
 class Assembler:
     """Builds one response's output items and typed events from Service.run's events."""
 
@@ -721,7 +730,7 @@ class Assembler:
         self.item = item
         self._chunks.clear()
         self._call_idx = None
-        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call", "tool_search_call"):
+        if self.want_lp and item["type"] in ("reasoning", *CALL_ITEMS):
             item["logprobs"] = []
             if item["type"] != "reasoning":
                 self._call_idx = len(self.calls)
@@ -738,9 +747,11 @@ class Assembler:
     def index(self) -> int:
         return len(self.response["output"]) - 1
 
-    def close(self, status="completed") -> list[dict]:
+    def close(self, status=None) -> list[dict]:
         if self.item is None:
             return []
+        if status is None:      # a call replaced before its "tool_call" event was cut off
+            status = "incomplete" if self.item["type"] in CALL_ITEMS else "completed"
         self._flush_text()
         item, call_idx = self.item, self._call_idx
         self.item, self._call_idx = None, None
@@ -870,7 +881,7 @@ class Assembler:
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
-            out += self.close()
+            out += self.close("completed")
         return out
 
     def _call_item(self, ev: Event) -> dict:
@@ -893,8 +904,7 @@ class Assembler:
         """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
         # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call",
-                                                                     "tool_search_call")
+        unfinished = self.item is not None and self.item["type"] in CALL_ITEMS
         out = self.close("incomplete" if length or unfinished else "completed")
         if self.lps:                                         # held-back answer tokens after the message item closed
             msg = next((o for o in reversed(self.response["output"]) if o["type"] == "message"), None)

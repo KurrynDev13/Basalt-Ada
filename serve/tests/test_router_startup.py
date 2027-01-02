@@ -107,8 +107,8 @@ class Startup(unittest.TestCase):
         self.assertEqual(calls[0].args[2], "all")
         self.assertEqual(calls[0].args[4:], ("peer", None))                      # the mode and the shares go with the cards
         self.assertEqual((calls[1].args[2], calls[1].args[4:]), ("0,1", ("split", "3,1")))
-        self.assertEqual(calls[0].args[3], ["--pool-workers", "8", "--kv", "int8", "--max-context", "262144"])
-        self.assertEqual(calls[1].args[3], ["--pool-workers", "8", "--max-context", "1048576"])
+        self.assertEqual(calls[0].args[3], ["--serve", "--pool-workers", "8", "--kv", "int8", "--max-context", "262144"])
+        self.assertEqual(calls[1].args[3], ["--serve", "--pool-workers", "8", "--max-context", "1048576"])
 
     def test_a_flag_an_entry_refuses_leaves_that_model_out_and_the_others_serve(self):
         def plan(engine_bin, path, gpu, words, mode=None, share=None):
@@ -120,6 +120,16 @@ class Startup(unittest.TestCase):
         self.assertIn("b.basalt: unknown argument: --spec", err)
         self.assertEqual([s.state for s in reg.slots], ["ready", "failed"])
         self.assertIn("unknown argument: --spec", reg.slots[1].error)
+
+    def test_a_name_that_cannot_name_a_totals_file_leaves_only_that_model_out(self):
+        names = ["Qwen4", "千问", "智谱", "\U0001f642", "千 问"]
+        code, err, _, reg = self.run_main({"models": [{"model": f"{i}.basalt", "alias": n} for i, n in enumerate(names)]})
+        self.assertEqual(code, 0, err)
+        self.assertEqual([s.state for s in reg.slots], ["ready", "ready", "ready", "failed", "failed"])
+        self.assertEqual([Path(s.svc.totals_path).name for s in reg.slots[:3]],
+                         ["c.totals.qwen4.json", "c.totals.千问.json", "c.totals.智谱.json"])
+        self.assertIn("no letters or digits", reg.slots[3].error)
+        self.assertIn("would share the totals file", reg.slots[4].error)
 
     def test_the_kv_formats_in_the_engines_plan_reach_the_models_row(self):
         kv = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}
@@ -158,8 +168,8 @@ class Startup(unittest.TestCase):
         code, _, calls, _ = self.run_main({"engine": {"kv": "int8"}, "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]}, plan,
                                        refused=lambda bin_, path, group: path.endswith("b.basalt") and group[0] == "--kv")
         self.assertEqual(code, 0)
-        self.assertEqual(calls[0].args[3], ["--kv", "int8"])
-        self.assertEqual(calls[1].args[3], [])
+        self.assertEqual(calls[0].args[3], ["--serve", "--kv", "int8"])
+        self.assertEqual(calls[1].args[3], ["--serve"])
 
     def test_a_context_past_the_maximum_stops_the_start(self):
         def plan(engine_bin, path, gpu, words, mode=None, share=None):
@@ -173,8 +183,8 @@ class Startup(unittest.TestCase):
                                         "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]},
                                        refused=lambda bin_, path, group: path.endswith("b.basalt") and group[0] == "--spec")
         self.assertEqual(code, 0)
-        self.assertEqual(calls[0].args[3], ["--spec", "7"])
-        self.assertEqual(calls[1].args[3], [])
+        self.assertEqual(calls[0].args[3], ["--serve", "--spec", "7"])
+        self.assertEqual(calls[1].args[3], ["--serve"])
 
     def test_a_flag_no_model_has_stops_the_start(self):
         code, err, _, reg = self.run_main({"engine": {"spc": 7}, "models": [{"model": "a.basalt"}]})

@@ -11,7 +11,7 @@
 //
 // `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, read one page per request
 // in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
-// computes.
+// computes. A ticket of thousands of missed rows is divided over several threads, each `max_inflight` deep.
 //
 // The cache allocates eight bytes of index per slot up front and row data in blocks of up to 4096 slots on demand.
 // Each set evicts its least recently used row. Capacity rounds down to a multiple of eight. Zero disables it.
@@ -60,7 +60,7 @@ public:
     /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES, int backing_fd = -1);
     /// Rows of a table held whole in memory (`--ple-io ram`) instead of per-lookup SSD reads: `rows` is the table,
     /// `n_rows` rows of `row_bytes`, which the opener keeps in memory until close() and fills before the first
     /// issue() (core::RamTable takes the memory and queues the fill in the start's one pass).
@@ -70,6 +70,8 @@ public:
     bool is_open() const;
     /// Bytes of the table `open_ram` reads from memory (0 in direct mode or when closed).
     uint64_t ram_bytes() const;
+    /// Eager row-cache index and block-directory bytes, excluding lazily allocated row data.
+    static uint64_t cache_index_bytes(uint32_t cache_rows);
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
@@ -99,9 +101,14 @@ public:
 
     /// Read with no ticket in flight (the worker updates these while reads are outstanding; with the keep-alive
     /// on it may also be counting a keep-alive read - `snapshot` takes a consistent copy).
+    /// The reads of a ticket divided over several threads count once it is collected.
     const ReaderStats& stats() const;
     ReaderStats snapshot() const;
     void reset_stats();
+    /// The stall report's line on the reads under way: how many are queued and out, how many finished, and how long ago
+    /// the last one did, so that two looks tell slow reads from stopped ones. Never waits for the reader's lock; empty
+    /// when no table is read from the SSD.
+    std::string stall_line() const;
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
 

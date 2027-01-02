@@ -4,7 +4,7 @@
 // process the way the engine's start would (an error line on stderr and exit code 2).
 #include "arguments.hpp"
 
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"
 #include "basalt/program/options.hpp"
@@ -60,9 +60,10 @@ void dump_common(const CommonOptions& o) {
     put("temperature", o.temperature); put("native_shards", o.native_shards); put("pool_workers", o.pool_workers);
     put("pool_affinity", o.pool_affinity); put("resident_budget", o.resident_budget); put("expert_cache", o.expert_cache);
     put("peer_reserve_mib", o.peer_reserve_mib); put("no_prompt_skip", o.no_prompt_skip);
-    put("prompt_replay", o.prompt_replay); put("kv", o.kv);
+    put("prompt_replay", o.prompt_replay); put("short_text_guard", o.short_text_guard); put("kv", o.kv);
     put("peer_reserve_given", o.peer_reserve_given);
     put("kv_resident", o.kv_resident); put("ple_io", o.ple_io); put("ple_io_given", o.ple_io_given); put("diag_rows", o.diag_rows);
+    put("engram_cache_rows", o.engram_cache_rows);
     put("diag_gpu_cut", o.diag_gpu_cut); put("expert_profile", o.expert_profile); put("vram_reserve_mib", o.vram_reserve_mib);
     put("vram_reserve_given", o.vram_reserve_given); put("grammar", o.grammar); put("script_filter", o.script_filter);
     put("more_samplers", o.more_samplers); put("kv_floor", o.kv_floor); put("batch", o.batch);
@@ -71,7 +72,7 @@ void dump_common(const CommonOptions& o) {
     put("eos_ids", o.eos_ids); put("gpu", o.gpu); put("gpu_mode", o.gpu_mode);
     put("gpu_share", o.gpu_share); put("gpu_plan", o.gpu_plan); put("arch", o.arch);
     put("ppl_base", o.ppl_base); put("ppl_out", o.ppl_out); put("spec", o.spec);
-    put("spec_given", o.spec_given); put("suffix_draft", o.suffix_draft); put("mtp_max_t", o.mtp_max_t);
+    put("spec_given", o.spec_given); put("suffix_draft", o.suffix_draft); put("ngram_draft", o.ngram_draft); put("mtp_max_t", o.mtp_max_t);
     put("reproducible", o.reproducible); put("spec_oracle", o.spec_oracle); put("draft_experts", o.draft_experts);
     put("drafter_device", o.drafter_device); put("diag_teacher", o.diag_teacher); put("diag_tier_frozen", o.diag_tier_frozen);
     put("diag_sleep_refuse", o.diag_sleep_refuse);
@@ -81,7 +82,9 @@ void dump_common(const CommonOptions& o) {
     put("diag_gpu_ref", o.diag_gpu_ref); put("images", o.images); put("image_at", o.image_at);
     put("image_pad_given", o.image_pad_given); put("image_pad_id", o.image_pad_id); put("video_pad_id", o.video_pad_id);
     put("serve", o.serve); put("generates", o.generates); put("vision", o.vision);
-    put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("checkpoint_pool_mib", o.checkpoint_pool_mib);
+    put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("prompt_cache_every", o.prompt_cache_every);
+    put("late_edit_checkpoint", o.late_edit_checkpoint);
+    put("checkpoint_pool_mib", o.checkpoint_pool_mib);
     put("conversation_cache_prefault_mib", o.conversation_cache_prefault_mib); put("conversation_cache_mib", o.conversation_cache_mib);
     put("conversation_cache_page_lock", o.conversation_cache_page_lock); put("conversation_cache_slots", o.conversation_cache_slots);
     put("conversation_cache_min_free_mib", o.conversation_cache_min_free_mib); put("conversation_cache_min_tokens", o.conversation_cache_min_tokens); put("conversation_cache_disk_min_tokens", o.conversation_cache_disk_min_tokens);
@@ -120,19 +123,18 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.adapt_every_given", o.adapt_every_given); put("qwen4exp.peer_exclusive_given", o.peer_exclusive_given); put("qwen4exp.adapt_decay", o.adapt_decay);
     put("qwen4exp.adapt_decay_set", o.adapt_decay_set); put("qwen4exp.prefill_cpu_share", o.prefill_cpu_share); put("qwen4exp.diag_fixed_experts", o.diag_fixed_experts);
     put("qwen4exp.peer_device", o.peer_device); put("qwen4exp.peer_devices", o.peer_devices); put("qwen4exp.adapt_swaps", o.adapt_swaps);
-    put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read); put("qwen4exp.cvec_files", o.cvec_files);
-    put("qwen4exp.cvec_first", o.cvec_first); put("qwen4exp.cvec_last", o.cvec_last); put("qwen4exp.cvec_mode", o.cvec_mode);
-    put("qwen4exp.cvec_single", o.cvec_single); put("qwen4exp.prompt_cache_every", o.prompt_cache_every);
+    put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read);
 }
 #endif
 
 void dump_globals() {
     const basalt::core::Diag& d = basalt::core::diagnostics();
+    const basalt::core::DiagNames& n = basalt::core::diagnostic_names();
     put("diag.profile", d.profile); put("diag.wait_stats", d.wait_stats); put("diag.decode_timing", d.decode_timing);
     put("diag.gap_warnings", d.gap_warnings); put("diag.gap_warnings_bar_ms", d.gap_warnings_bar_ms); put("diag.gap_warnings_all", d.gap_warnings_all);
-    put("diag.trace_ring_s", d.trace_ring_s); put("diag.trace_dir", d.trace_dir); put("diag.trace_gap_ms", d.trace_gap_ms);
-    put("diag.draft_log", d.draft_log); put("diag.zero_doorbell", d.zero_doorbell); put("diag.main_card_bits", d.main_card_bits);
-    put("diag.exp", d.exp); put("diag.exp_case", d.exp_case);
+    put("diag.trace_ring_s", d.trace_ring_s); put("diag.trace_dir", n.trace_dir); put("diag.trace_gap_ms", d.trace_gap_ms);
+    put("diag.draft_log", n.draft_log); put("diag.zero_doorbell", d.zero_doorbell); put("diag.main_card_bits", d.main_card_bits);
+    put("diag.exp", n.exp); put("diag.exp_case", n.exp_case);
 #if BASALT_MODEL_INKLING2
     put("inkling2.draft_vocab", basalt::models::inkling2::dflash2_vocab_file());
 #endif

@@ -228,6 +228,14 @@ class Http(unittest.TestCase):
         for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
             self.assertIn(part, body)
 
+    def test_monitor_keeps_timings_with_the_request_that_ran(self):
+        body = {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
+        self.assertEqual(self.call("/v1/messages", body)[0], 200)
+        self.assertEqual(self.call("/v1/chat/completions", {**body, "messages": []})[0], 400)
+        timed, rejected = list(self.svc.monitor.records)
+        self.assertEqual(self.call("/api/monitor?id=" + timed["id"])[1]["timings"]["predicted_per_second"], 50)
+        self.assertEqual(self.call("/api/monitor?id=" + rejected["id"])[1]["timings"], {})
+
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
             self.assertEqual(r.status, 200)
@@ -338,6 +346,11 @@ class Http(unittest.TestCase):
             self.assertEqual([x["id"] for x in self.log_event(r)["lines"]], [2])
         with urllib.request.urlopen(self.base + "/api/logs/stream?after=1", timeout=3) as r:
             self.assertEqual([x["id"] for x in self.log_event(r)["lines"]], [2])
+
+    def test_log_stream_carries_a_lone_surrogate(self):
+        self.svc.logs.add("srv", 'document "a\ud800.pdf" 3 pages é')
+        with urllib.request.urlopen(self.base + "/api/logs/stream", timeout=3) as r:
+            self.assertEqual([x["msg"] for x in self.log_event(r)["lines"]], ['document "a\ud800.pdf" 3 pages é'])
 
     def test_log_stream_empty_and_restart(self):
         with urllib.request.urlopen(self.base + "/api/logs/stream?after=5&instance=old", timeout=3) as r:

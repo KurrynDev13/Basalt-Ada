@@ -49,6 +49,7 @@ from serve.config_text import ConfigText
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
+from serve.adapted import adapted_services  # noqa: E402
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, listen_socket, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
@@ -128,6 +129,14 @@ def check_listener(host: str, port: int, flag: str) -> None:
 
 def check_web_listener(a) -> str:
     """Check the page's own listener when configured and return its bind address, for both serve and doctor."""
+    if getattr(a, "no_ui", False):
+        if a.web_port is not None:
+            raise ValueError("--no-ui cannot be combined with --web-port")
+        if a.web_host is not None:
+            raise ValueError("--no-ui cannot be combined with --web-host")
+        if getattr(a, "open", False):
+            raise ValueError("--no-ui cannot be combined with --open")
+        return "127.0.0.1"
     if a.web_host is not None and a.web_port is None:
         raise ValueError("--web-host needs --web-port N")
     if a.web_port == a.port:
@@ -141,17 +150,29 @@ def check_web_listener(a) -> str:
     return web_host
 
 
-def pool_plans(engine_bin, model, gpu, words) -> list[dict]:
+def own_slots(words: list[str], counts, i: int) -> list[str]:
+    """The engine words with card `i`'s own slot count (`counts`, one per pool card) in place of the shared (largest) one."""
+    if not counts or i >= len(counts):
+        return words
+    words = list(words)
+    if "--max-running" in words:
+        words[words.index("--max-running") + 1] = str(counts[i])
+        return words
+    return words + ["--max-running", str(counts[i])]
+
+
+def pool_plans(engine_bin, model, gpu, words, counts=None) -> list[dict]:
     """Resolve each replica as a single-GPU engine, including CUDA visibility and model flag validation."""
     requested = gpu_text(gpu)
     if requested == "all":
-        first = model_plan(engine_bin, model, "0", words)
+        first = model_plan(engine_bin, model, "0", own_slots(words, counts, 0))
         count = first.get("visible_count", 0)
         if count < 2:
             raise ValueError("gpu-mode pool: gpu all needs two or more visible GPUs")
-        plans = [first] + [model_plan(engine_bin, model, str(i), words) for i in range(1, count)]
+        plans = [first] + [model_plan(engine_bin, model, str(i), own_slots(words, counts, i)) for i in range(1, count)]
     else:
-        plans = [model_plan(engine_bin, model, card.strip(), words) for card in requested.split(",")]
+        plans = [model_plan(engine_bin, model, card.strip(), own_slots(words, counts, i))
+                 for i, card in enumerate(requested.split(","))]
     cards = [plan["cards"][0] for plan in plans]
     identities = [card["smi"] if card["smi"] >= 0 else card["token"] for card in cards]
     if len(set(identities)) != len(cards):
@@ -170,14 +191,7 @@ def replica_configs(cfg: dict) -> list[dict]:
         card = plan["cards"][0]
         suffix = f"gpu-{card['smi'] if card['smi'] >= 0 else card['visible']}"
         log = Path(cfg["log"])
-        args = cfg["args"] + ["--gpu", "0"]
-        if cards:
-            # this card's own slot count in place of the shared (largest) one
-            args = list(args)
-            if "--max-running" in args:
-                args[args.index("--max-running") + 1] = str(cards[i])
-            else:
-                args += ["--max-running", str(cards[i])]
+        args = own_slots(cfg["args"] + ["--gpu", "0"], cards, i)
         where = flag_value(args, "--conversation-cache-dir")
         if where:
             args += ["--conversation-cache-dir", str(Path(where) / suffix)]
@@ -185,7 +199,7 @@ def replica_configs(cfg: dict) -> list[dict]:
                          "ram_table_share": share,
                          "log": str(log.with_stem(f"{log.stem}-{suffix}")),
                          "start_lines": plan.get("notes") or [],
-                         "items": [*cfg["items"], f"pool replica {suffix}"]})
+                         "items": [*with_spec(cfg["items"], plan.get("spec")), f"pool replica {suffix}"]})
     return replicas
 
 
@@ -194,10 +208,11 @@ def plan_of(a, file_engine: list[str], cli_engine: list[str]):
     ask. It runs the engine, so the models' plans are asked for at once."""
     if not pack_model(a) or a.mock_engine:
         return None
+    words = ["--serve", *file_engine, *cli_engine]      # as the engine starts: a default may be a server's
     try:
         if gpu_text(a.gpu_mode) == "pool":
-            return pool_plans(a.engine_bin, a.model, a.gpu, file_engine + cli_engine)
-        return model_plan(a.engine_bin, a.model, a.gpu, file_engine + cli_engine, a.gpu_mode, a.gpu_share)
+            return pool_plans(a.engine_bin, a.model, a.gpu, words, getattr(a, "max_running_cards", None))
+        return model_plan(a.engine_bin, a.model, a.gpu, words, a.gpu_mode, a.gpu_share)
     except ValueError as e:
         return e
 
@@ -292,7 +307,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         lines.append(tagged("engine", f"{flag[2:]} from the top level: this model has no such flag, skipped"))
     cfg["items"] = start_items(file_engine, cli_engine,
                                grammar_entry(a.grammar, sys.argv[1:], used_argv), a.debug) if pack and not a.mock_engine else []
-    cfg["items"] = with_spec(cfg["items"], cfg.get("spec"))
+    if "pool_plans" not in cfg:                         # a replica names its own card's window
+        cfg["items"] = with_spec(cfg["items"], cfg.get("spec"))
     if a.alias and not pack:
         cfg["model_name"] = a.alias
     if not cfg.get("model_name") and a.model:
@@ -334,7 +350,9 @@ def drop_sidecar_vision(cfg: dict) -> None:
 
 def engine_echo(engine):
     """The tail callback that repeats the engine log's warnings and errors (and the indented lines of an error's
-    report) in the server window once the engine is ready; what it wrote while loading is the load bars' business."""
+    report) in the server window once the engine is ready; what it wrote while loading is the load bars' business.
+    `engine` may be a callable returning the engines that currently own the log: several model entries can share one
+    log file while the one tail thread keeps following it."""
     level = LevelReader()
     in_err_block = False
 
@@ -349,7 +367,13 @@ def engine_echo(engine):
         else:
             in_err_block = False
             echo = lvl == WARN
-        if echo and getattr(engine, "known_ctx", 0) > 0 and not engine.loading and end_pos > getattr(engine, "log_ready_pos", 0):
+        if not echo:
+            return
+        current = engine() if callable(engine) else engine
+        engines = current if isinstance(current, tuple) else (current,)
+        # known_ctx survives an unload, so an old writer can otherwise echo the next writer's startup lines.
+        if any(getattr(e, "known_ctx", 0) > 0 and not getattr(e, "loading", False)
+               and not getattr(e, "unloaded", False) and end_pos > getattr(e, "log_ready_pos", 0) for e in engines):
             out = getattr(sys.stdout, "_stream", sys.stdout)
             out.write(text.rstrip() + "\n")
             out.flush()
@@ -371,6 +395,26 @@ def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
     if not debug or known is None or "--trace-ring" not in known:
         return []
     return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
+
+
+# log files already followed by a tail thread, and the engines currently owning each; several model entries can
+# share one model log file
+_TAILED_LOGS: set = set()
+_LOG_ENGINES: dict = {}
+_LOG_LOCK = threading.Lock()
+
+
+def _log_key(path: str) -> str:
+    # log paths come from one cache_root per server process; stay lexical so a symlink retarget does not look like a
+    # new log to the tail while it is already following the same path
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _track_log_engine(key: str, engine) -> None:
+    """Record `engine` as a writer of the log at `key`. The tuple is replaced whole under the lock, so the tail
+    thread's snapshot never changes under it and concurrent builds cannot drop the other's engine."""
+    with _LOG_LOCK:
+        _LOG_ENGINES[key] = tuple(e for e in _LOG_ENGINES.get(key, ()) if e is not engine) + (engine,)
 
 
 def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
@@ -465,11 +509,17 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
-            print(f"[server] engine log: {cfg['log']}", flush=True)
-            echo_engine_line = engine_echo(engine)
-            threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
-                             kwargs={"on_line": echo_engine_line,
-                                     "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
+            log_key = _log_key(cfg["log"])
+            with _LOG_LOCK:
+                follow = log_key not in _TAILED_LOGS  # entries may share one model log: follow it once
+                if follow:
+                    _TAILED_LOGS.add(log_key)
+            if follow:
+                print(f"[server] engine log: {cfg['log']}", flush=True)
+                echo_engine_line = engine_echo(lambda key=log_key: _LOG_ENGINES.get(key, ()))
+                threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
+                                 kwargs={"on_line": echo_engine_line,
+                                         "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
         else:
             ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
         if isinstance(vision, EngineVision):
@@ -492,10 +542,12 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
+    svc.min_free_vram_wait_s = a.min_free_vram_wait or 0      # 0: the wait has no limit
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
+    svc.terse = a.terse
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
@@ -513,6 +565,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                                   "video": vision is not None and bool(dialect.video_pad)}.items() if v}   # reads video, known before a load
     if multi:
         svc.start_tries = SWAP_START_TRIES
+    if not a.mock_engine and cfg.get("log"):
+        _track_log_engine(_log_key(cfg["log"]), engine)
     return svc
 
 
@@ -605,9 +659,12 @@ def main() -> int:
     a = settings[0][0]                                  # the options every model shares read the same in each
     multi = len(settings) > 1
     service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
+    color_mode = a.log_colors or os.environ.get("BASALT_LOG_COLORS") or "auto"
+    if color_mode not in ("auto", "on", "off"):
+        fail(f"BASALT_LOG_COLORS: expected auto, on, or off, got {color_mode!r}")
     logs = LogBuffer()                                  # this process's and the engine's output
-    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
-                              TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
+    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout, mode=color_mode), logs, "srv"),
+                              TeeStream(ColorStream.wrap(sys.stderr, mode=color_mode), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
     problems = model_file_problems(settings)
     for line in problems:
@@ -690,20 +747,23 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
-    registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
-                          Path(m.model).name if m.model else "basalt",
-                          configured_max_context(cli_engine, file_engine))
+    registry = Registry([(m.alias, Path(m.model).name if m.model else "basalt",
+                          configured_max_context(cli_engine, file_engine), [e.alias for e, _ in m.adapters])
                          for m, _, file_engine, cli_engine in settings])
     shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
                                         cards=list if a.mock_engine else machine_cards)
     shared.config_text = ConfigText(shared.config_editor)
+    from serve.engine import modelfile
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
-                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
-    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
+                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread,
+                    session_dates_path=modelfile.cache_root() / "session-dates.json")
+    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen,
+                  no_ui=bool(getattr(a, "no_ui", False)))
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
+    stats_part = "" if getattr(a, "no_ui", False) else f"  stats {page}"
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats {page}"
+    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic{stats_part}"
                  + (" api-key=on" if shared.api_key else "") + (f" listen-fd={a.listen_fd}" if listen else "")), flush=True)
     # reachable from other devices: print the addresses
     listeners = [(a.host, a.port, "/v1")] + ([(web_host, a.web_port, "/")] if split else [])
@@ -786,11 +846,19 @@ def main() -> int:
                 s = replicas[0]
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
+                try:
+                    registry.check_name(i, s.model)
+                    adapted = adapted_services(s, m, cfgs[i])
+                except ValueError as e:
+                    raise ModelError(str(e)) from None
                 for replica in replicas[1:]:
                     replica.share_model_state(s)
                 tp = totals_path_of(a.totals_file, a.config)
                 if tp and multi:
-                    tp = totals_path_for_model(tp, s.model)
+                    try:
+                        tp = totals_path_for_model(tp, s.model)
+                    except ValueError as e:
+                        raise ModelError(str(e)) from None
                     if tp in totals_owner:
                         raise ModelError(f"models {totals_owner[tp]!r} and {s.model!r} would share the totals file {tp}; "
                                          "rename one of them")
@@ -813,7 +881,7 @@ def main() -> int:
                 replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
                 replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
                 replica.on_loaded = announcer(replica, m)
-            router.add_service(s, i, pool)
+            router.add_service(s, i, pool, adapted)
         services = list(router.services)
         if not services:
             return no_models()
@@ -837,7 +905,7 @@ def main() -> int:
             for s in services:
                 s.on_loaded()
         # A fast engine can finish while the registration thread prepares the tokenizer.
-        if a.open:
+        if a.open and not getattr(a, "no_ui", False):
             open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
         if not a.mock_engine and not a.lazy and first is not None:
             if multi or first in router.pools:

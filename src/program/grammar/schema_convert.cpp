@@ -2,6 +2,8 @@
 #include "schema_convert_internal.hpp"
 #include "basalt/log.hpp"
 
+#include <sstream>
+
 namespace basalt::program::grammar {
 
 std::string SchemaConverter::Impl::class_hex_escape(uint32_t cp) {
@@ -92,13 +94,26 @@ std::string SchemaConverter::Impl::excl_prim(const std::string& name) {
 
 std::string SchemaConverter::Impl::add_rule(const std::string& name, const std::string& rule) {
     std::string esc_name = sanitize(name);
-    if (rules.find(esc_name) == rules.end() || rules[esc_name] == rule) {
+    if (rules.find(esc_name) == rules.end()) {
+        const size_t add_bytes = esc_name.size() + rule.size() + 6;
+        if (rules.size() >= kMaxGrammarRules || grammar_bytes_ >= kMaxGrammarBytes ||
+            add_bytes > kMaxGrammarBytes - grammar_bytes_)
+            throw std::invalid_argument("JSON schema produces a grammar exceeding the size limit");
+        grammar_bytes_ += add_bytes;
         rules[esc_name] = rule;
         return esc_name;
     }
+    if (rules[esc_name] == rule) return esc_name;
     int i = 0;
     while (rules.find(esc_name + std::to_string(i)) != rules.end() && rules[esc_name + std::to_string(i)] != rule) i++;
     std::string key = esc_name + std::to_string(i);
+    if (rules.find(key) == rules.end()) {
+        const size_t add_bytes = key.size() + rule.size() + 6;
+        if (rules.size() >= kMaxGrammarRules || grammar_bytes_ >= kMaxGrammarBytes ||
+            add_bytes > kMaxGrammarBytes - grammar_bytes_)
+            throw std::invalid_argument("JSON schema produces a grammar exceeding the size limit");
+        grammar_bytes_ += add_bytes;
+    }
     rules[key] = rule;
     return key;
 }
@@ -135,14 +150,17 @@ std::string SchemaConverter::Impl::generate_union_rule(const std::string& name, 
 
 std::string SchemaConverter::Impl::visit_pattern(const std::string& pattern, const std::string& name) {
     auto rules_snapshot = rules;
+    const size_t bytes_snapshot = grammar_bytes_;
     try {
         return pattern_to_rule(pattern, name);
     } catch (const unsupported_pattern&) {
         rules = std::move(rules_snapshot);
+        grammar_bytes_ = bytes_snapshot;
         skipped_pattern = true;
         return add_rule(name, prim("string"));
     } catch (const invalid_pattern& err) {
         rules = std::move(rules_snapshot);
+        grammar_bytes_ = bytes_snapshot;
         errors.push_back("Invalid pattern " + pattern + ": " + err.what());
         return "";
     }
@@ -216,6 +234,8 @@ std::string SchemaConverter::add_schema(const std::string& name, const SchemaNod
 void SchemaConverter::set_excluded_string_tag(const std::string& tag) {
     impl_->set_excluded_string_tag(tag);
 }
+
+void SchemaConverter::set_max_permute(size_t n) { impl_->max_permute = n; }
 
 void SchemaConverter::check_errors() {
     if (!impl_->errors.empty()) {

@@ -1,5 +1,6 @@
 // src/program/engine_session.cpp - see engine_session.hpp.
-#include "basalt/log.hpp"
+#include "basalt/log_text.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/engine_session.hpp"
 
 #include <filesystem>
@@ -17,7 +18,6 @@
 #include <cmath>
 #include <cctype>
 #include <charconv>
-#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -199,20 +199,29 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
     while (read_line(line)) {
         if (line.rfind("BT 0 ", 0) == 0 || line.rfind("T ", 0) == 0) {
             if (d.first_token_s < 0) d.first_token_s = secs(t0, Clock::now());
-        } else if (line.rfind("PP ", 0) == 0) {   // PP <read> <total> <ms> <tok/s>: the read's own time, as DONE gives it
+        } else if (line.rfind("PP ", 0) == 0) {   // progress only, a fallback for engines without admission timing
             std::istringstream is(line.substr(3));
             long long read = 0, total = 0;
             double ms = 0;
             if (is >> read >> total >> ms) d.prompt_ms = ms;
         } else if (line.rfind("DONE ", 0) == 0) {
-            admission = line;   // only a request ending here takes its expert counts from DONE
+            admission = line;
         } else if (line.rfind("BADM 0 ", 0) == 0) {
-            if (d.prompt_ms <= 0) d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
+            // The last PP can precede prompt completion by a whole chunk. DONE covers admission,
+            // including restore and parking. BDONE adds only the tail read in the slot.
+            const auto f = split(admission, ' ');
+            if (f.size() >= 8) {
+                d.prompt_ms = std::atof(f[3].c_str());
+                if (f.size() > 8) d.reused = std::atoll(f[8].c_str());
+                if (f.size() > 14) d.read_n = std::atoll(f[14].c_str());
+            } else if (d.prompt_ms <= 0) {
+                d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
+            }
             if (line == "BADM 0 0") {   // done at its first token
                 d.wall_s = secs(t0, Clock::now());
                 d.generated = 1;
                 d.finish = "length";
-                read_expert_counts(d, split(admission, ' '), 9);
+                read_expert_counts(d, f, 9);
                 d.ok = true;
                 return true;
             }
@@ -315,11 +324,20 @@ std::string plan_field(const std::string& plan_answer, const std::string& name) 
     return e == std::string::npos ? std::string() : plan_answer.substr(b, e - b);
 }
 
-bool plan_takes_kv(const std::string& plan_answer, const std::string& format) {
-    const size_t at = plan_answer.find("\"supported\":[");
+// Whether the list `key` of the plan answer's "kv" object names `format`.
+static bool kv_list_has(const std::string& plan_answer, const std::string& key, const std::string& format) {
+    const size_t at = plan_answer.find("\"" + key + "\":[");
     if (at == std::string::npos) return false;
     const size_t end = plan_answer.find(']', at);
     return end != std::string::npos && plan_answer.find("\"" + format + "\"", at) < end;
+}
+
+bool plan_takes_kv(const std::string& plan_answer, const std::string& format) { return kv_list_has(plan_answer, "supported", format); }
+
+std::string plan_community_kv(const std::string& plan_answer) {
+    if (plan_takes_kv(plan_answer, "int8") && !kv_list_has(plan_answer, "experimental", "int8")) return "int8";
+    const std::string named = plan_field(plan_answer, "community_kv");
+    return !named.empty() && plan_takes_kv(plan_answer, named) ? named : std::string();
 }
 
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer) {
@@ -436,8 +454,7 @@ std::string arg_value(const std::vector<std::string>& args, const std::string& f
 // every value the engine keeps (each `--exp` adds its settings) is appended each time.  A word that does not begin
 // with "--" after a flag is its value.
 void merge_args(std::vector<std::string>& args, const std::vector<std::string>& add) {
-    static const std::vector<std::string> kept = {"--exp", "--control-vector", "--control-vector-scaled", "--image",
-                                                  "--image-at"};
+    static const std::vector<std::string> kept = {"--exp", "--image", "--image-at", "--adapter"};
     for (size_t i = 0; i < add.size(); ++i) {
         const bool value = i + 1 < add.size() && add[i + 1].rfind("--", 0) != 0;
         if (add[i].rfind("--", 0) != 0) { args.push_back(add[i]); continue; }

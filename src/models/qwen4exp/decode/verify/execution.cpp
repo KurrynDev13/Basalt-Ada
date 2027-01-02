@@ -1,11 +1,14 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/wait_abort_text.hpp"
+#include "basalt/platform/clock.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -23,7 +26,6 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -49,7 +51,7 @@ struct Verifier::PleAsync {
     const uint32_t* rows = nullptr;
     size_t n_tokens = 0;
     float* out = nullptr;
-    volatile uint32_t* flag8 = nullptr;
+    uint32_t* flag8 = nullptr;
     bool ok = true;
     double elapsed_ms = 0.0;
     std::string err;
@@ -65,7 +67,7 @@ struct Verifier::PleAsync {
                 const uint32_t* r = rows;
                 const size_t nt = n_tokens;
                 float* dst = out;
-                volatile uint32_t* f8 = flag8;
+                uint32_t* f8 = flag8;
                 lk.unlock();
                 const Clock::time_point tp = Clock::now();
                 std::string e;
@@ -73,7 +75,7 @@ struct Verifier::PleAsync {
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 basalt::platform::store_fence();
                 // Always raise flag8 so ple_s_ never hangs; on failure run_end sees ok==false and discards window.
-                *f8 = 1;
+                Verifier::raise_flag(f8, 1);
                 const double ms = ms_since(tp);
                 lk.lock();
                 ok = res;
@@ -99,7 +101,7 @@ void Verifier::ple_async_start(basalt::kernels::PleTable* table, const uint32_t*
         ple_async_->rows = rows;
         ple_async_->n_tokens = T;
         ple_async_->out = h_ple_;
-        ple_async_->flag8 = (volatile uint32_t*) (h_flag_ + 8);
+        ple_async_->flag8 = h_flag_ + 8;
         ple_async_->ok = true;
         ple_async_->err.clear();
         ple_async_->elapsed_ms = 0.0;
@@ -139,6 +141,10 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
+    }
+    if (ss_->adapter >= 0) {   // the window's rows, and the segment they are to an adapted recurrence
+        std::fill_n(h_ad_, T, ss_->adapter);
+        h_segf_[0] = SegRow{gdn_layer0(g, *ss_), 0, 0, T, T, 0, (int32_t) pos0, nullptr};
     }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -240,7 +246,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || (T > solo_max_t() && T != series_rows_)) { err = "verify: window size out of range"; return false; }
+    if (T < 1 || (T > solo_max_t(*ss_) && (T != series_rows_ || ss_->adapter >= 0))) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
         err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
@@ -386,11 +392,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
-    if (taps_hook_) {
-        const std::function<void()> f = std::move(taps_hook_);
-        taps_hook_ = nullptr;
-        if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
-    }
+    std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
+    if (df_taps_event() == nullptr) on_taps = nullptr;   // (set before refresh_ar chose the graph: this one may record no event)
+    // the taps come after the layers: where the graph only waits for the n-gram rows, those go first
+    const bool rows_first = ar_on() && tp_sync_ == nullptr;
+    if (on_taps && !rows_first) on_taps();
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -414,6 +420,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 ms_host += ms_since(tp);
             }
             ar_handoff();
+            if (on_taps) on_taps();
         }
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
@@ -426,7 +433,14 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     return true;
 }
 
-// The host's side of the window: each layer's ring, served as the GPU reaches it.
+int64_t Verifier::window_steps() const { return basalt::kernels::loop_adapter().loaded() ? n_steps_ : le_ - lb_; }
+
+int64_t Verifier::step_layer(int64_t k) const {
+    const auto& la = basalt::kernels::loop_adapter();
+    return la.loaded() ? la.step(k).phys_layer : lb_ + k;
+}
+
+// The host's side of the window: each step's ring, served as the GPU reaches it.
 bool Verifier::run_serve(PoolMultiFn pool, void* user, std::string& err) {
     for (;;) {
         const int r = serve_poll(pool, user, err);
@@ -444,12 +458,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     const int T = fl_.T;
     const bool do_ple = fl_.do_ple, ple_early = fl_.ple_early;
     const uint32_t* const ple_rows = fl_.ple_rows.data();
-    volatile uint32_t* const seq = h_seq_;
-    volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = le_ - lb_;
+    std::atomic_ref<uint32_t> seq(*h_seq_);
+    const int64_t steps = window_steps();
     while (fl_.k < steps) {
         const int64_t k = fl_.k;
-        const int64_t l = lb_ + k;
+        const int64_t l = step_layer(k);
         const uint32_t want = (uint32_t) (k + 1);
         if (!fl_.waiting) {
             fl_.waiting = true;
@@ -457,25 +470,25 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             fl_.spins = 0;
             progress_at("verify window: waiting for the GPU to reach layer", l);
         }
-        if (*seq < want) {
+        if (seq.load(std::memory_order_acquire) < want) {
             if ((++fl_.spins & 1023u) != 0) return 0;
             const auto now = Clock::now();
             if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
                 fl_.last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
-                    const bool drained = release_gpu_waits(5000);
+                if (q != cudaErrorNotReady && seq.load(std::memory_order_acquire) < want) {
+                    const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
-                          released_note(drained) + peer_released();
+                          released_note(release_status) + peer_released();
                     return -1;
                 }
             }
             if (now - fl_.wait_t0 > std::chrono::seconds(20)) {
                 // the caller ends the engine; no spin kernel may outlive it
                 const std::string words = dm_note();   // read before the release overwrites them
-                const bool drained = release_gpu_waits(5000);
-                err = "verify: timed out at layer " + std::to_string(l) + words + released_note(drained) + peer_released();
+                const cudaError_t release_status = release_gpu_waits(5000);
+                err = "verify: timed out at layer " + std::to_string(l) + words + released_note(release_status) + peer_released();
                 return -1;
             }
             return 0;
@@ -500,14 +513,14 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (std::atomic_ref<uint32_t>(*h_flagA_).load(std::memory_order_acquire) < want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
             sink_.start[0] = 0;
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagA_, want);
             raise_flag(h_flagB_, want);
         }
         // Layer 1's pre(1, 0) copies h_ple_ -> ple_ after Layer 0's wait_flag_ge(m_flag_, 1).
@@ -525,15 +538,16 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             basalt::platform::store_fence();
             ms_host += ms_since(tp);
         }
-        *flag = want;
-        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        raise_flag(h_flag_, want);
+        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && k + 1 < steps) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
+            const int64_t next = step_layer(k + 1);
             warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
+            w.layer = (int) next;
             w.n_tok = std::min(n, (int) kVerifyMaxT);
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+            w.res0 = dm_->shadow0.data() + (size_t) next * g.n_expert;
+            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) next * g.n_expert : nullptr;
             w.arrive.store(0, std::memory_order_relaxed);
             w.ready.store(0, std::memory_order_relaxed);
             w.blob = nullptr;
@@ -565,8 +579,8 @@ bool Verifier::window_intact(std::string& err) {
 void Verifier::ar_handoff() {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     basalt::platform::store_fence();
-    *(volatile uint32_t*) h_flag_ = 1;
-    *(volatile uint32_t*) (h_flag_ + 8) = 1;
+    raise_flag(h_flag_, 1);
+    raise_flag(h_flag_ + 8, 1);
 }
 
 bool Verifier::ar_plan_intact(std::string& err) {
@@ -592,7 +606,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
+        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(head_err))
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
@@ -664,7 +678,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         if (phase_.active()) sp.temperature = phase_.think_temperature;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(T, err))
+        if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(err))
             return false;
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
@@ -696,10 +710,9 @@ void Verifier::set_plan_slot() {
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
     sink_.ext_kind = nullptr;   // the host-planned sink carries no device kind table
-    sink_.staging_cap = kStagingHost;
 }
 
-// Flag B only rises.
+// Never lower a flag after the watchdog releases the window.
 void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
     std::atomic_ref<uint32_t> f(*flag);
     uint32_t cur = f.load();
@@ -715,7 +728,7 @@ void Verifier::raise_flag_b(void* ctx) {
 void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
     basalt::platform::store_fence();
-    *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
+    raise_flag(v->h_flagA_, v->cur_layer_ + 1);
 }
 
 }  // namespace basalt::core

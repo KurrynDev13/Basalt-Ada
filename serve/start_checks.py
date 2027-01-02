@@ -18,6 +18,9 @@ def model_file_problems(settings) -> list[str]:
     for i, (m, *_rest) in enumerate(settings):
         if not m.model or not m.engine_bin or (m.mock_engine and m.config):
             continue
+        out += [f"adapter of {alias!r}: file not found: {file}"
+                for alias, files in ((m.alias or Path(m.model).name, m.adapter_files), *((e.alias, e.files) for e, _ in m.adapters))
+                for file in files if not os.path.exists(file)]
         if m.config:
             who = f"model '{m.alias}'" if m.alias else f"models[{i}]"
             where = f' (the "model" key in {Path(m.config).name})'
@@ -50,6 +53,8 @@ def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
         raise ValueError("gpu-mode pool needs the engine, not --mock-engine")
     if not a.mock_engine and not (a.model and a.engine_bin):
         raise ValueError("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
+    if not (a.min_free_vram_wait >= 0 and math.isfinite(a.min_free_vram_wait)):
+        raise ValueError(f"--min-free-vram-wait {a.min_free_vram_wait} must be 0 (no limit) or more seconds")
     if (file_engine or cli_engine) and not a.model:
         raise ValueError("engine flags need --model")
     if "--gpu-plan" in file_engine:

@@ -4,7 +4,7 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
-    if (!may_go(r.pos)) return {model::Status::Error, kSkippedRows};
+    if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
     {
@@ -19,6 +19,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
         std::string err;
         const int batched = r.n_tokens;
+        call_tokens_ = r.n_tokens;
         // a read closed between chunks for the windows reopens for its remaining tokens, so a short
         // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
         const int prev_plan = reopen_plan_;
@@ -37,10 +38,15 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
-            open_prompt_path(plan_tokens);
-            if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
-            // the caches take their memory before the prompt workspaces do
-            if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
+            // a workspace that an earlier, shorter call opened is planned again for a long one
+            if (prefill_ && opened_short_ && ride_chunk(plan_tokens)) {
+                prefill_->cancel_ahead();
+                close_prompt_path(/*reset_prompt=*/false);
+            }
+            const bool kept = open_prompt_path(plan_tokens);
+            // Grow the caches before measuring how much room to borrow for prompt workspaces.
+            if (!ensure_positions(r.pos + (ride_chunk(plan_tokens) ? std::max(r.total_tokens, r.n_tokens) : r.n_tokens), err)) return positions_failed(err);
+            if (!prefill_ && !kept && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -75,19 +81,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
-            const int64_t stop = r.rows_after >= 0 ? r.pos + r.n_tokens + r.rows_after : -1;
-            const int yl = prefill_->skip_layer();
-            const int64_t from = yl > 0 && stop >= 0
-                ? prefillp::replay_from(stop, m_.tiers().prompt_replay ? kWindow : 0, kWindowSlots - kWindow,
-                                        prefillp::far_below(stop, g_.n_layers, yl, kWindow)) : 0;
-            if (yl > 0) replay_layer_ = yl;
-            prefill_->set_replay_from(from);
-            set_replay_floor(prefillp::replay_floor(replay_floor_, r.pos, from));
-            const bool ran = prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n);
-            if (prefill_->left_rows() && (ran || replay_floor_ > 0))
-                whole_from_ = prefillp::whole_from(stop, kWindow, replay_floor_, kWindowSlots - kWindow);   // under a floor also a failed read's
-            if (!ran) return prompt_failed(err);
+            kv_valid_ = std::min(kv_valid_, r.pos);
+            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
+                return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();
+            if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
                 close_prompt_path();
             } else if (r.between) {   // the windows run on the whole tier between the chunks
@@ -114,6 +112,25 @@ model::Result Session::prepare() {
     // Allocate small pinned staging (CardScratch, h_x, h_rows) for every card before any card's ExpertTier pins host RAM.
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->ensure_staging(e)) return {model::Status::Error, e};
+    if (nc_ > 1) {
+        std::vector<int> open_cards;
+        std::vector<std::shared_ptr<core::ExpertTier>> built;
+        std::vector<core::ExpertTier::SplitStage> stages;
+        for (int c = 0; c < nc_; ++c) {
+            if (!op_[(size_t) c] || m_.shared_tier(c).tier) continue;
+            open_cards.push_back(c);
+            built.push_back(std::make_shared<core::ExpertTier>(m_.tier_spec(c)));
+            stages.push_back({built.back().get(), m_.tier_reserve(c), m_.shared_tier(c).h_rows, m_.card_device(c)});
+        }
+        if (!stages.empty()) {
+            core::LoadPlan* reads = m_.planning();
+            if (reads == nullptr)
+                return {model::Status::Error, "deepseek41: the expert tier opens only while the model starts"};
+            core::PeerExperts::set_capacity((int64_t) m_.batch_rows() * g_.n_used);
+            if (!core::ExpertTier::open_split(stages, *reads, e)) return {model::Status::Error, e};
+            for (size_t i = 0; i < open_cards.size(); ++i) m_.shared_tier(open_cards[i]).tier = std::move(built[i]);
+        }
+    }
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
     return {};
@@ -235,7 +252,9 @@ void Session::images_done() {
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
-    if (!may_go(pos)) return {model::Status::Error, kSkippedRows};
+    // No stop is given here: only an unsafe rewind is refused. whole_from_ stays across the picture, also when the read gives
+    // way again before the text after it.
+    if (!can_resume(pos, std::numeric_limits<int64_t>::max())) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
     std::string err;
@@ -243,6 +262,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
+    call_tokens_ = n_rows;
     open_prompt_path(n_rows);
     if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
     if (!prefill_ && !make_prefill_fit(n_rows, err)) {
@@ -257,7 +277,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     }
     if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
     tap_features();
-    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));
+    kv_valid_ = std::min(kv_valid_, pos);
     if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) return prompt_failed(err);
     kv_valid_ = (int64_t) hist_.size();
     close_prompt_path(/*reset_prompt=*/false);
@@ -280,9 +300,25 @@ model::Result Session::kv_back(int64_t positions) {
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
 bool Session::make_prefill_fit(int tokens, std::string& err) {
-    // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
+    // One session at a time holds the short-prompt workspace bound to its ops/streams. Rebind the shared
+    // Prefill + AttnBatch directly when switching slots so short prompts avoid cudaFree/cudaMalloc churn.
     void*& holder = m_.short_prompt_holder();
-    if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
+    if (holder && holder != this) static_cast<Session*>(holder)->detach_short_prompt();
+    if (m_.shared_prefill() && prefillp::short_prefill_reusable(short_prompt_, m_.shared_prefill()->capacity(), tokens)) {
+        LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
+        void* sts[2] = {stream_on(0), stream_on(head_)};
+        if (m_.shared_prefill()->rebind(ops_a, sts, err)) {
+            prefill_ = m_.shared_prefill();
+            holder = this;
+            return true;
+        }
+        err.clear();
+        m_.clear_shared_prefill();
+    } else if (m_.shared_prefill()) {
+        // Long prompt or cached short workspace too small for `tokens`: release VRAM before planning.
+        if (holder == this) holder = nullptr;
+        m_.clear_shared_prefill();
+    }
     const prefillp::Dims d = m_.prompt_dims();
     // what every card holds is what the chunk gets: a split sizes to the tighter card
     uint64_t free_b = ~0ull, total_b = 0;
@@ -307,6 +343,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     // reads it without lending the VRAM expert tier
     int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
+    // If the budget changed, let the caller retry without the retained slots before narrowing a chunk.
+    const auto* direct = !beside && !split_ ? ops_->expert_tier(te) : nullptr;
+    const bool retained = direct && direct->keeping_for_prompt();
+    if (retained && fit.chunk < prefillp::plan_chunk(d, UINT64_MAX, 0, plan_t).chunk) return false;
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
@@ -315,36 +355,80 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+    const uint64_t long_margin = std::max(prefillp::kLongMargin, floor_b);
+    // a call over kMaxChunk reads in the longest chunks that fit: a card too full for the longest still copies each
+    // expert less often with more, shorter ones
+    const int ride = ride_chunk(tokens), span = std::min(tokens, call_tokens_);
+    if (ride && fit.chunk == prefillp::kMaxChunk) {
+        fit.chunk = prefillp::long_chunk(d, span, std::numeric_limits<int>::max(), free_b, long_margin);
+        if (fit.chunk > prefillp::kMaxChunk && !m_.prompt_host().reserve_engram(fit.chunk)) fit.chunk = prefillp::kMaxChunk;
+    }
+    // the size after `cap`: the next shorter long chunk, then kMaxChunk, then halves
+    const auto narrower = [&](int cap) {
+        return cap > prefillp::kMaxChunk ? prefillp::long_chunk(d, span, cap, ~0ull, 0) : cap / 2;
+    };
+    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = narrower(cap)) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
         prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) +
+                               (cap > prefillp::kMaxChunk ? long_margin : margin);
         bool fits = prefill_ != nullptr;
+        uint64_t left = 0;   // the least any card has free beside the workspaces
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
             std::string w;
             fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            left = f;
         }
         if (fits) {
+            opened_short_ = call_tokens_ <= prefillp::kMaxChunk;
+            if (ride && cap != ride)
+                basalt::log::info("basalt deepseek41", "long call of %d tokens: chunks of %d, not %d (%zu MiB free at planning, %zu MiB wanted)",
+                                  span, cap, ride, (size_t) (free_b >> 20),
+                                  (size_t) ((prefillp::chunk_bytes(d, ride, span) + long_margin) >> 20));
             cudaGetLastError();   // a larger size that did not fit left its error behind
-            if (short_prompt_) holder = this;
+            if (short_prompt_) {
+                m_.shared_prefill() = prefill_;
+                holder = this;
+            }
             return true;
         }
         prefill_.reset();
+        cudaGetLastError();   // nor is its error the next size's: the first kernel launched there would end the engine with it
         if (!e.empty()) err = e;
+        if (cap > prefillp::kMaxChunk)
+            basalt::log::info("basalt deepseek41", "chunks of %d did not open (%s; %zu MiB free beside them, %zu MiB wanted): trying %d",
+                              cap, e.empty() ? "too little left" : e.c_str(), (size_t) (left >> 20), (size_t) (after >> 20), narrower(cap));
+        if (retained && cap <= prefillp::kMaxChunk) return false;
     }
     cudaGetLastError();   // decode windows may follow on this thread
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
 }
 
+// prefillp::ride_chunk for this session: none for a call that holds no chunk over kMaxChunk, for a split run, nor
+// beside a second card's experts (its buffers hold kMaxChunk rows).
+int Session::ride_chunk(int tokens) const {
+    if (split_ || m_.tiers().gpus.cards.size() > 1) return 0;
+    std::string e;
+    const core::ExpertTier* t = ops_->expert_tier(e);
+    return t && t->peer() ? 0 : prefillp::ride_chunk(std::min(tokens, call_tokens_));
+}
+
 uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
-    return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
+    if (const int ride = ride_chunk(tokens)) c = ride;
+    // one card's long STQ read asks for its copy-ahead buffer too, where take_ahead() would take it: not beside a peer card and
+    // not where experts are read from the file (the pinned ring is theirs), and not for a prompt shorter than the chunks that
+    // copy ahead, whatever the workspace's size; a workspace takes it only when it fits
+    std::string e;
+    const core::ExpertTier* const t = ops_->expert_tier(e);
+    const bool ahead = nc_ == 1 && !(t && t->peer()) && !m_.prompt_host().ring;
+    return prefillp::chunk_bytes(d, c, tokens) + (ahead ? prefillp::stq_ahead_bytes(d, std::min(c, tokens)) : 0) + prefillp::kMargin + (256ull << 20);
 }
 
 // Both cards' tiers, and both cards' caches: a split run asks each card for its own layers.
@@ -362,9 +446,16 @@ void Session::lend_tiers(uint64_t need_bytes) {
 }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {
-    for (int c = 0; c < nc_; ++c)
-        if (!op_[(size_t) c]->ensure_positions(positions, err)) return false;
-    return true;
+    for (int pass = 0;; ++pass) {
+        int c = 0;
+        while (c < nc_ && op_[(size_t) c]->ensure_positions(positions, err)) ++c;
+        if (c == nc_) return true;
+        // a kept prompt workspace's copy-ahead buffer is room the caches may have: once, then the growth is tried again
+        if (pass || !prefill_ || !prefill_->drop_ahead()) return false;
+        basalt::log::info("basalt deepseek41", "copies ahead given back: the caches need their room at %lld positions",
+                          (long long) positions);
+        err.clear();
+    }
 }
 
 // A prompt that cannot run gives its workspaces back and lets the tier take the memory again, so the engine holds
@@ -373,9 +464,20 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 model::Result Session::prompt_failed(const std::string& err, model::Status status) {
     in_prompt_ = false;
     reopen_plan_ = 0;
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    prefill_.reset();
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        cudaStreamSynchronize(stream_on(c));
+    }
+    const bool owns_shared = m_.short_prompt_holder() == this || (prefill_ && prefill_ == m_.shared_prefill());
+    if (prefill_) {
+        prefill_->detach();
+        prefill_.reset();
+    }
     short_prompt_ = false;
+    if (owns_shared) {
+        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        m_.clear_shared_prefill();
+    }
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -397,17 +499,24 @@ model::Result Session::positions_failed(const std::string& err) {
     return prompt_failed(err);
 }
 
-void Session::open_prompt_path(int n_tokens) {
+bool Session::open_prompt_path(int n_tokens) {
     std::string e;
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
-    if (!t || prefill_) return;
+    if (!t || prefill_) return t && t->keeping_for_prompt();
     short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
-    if (short_prompt_) return;
+    if (short_prompt_) return false;
+    // Leave room for the original chunk size and KV growth. A failed fit can still release the whole extension.
+    if (!split_ && t->can_keep_for_prompt()) {
+        uint64_t free_b = 0, total = 0;
+        if (core::device_memory(m_.card_device(0), free_b, total, e) &&
+            t->keep_for_prompt(prefill_lend_bytes(n_tokens) + m_.context_bytes(), free_b)) return true;
+    }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
     }
+    return false;
 }
 
 void Session::settle_tier() {
@@ -422,18 +531,30 @@ void Session::settle_tier() {
 // again (core::ExpertTier::forget_use; the slots keep their experts).
 void Session::forget_tier_use() {
     std::string e;
+    if (prefill_) prefill_->forget_rows();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use();
     }
 }
 
-void Session::release_short_prompt() {
+void Session::detach_short_prompt() {
     if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
-    if (!short_prompt_) return;
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    if (!short_prompt_ && (!prefill_ || prefill_ != m_.shared_prefill())) return;
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        cudaStreamSynchronize(stream_on(c));
+    }
+    if (prefill_) prefill_->detach();
     prefill_.reset();
     short_prompt_ = false;
+}
+
+void Session::release_short_prompt() {
+    if (void* holder = m_.short_prompt_holder(); holder && holder != this)
+        static_cast<Session*>(holder)->detach_short_prompt();
+    detach_short_prompt();
+    m_.clear_shared_prefill();
 }
 
 // A short read's workspaces stay for the next one: the tier planned for them.
@@ -449,8 +570,19 @@ void Session::close_prompt_path(bool reset_prompt) {
         }
         return;
     }
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    prefill_.reset();
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        cudaStreamSynchronize(stream_on(c));
+    }
+    const bool owns_shared = m_.short_prompt_holder() == this || (prefill_ && prefill_ == m_.shared_prefill());
+    if (prefill_) {
+        prefill_->detach();
+        prefill_.reset();
+    }
+    if (owns_shared) {
+        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        m_.clear_shared_prefill();
+    }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
@@ -476,7 +608,7 @@ void Session::tap_features() {
         const int slot = drafter_->feature_slot(il);
         if (slot < 0) return;
         tap_rows_ = std::min(T, kDsparkWindow);
-        if (!tap_rows_) return;
+        if (!tap_rows_) return;   // a chunk the last layers do not run has no rows for the drafter
         const size_t n = (size_t) g_.n_embd;
         dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
                        dfeat_on(card) + (size_t) slot * n, drafter_->feature_floats(), st);

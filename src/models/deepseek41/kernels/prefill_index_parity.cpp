@@ -75,7 +75,8 @@ std::vector<uint8_t> key_rows(int n, uint32_t seed) {
 
 void test_gemm(Verdict& v) {
     struct Shape { int in, out, T; };
-    for (const Shape s : {Shape{D, 512, 1}, Shape{D, 512, 70}, Shape{1280, 4096, 133}, Shape{D, 32, 64}, Shape{512, 128, 1000}}) {
+    for (const Shape s : {Shape{D, 512, 1}, Shape{D, 512, 70}, Shape{1280, 4096, 133}, Shape{D, 32, 64},
+                          Shape{D, 32, 1}, Shape{D, 32, 71}, Shape{D, 32, 1024}, Shape{512, 128, 1000}}) {
         const auto w = rand_bf16((size_t) s.out * s.in, 11, 0.03f);
         const auto x = randn((size_t) s.T * s.in, 12, 1.f);
         Dev<uint16_t> dw(w);
@@ -91,7 +92,26 @@ void test_gemm(Verdict& v) {
                 ref[(size_t) t * s.out + o] = a;
             }
         const Err e = compare(got, ref);
-        std::printf("gemm_bf16 in=%d out=%d T=%d: rms_rel %.2e\n", s.in, s.out, s.T, e.rms_rel);
+        std::printf("gemm_bf16 in=%d out=%d T=%d: rms_rel %.2e max_abs %.2e max_rel %.2e\n",
+                    s.in, s.out, s.T, e.rms_rel, e.max_abs, e.max_rel);
+        if (s.out == kIdxHeads) {
+            // Append one unused output to exercise the original wide tile and shift
+            // the token rows by one to check position independence at the same time.
+            auto ww = w;
+            ww.resize(w.size() + s.in);
+            std::vector<float> xx(s.in);
+            xx.insert(xx.end(), x.begin(), x.end());
+            Dev<uint16_t> dw2(ww);
+            Dev<float> dx2(xx), dy2((size_t) (s.T + 1) * (s.out + 1));
+            gemm_bf16(dw2.p, dx2.p, s.T + 1, s.in, s.out + 1, dy2.p, nullptr);
+            check(cudaDeviceSynchronize(), "index projection reference");
+            const auto wide = dy2.down();
+            bool same = true;
+            for (int t = 0; t < s.T; ++t)
+                same &= std::memcmp(got.data() + (size_t) t * s.out, wide.data() + (size_t) (t + 1) * (s.out + 1),
+                                    s.out * sizeof(float)) == 0;
+            v.expect(same, "index projection bitwise vs shifted wide tile");
+        }
         v.expect(e.rms_rel < 1e-5, "gemm_bf16 vs double reference");
     }
 }
@@ -309,6 +329,18 @@ void bench() {
     bench_line("indexer_select_batch Level1 T=1024",
                bench_stream_us([&](void* s) { indexer_select_batch(a, qr.p, x.p, dpos.p, T, ws.p, s); }, 10),
                (double) n_comp * kIdxRowBytes);
+    // the prompt's call shapes: tokens a call and key rows
+    for (const auto& [t, n] : {std::pair{183, 98304}, std::pair{343, 49152}}) {
+        Dev<uint8_t> keys(packed_rows(n, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 57));
+        for (int i = 0; i < t; ++i) pos[i] = 2 * n - t + i;
+        Dev<int32_t> at(std::vector<int32_t>(pos.begin(), pos.begin() + t));
+        Dev<char> room(indexer_batch_workspace_bytes(t, n));
+        a.mode = IndexMode::Full; a.n_comp = n; a.comp_ik = keys.p;
+        char name[96];
+        std::snprintf(name, sizeof name, "indexer_select_batch Full T=%d n=%d", t, n);
+        bench_line(name, bench_stream_us([&](void* s) { indexer_select_batch(a, qr.p, x.p, at.p, t, room.p, s); }, 20),
+                   (double) n * kIdxRowBytes);
+    }
 }
 
 }  // namespace
@@ -321,6 +353,8 @@ int main() {
         test_window(v);
         test_compress(v);
         test_indexer(v, 900, 12);
+        test_indexer(v, 20, 1);      // less than one 64-row tile
+        test_indexer(v, 4100, 57);   // a block walks several tiles, the last one partial, and the last tokens are under eight
         // Ratio two, with no spare key rows. Cover the reported 6708 and 12288 token offsets,
         // cross the 16K boundary, and reach 32K.
         for (int rows : {3354, 6144, 8193, 16384}) test_indexer(v, rows, 1);

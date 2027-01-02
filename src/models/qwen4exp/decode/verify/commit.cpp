@@ -70,6 +70,13 @@ bool Verifier::lazy_on() const {
     return !basalt::kernels::loop_adapter().loaded() && finisher_on() && !prof_on_ && tail_on() && gs_nk0_ == 0 && lz_s_ != nullptr;
 }
 
+// one request's window on the one card that holds every layer and expert; newer cards start the next kernel's loads by
+// themselves, and beside experts that arrive over the link gdn_commit_lazy reads ahead
+bool Verifier::resident_read_ahead_on() const {
+    return BASALT_CUDA_CC < 90 && ar_on() && !g_->dense() && !batch_rec_ && !prof_on_ && tp_sync_ == nullptr && alone() &&
+           !basalt::kernels::loop_adapter().loaded();
+}
+
 bool Verifier::settle_commit(std::string& err) {
     if (!wait_commit(err)) return false;   // the commit's graph and its lazy layers, in the form they were launched in
     if (!finisher_on()) return true;       // (no window claims from the epoch's counters)
@@ -180,7 +187,8 @@ bool Verifier::capture_commit_bucket(int b, std::string& err) {
             }
             if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
             if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
-            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, kCommitBlocks, b == 0 ? 8 : (b == 1 ? basalt::kernels::kSegMaxT : basalt::kernels::kVerifySegMaxT));
+            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, ar_on() ? kCommitBlocksResident : kCommitBlocks,
+                                          b == 0 ? 8 : (b == 1 ? basalt::kernels::kSegMaxT : basalt::kernels::kVerifySegMaxT));
         }
         if (prof_on_) gpu_stamp(prof_, (int) (n_steps_ * kProfPer + 4), cm_);
     } catch (const std::exception& e) {
@@ -222,8 +230,8 @@ bool Verifier::commit_in_window() const {
     const std::vector<uint8_t>& ip = in_place_[in_place_run_];
     int64_t gi = 0;
     for (int64_t l = 0; l < lb_; ++l) gi += is_qsa_layer(g, l) ? 0 : 1;
-    for (int64_t l = lb_; l < le_; ++l) {
-        if (is_qsa_layer(g, l)) continue;
+    for (int64_t k = 0; k < window_steps(); ++k) {
+        if (is_qsa_layer(g, step_layer(k))) continue;
         if ((size_t) gi >= ip.size() || ip[(size_t) gi] == 0) return false;
         ++gi;
     }
@@ -356,7 +364,21 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         }
     if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
         const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
-        if (!ss_->kv_disk->flush_all_layers(complete_blocks, err, 64)) return false;
+        bool synced_cm = false;
+        for (int64_t qi = ss_->qsa_ord0; qi < ss_->qsa_ord0 + ss_->qsa_alloc; ++qi) {
+            const QsaState& qst = ss_->qsa_states[qi];
+            if (qst.kv_disk == nullptr || qst.kv_disk_layer < 0) continue;
+            const int64_t prev_fl = qst.kv_disk->flushed_blocks(qst.kv_disk_layer);
+            if (complete_blocks - prev_fl < 64) continue;
+            if (!qst.kv_disk->flush_committed(qst.kv_disk_layer, complete_blocks, err)) return false;
+            if (!synced_cm && commit_pending_) {
+                cudaStreamWaitEvent(cs_, commit_done_, 0);
+                synced_cm = true;
+            }
+            basalt::kernels::kv_disk_idx_q8p_quantize_range(qst.idx_pooled, qst.idx_pooled_stride,
+                                                            qst.kv_disk->prefetch_dev(qst.kv_disk_layer), prev_fl,
+                                                            complete_blocks, cs_);
+        }
     }
     ms_commit += ms_since(t0);
     // tensor mode: rank 1's verifier commits the same rows (its own KV and states) in the same call

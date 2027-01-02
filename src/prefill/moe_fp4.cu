@@ -44,7 +44,13 @@ size_t scale_count(int64_t rows, int experts) {
 }
 size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) (cols / 2 + cols / 16); }
 
-bool batch_supported() { return true; }
+bool batch_supported(int, int) { return true; }
+size_t batch_h_bytes(int64_t rows, int ff, int experts) { return a4_bytes(rows, ff, experts); }
+size_t map_bytes(int64_t, int) { return 0; }
+void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int, void* a4, float* gs, void* stream) {
+    if (x32) quantize_tokens(x32, tokens, cols, cols, a4, gs, stream);
+    else quantize_tokens_f16(x16, tokens, cols, cols, a4, gs, stream);
+}
 bool tma_fits(int n_embd, int ff) { return tma::fits(n_embd, ff); }
 
 void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
@@ -52,7 +58,7 @@ void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
     ck(cudaGetLastError(), "plan");
 }
 
-void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {
+void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate, void*) {
     if (n <= 0 || n > 1024) { basalt::log::error("basalt", "prefill fp4: %d experts to plan", n); core::end_engine(1); }
     plan_blocks_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, blk_gate, tma::kGateTiles);
     ck(cudaGetLastError(), "plan blocks");
@@ -220,6 +226,8 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
     }
     return n;
 }
+
+bool group_h_f16() { return false; }
 
 void run_experts(const Group& g, int i0, int n, void* stream) {
     const int kN = g.n_embd, kFF = g.ff;

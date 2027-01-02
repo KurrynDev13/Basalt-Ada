@@ -1,15 +1,10 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
 namespace basalt::models::qwen4exp::generate {
-
-// A byte count in GiB with one decimal, rounded down (a safe limit must not round up past itself).
-std::string gib_text(uint64_t bytes) {
-    char buf[32];
-    std::snprintf(buf, sizeof buf, "%.1f", std::floor((double) bytes / 1073741824.0 * 10.0) / 10.0);
-    return buf;
-}
 
 // A start-ending failure: one `basalt error:` line, which the server shows as the reason.  Returns the exit code.
 int fatal_start_error(const std::string& text) {
@@ -107,22 +102,24 @@ int adapt_swaps_for_gbps(double gbps, int base, int floor) {
 // The chunk size from which one card streams every expert, for a link measured at `gbps`.  Streaming them all costs
 // one pass of the non-resident experts over the link and leaves the CPU pool idle; a routed chunk moves only the
 // share the pool does not take, and the pool's time grows with the chunk.  The crossover therefore moves up as the
-// link slows: `base` from 50 GB/s up, below that in inverse proportion to the bandwidth, in steps of 1024 tokens,
-// at most `cap`.
+// link slows: `base` from the full rate up, below that in inverse proportion to the bandwidth, in steps of 1024
+// tokens, at most `cap`.  The full rate is 30 GB/s for links from 10 GB/s up; slower links, where 30 has not been
+// measured, take 50.
 int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap) {
-    if (gbps <= 0.0 || gbps >= 50.0) return base;
-    const int64_t t = (int64_t) std::ceil((double) base * 50.0 / gbps / 1024.0) * 1024;
+    const double full = gbps >= 10.0 ? 30.0 : 50.0;
+    if (gbps <= 0.0 || gbps >= full) return base;
+    const int64_t t = (int64_t) std::ceil((double) base * full / gbps / 1024.0) * 1024;
     return std::clamp<int64_t>(t, base, cap);
 }
 
 // The current card's host-to-device rate the plans use: the startup probe's best burst, or under --reproducible the
 // link the driver reports (generation and width, never timed) times what a copy reaches of it, so every start plans the
 // same.  `how` (when given) says which, for the log; 0 when neither can say.
-double link_gbps(bool reproducible, std::string* how) {
+double link_gbps(bool reproducible, std::string* how, const std::function<void()>& quiet) {
     if (!reproducible) {
-        if (how == nullptr) return basalt::core::probe_h2d_gbps();
+        if (how == nullptr) return basalt::core::probe_h2d_gbps(nullptr, quiet);
         std::string bursts;
-        const double gbps = basalt::core::probe_h2d_gbps(&bursts);
+        const double gbps = basalt::core::probe_h2d_gbps(&bursts, quiet);
         *how = "best of " + bursts;
         return gbps;
     }
@@ -136,5 +133,14 @@ double link_gbps(bool reproducible, std::string* how) {
     return basalt::core::device_rates(dev).link_bytes * kCopyShare / 1e9;
 }
 
+bool peer_moe_tail_ok() {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    for (size_t l = 0; l < lay.fmt.size(); ++l) {
+        const auto& f = lay.fmt[l];
+        if (!basalt::kernels::dec_moe_layer_ok(f, true)) return false;
+        if (f.gu_act == basalt::kernels::cpu::kNativeActF32 && lay.has_per_expert((int) l)) return false;   // mixed-rate layers stay host-planned
+    }
+    return true;
+}
 
 }  // namespace

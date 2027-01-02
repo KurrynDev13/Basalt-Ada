@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/program/options.hpp"
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
@@ -46,11 +47,16 @@ public:
         f.param_mid_value = "\">";
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
+        f.text_never = {"</atemp", "</atemi", "</atemf"};   // </atemparameter> and the like: the closing tag without its colon
         f.trigger = "<atem:function_calls>";
+        f.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
         // several calls are messages of one reply: <|eom|>, then the next to the tool (the last ends on <|eot|>)
         f.call_head = " to=";
         f.call_join = "<|eom|><|start|>assistant to=";
         f.call_join_end = "<|message|>";
+        f.call_start = "<atem";   // a tag that breaks off here (<atem<|message|>, <ateminvoke) never reaches the trigger
+        f.call_note = " constrain=";
+        f.think_to = "self";
         return f;
     }
     // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.
@@ -68,14 +74,30 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"zha", true}}; }
-    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
+    bool kv_resident_host() const override { return true; }
+    bool kv_resident_auto() const override { return true; }
+    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode);
+    // an explicit lookup flag (--ngram-draft N, or --suffix-draft N above 0) drops the drafter and runs lookup-only
+    // windows when the pack carries one, and --spec N opens the window on a pack without a drafter when either is on
+    static bool lookup_only(const program::CommonOptions& o) {
+        return o.ngram_draft > 0 || (o.suffix_draft_given && o.suffix_draft > 0);
+    }
+    bool loads_drafter(const program::CommonOptions& o) const override { return !lookup_only(o); }
     int planned_spec(const program::CommonOptions& o) const override {
-        if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
+        if (o.spec_given)
+            return o.spec >= 2 && (draft_block(o.model) || o.suffix_draft > 0 || o.ngram_draft > 0) ? o.spec : 0;
         if (o.kv == "zha") return 0;
         return draft_block(o.model, true);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
+        if (!o.ablate_file.empty()) {
+            uint64_t bytes = 0;
+            if (!platform::file_size(o.ablate_file, bytes) || bytes == 0) {
+                basalt::log::error("basalt museglimmer", "--ablate %s: cannot read the ablation file", o.ablate_file.c_str());
+                return 2;
+            }
+        }
         if (o.kv == "zha") {
             if ((o.spec_given && o.spec != 0) || o.max_running > 1) {
                 basalt::log::error("basalt museglimmer", "--kv zha requires --spec 0 and --max-running 1");
@@ -83,8 +105,25 @@ public:
             }
             o.lossy.push_back({"--kv=zha", "--kv zha approximates distant attention using chunk summaries"});
             o.suffix_draft = 0;
+            o.ngram_draft = 0;
             o.spec = 0;
             return std::nullopt;
+        }
+        // direct generation has no lookup producer: the lookup flags run only with --serve (or a dry-run plan)
+        if (!o.serve && !o.gpu_plan && lookup_only(o)) {
+            basalt::log::error("basalt museglimmer", "--ngram-draft and an explicit --suffix-draft need --serve: "
+                                                      "direct generation has no lookup producer");
+            return 2;
+        }
+        // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
+        if (o.prompt_cache_every % kCheckpointGrid != 0) {
+            basalt::log::error("basalt museglimmer", "--prompt-cache-every must be a multiple of %d tokens", kCheckpointGrid);
+            return 2;
+        }
+        if (o.kv_resident > 0) {
+            basalt::log::error("basalt museglimmer", "--kv-resident %lld: museglimmer supports 0, host, or auto",
+                               (long long) o.kv_resident);
+            return 2;
         }
         const int block = draft_block(o.model, !o.spec_given);
         if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {
@@ -92,8 +131,11 @@ public:
             return 2;
         }
         if (!o.spec_given) o.spec = block;
-        if (o.spec >= 2 && block == 0) {
-            basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
+        // a pack with no drafter verifies lookup rows when --suffix-draft or --ngram-draft is on; without either the
+        // window turns off
+        if (o.spec >= 2 && block == 0 && o.suffix_draft <= 0 && o.ngram_draft <= 0) {
+            basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter and --suffix-draft and --ngram-draft are 0",
+                              o.spec);
             o.spec = 0;
         }
         return std::nullopt;
@@ -112,9 +154,8 @@ private:
         core::ModelFile file;
         std::string err;
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
-        // The compressed packs target small cards. Keep the optional drafter out of the default memory plan.
         const auto* native = kv ? kv->get("museglimmer.native_gguf") : nullptr;
-        if (automatic && kv && ((native && native->b) || file.meta().get("stq"))) return 0;
+        if (automatic && native && native->b) return 0;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
         return n ? std::min(kRows, (int) n->num()) : 0;
     }
