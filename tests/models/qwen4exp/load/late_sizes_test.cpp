@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <map>
 #include <string>
+#include <vector>
 
 using namespace basalt;
 using namespace basalt::models::qwen4exp;
@@ -137,6 +138,89 @@ int main() {
     core::ModelGeometry g;
     check(geometry_from_meta(a3b(), g).empty(), "the A3B geometry");
     select_shape(g);
+
+    // ---- LastKV consumer ring planner (CPU): consumer QSA layers keep sink + ring pages, donor/non-consumers full.
+    // The ring applies to solo and batch-slot states (serve/generate), non-elastic and elastic (the pool arrays live in
+    // a kept-page arena; pooled indexer keys + rope stay in the session/group logical-page ranges).
+    {
+        const bool oi = core::qsa_kv_int8(), oq = core::qsa_kv_fp4(), oh = core::qsa_kv_hybrid(), o8 = core::qsa_kv_k8v5();
+        const int64_t orr = core::qsa_kv_resident(), oel = core::qsa_kv_elastic();
+        core::qsa_set_kv_int8(false);
+        core::qsa_set_kv_fp4(false);
+        core::qsa_set_kv_hybrid(false);
+        core::qsa_set_kv_k8v5(false);
+        core::qsa_set_kv_resident(0);
+        core::qsa_set_kv_elastic(0);
+        core::qsa_clear_lastkv_ring();
+        const std::vector<int> consumers = {3, 7, 11, 15, 19, 23, 31, 35, 39};
+        const int64_t C = 2048, sink = 1024, ctx = 32768, ps = 4;
+        const int64_t n_pages = ctx / ps;                          // 8192 logical pages
+        const int64_t sink_pages = (sink + ps - 1) / ps;           // 256
+        const int64_t chunk = 8192;
+        const int64_t ring_pages = (C + chunk + ps - 2) / ps + 1;  // 2561
+        const int64_t kept = sink_pages + ring_pages;              // 2817
+        const uint64_t full_sess = core::session_bytes(g, ctx, g.n_expert_used, 0, g.n_layers, false);
+        const uint64_t full_slot = core::slot_state_bytes(g, ctx, 0, g.n_layers, false);
+        const uint64_t full_state = core::qsa_state_bytes(g, ctx, false, 0, false, 27);
+        core::qsa_set_lastkv_ring(consumers, 27, C, sink, chunk);
+        check(core::qsa_state_ring_active(g, ctx, 3) && core::qsa_state_ring_active(g, ctx, 39) &&
+                  !core::qsa_state_ring_active(g, ctx, 27) && !core::qsa_state_ring_active(g, ctx, 4),
+              "LastKV ring applies to consumers only (donor 27 and GDN layers fall back to full)");
+        // non-elastic consumer state: the full logical pools become the kept physical pages carved in the session
+        // arena plus a logical->physical page_table; donor unchanged
+        const uint64_t ring_state = core::qsa_state_bytes(g, ctx, false, 0, false, 3);
+        const uint64_t pool_full = (uint64_t) n_pages * 8192 + 64;   // fp16 K+V page bytes + pool alignment
+        const uint64_t pool_ring = (uint64_t) kept * 8192 + 64;      // kept physical pages + pool alignment
+        const uint64_t page_table = (uint64_t) n_pages * 4;
+        check(ring_state + pool_full == full_state + page_table + pool_ring,
+              "ring consumer state = donor state - full fp16 pools + kept-page pools + n_pages-entry page_table");
+        check(core::qsa_state_bytes(g, ctx, false, 0, false, 4) == full_state,
+              "a non-consumer QSA layer keeps the full state size");
+        check(core::session_bytes(g, ctx, g.n_expert_used, 0, g.n_layers, false) < full_sess &&
+                  core::slot_state_bytes(g, ctx, 0, g.n_layers, false) < full_slot,
+              "ring shrinks both a solo session and a batch slot state (non-elastic)");
+        // kept pages: ring becomes inactive when the context cannot save a page (kept >= logical)
+        check(!core::qsa_state_ring_active(g, kept * ps - ps, 3) && core::qsa_state_ring_active(g, kept * ps + ps, 3),
+              "ring falls back to full pools when kept pages cover the context");
+        // explicit larger prompt chunk enlarges the ring by the chunk's pages and falls back on a small context
+        core::qsa_set_lastkv_ring(consumers, 27, C, sink, 16384);
+        check(core::qsa_state_ring_active(g, ctx, 3) && !core::qsa_state_ring_active(g, 16384, 3),
+              "the ring covers C + the largest prompt chunk and falls back when that exceeds the context");
+        // elastic KV (serve): consumer ring stays active; the ring arena holds the kept pages, the state carries only
+        // its page_table (pooled keys and rope stay in the logical-page QsaKvGroup)
+        core::qsa_set_lastkv_ring(consumers, 27, C, sink, chunk);
+        core::qsa_set_kv_elastic(4096);
+        check(core::qsa_state_ring_active(g, ctx, 3) && !core::qsa_state_ring_active(g, ctx, 27),
+              "elastic KV keeps the consumer ring active");
+        const uint64_t el_donor = core::qsa_state_bytes(g, ctx, false, 0, true, 27);
+        const uint64_t el_ring = core::qsa_state_bytes(g, ctx, false, 0, true, 3);
+        check(el_ring == el_donor + page_table,
+              "elastic ring consumer state adds only its page_table (K/V kept pages live in the ring arena)");
+        // The elastic ring's kept-page arena is priced apart from the state carve, at whole map granules per array.
+        const uint64_t gran = 2ull << 20;
+        const auto round_gran = [&](uint64_t b) { return (b + gran - 1) / gran * gran; };
+        const uint64_t array_page = (uint64_t) 2 * ps * 256 * 2;   // one K or V fp16 array's page bytes
+        check(core::qsa_ring_pool_bytes(g, ctx, 3, gran, ctx) == 2 * round_gran((uint64_t) kept * array_page) &&
+                  core::qsa_ring_pool_bytes(g, ctx, 3, gran, 4096) ==
+                      2 * round_gran((uint64_t) ((4096 + ps - 1) / ps) * array_page) &&
+                  core::qsa_ring_pool_bytes(g, ctx, 27, gran, ctx) == 0 &&
+                  core::qsa_ring_pool_bytes(g, ctx, 4, gran, ctx) == 0,
+              "ring arena bytes cover the kept pages, gran-rounded per array, on consumers only");
+        // The elastic floor prices non-ring states as group K/V tenants, pooled rows for all states, and the ring
+        // consumers' kept-page arenas separately (ring inner key/value and page-table state sizes are already fixed).
+        const uint64_t exp_floor =
+            core::qsa_kv_floor_bytes(g, ctx, 10, true, gran, 4096, false, 0, 9) +
+            9 * core::qsa_ring_pool_bytes(g, ctx, 3, gran, 4096);
+        check(core::session_kv_floor_bytes(g, ctx, 0, g.n_layers, true, gran, 4096) == exp_floor,
+              "elastic LastKV floor = non-ring group K/V + pooled/rope + the consumers' ring arenas");
+        core::qsa_set_kv_elastic(oel);
+        core::qsa_clear_lastkv_ring();
+        core::qsa_set_kv_int8(oi);
+        core::qsa_set_kv_fp4(oq);
+        core::qsa_set_kv_hybrid(oh);
+        core::qsa_set_kv_k8v5(o8);
+        core::qsa_set_kv_resident(orr);
+    }
     bool same = true;
     for (const auto& [lo, hi] : std::initializer_list<std::pair<int64_t, int64_t>>{{0, 40}, {0, 22}, {22, 40}, {5, 31}}) {
         core::SessionState s;

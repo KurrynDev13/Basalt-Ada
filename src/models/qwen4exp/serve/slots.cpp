@@ -3,6 +3,7 @@
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/decode/lastkv.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "pool_floor_room.hpp"
@@ -32,11 +33,55 @@ basalt::core::SessionState& Engine::tp_slot_state(int b) {
     return *tp.bslot_ss[(size_t) b];
 }
 
+namespace {
+bool state_ringed(const basalt::core::SessionState& s) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (s.qsa_states[s.qsa_ord0 + j].kv_sink_ring) return true;
+    return false;
+}
+}  // namespace
+
+bool Engine::slot_ringed(int b) const {
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        const basalt::core::SessionState& u = bslot_ss.empty() ? (k == 0 ? ss : stages[k - 1]->ss) : *bslot_ss[k][(size_t) b];
+        if (state_ringed(u)) return true;
+    }
+    if (tp.active) {
+        const basalt::core::SessionState& u = tp.bslot_ss.empty() ? tp.ss : *tp.bslot_ss[(size_t) b];
+        if (state_ringed(u)) return true;
+    }
+    return false;
+}
+
+void Engine::bind_lastkv_state(basalt::core::SessionState& s) const {
+    // The weights are bound on the main session at startup; a PromptStage's carved session has to be bound again.
+    s.qsa_bufs.lastkv = ss.qsa_bufs.lastkv;
+    s.qsa_bufs.lastkv_donor = nullptr;
+    if (s.qsa_bufs.lastkv == nullptr || s.qsa_states == nullptr) return;
+    const basalt::core::LastkvConfig& cfg = s.qsa_bufs.lastkv->config();
+    if (!basalt::core::is_qsa_layer(g, cfg.donor_layer)) return;
+    const int64_t ord = cfg.donor_qsa_ordinal(g.qsa_interval);
+    if (ord >= s.qsa_ord0 && ord < s.qsa_ord0 + s.qsa_alloc)
+        s.qsa_bufs.lastkv_donor = &s.qsa_states[ord];
+}
+
+void Engine::bind_view_lastkv(basalt::core::SessionState& v, const basalt::core::SessionState& t) const {
+    v.qsa_bufs.lastkv = t.qsa_bufs.lastkv;
+    v.qsa_bufs.lastkv_donor = nullptr;
+    if (t.qsa_bufs.lastkv == nullptr || v.qsa_states == nullptr) return;
+    const basalt::core::LastkvConfig& cfg = t.qsa_bufs.lastkv->config();
+    if (!basalt::core::is_qsa_layer(g, cfg.donor_layer)) return;
+    const int64_t ord = cfg.donor_qsa_ordinal(g.qsa_interval);
+    if (ord >= t.qsa_ord0 && ord < t.qsa_ord0 + t.qsa_alloc)
+        v.qsa_bufs.lastkv_donor = &v.qsa_states[ord];
+}
+
 void Engine::make_tp_view(basalt::core::SessionState& v, int b) {
     const basalt::core::SessionState& t = tp_slot_state(b);
     v = tp.ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    bind_view_lastkv(v, t);
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
     v.ple_prev[0] = t.ple_prev[0];
@@ -71,6 +116,7 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    bind_view_lastkv(v, t);
     if (stage > 0) return;   // the PLE block runs on the stage that holds layer 1
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
@@ -591,6 +637,12 @@ bool Engine::cards_idle(const char* what, std::string& e) {
 
 // the head holds the PLE hash's last two tokens; the regions: the main card's part, then each later stage's on its card
 bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
+    // A LastKV consumer ring's KV tail is not part of the running state and cannot be rewound: without the tail in a
+    // checkpoint, resuming from it reads overwritten ring pages.  Ring sessions therefore take no prompt checkpoints.
+    if (save && slot_ringed(b)) {
+        e = "LastKV consumer ring: prompt checkpoints are off (its KV tail cannot be rewound)";
+        return false;
+    }
     solo_leave(e);
     if (!slot_kv_usable_all(b, e)) return false;
     if (!save && kv_floor > 0) {
@@ -647,6 +699,8 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
 }
 
 Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
+    if (slot_ringed(b))
+        return {Status::NotImplemented, "LastKV consumer ring: a checkpoint cannot restore this session's KV; reading the prompt from the start"};
     std::string e;
     solo_leave(e);
     if (const Result pr = privatize_slot(b, pos, true); !pr.ok()) return pr;
@@ -703,6 +757,10 @@ bool Engine::gdn_current(int b, const char* why, bool writes, std::string& e) {
 
 // a restore writes the slot's state: every stream idle first, then the fold holds the slot until slot_running_restored
 bool Engine::slot_restore_begin(int b, std::string& e) {
+    if (slot_ringed(b)) {
+        e = "LastKV consumer ring: a checkpoint cannot restore this session's KV; reading the prompt from the start";
+        return false;
+    }
     if (!ver.fold_on()) return true;
     solo_leave(e);
     return commit_settle(e) && ver.wait_commit(e) && cards_idle("running state", e) && ver.fold_restore_begin(b, e);

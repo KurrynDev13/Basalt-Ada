@@ -47,9 +47,14 @@ void Session::kv_room_take() { e_.room_take(); }
 int64_t Session::kv_ceiling() { return e_.kv_ceiling(); }
 std::string Session::take_vram_line() { return std::exchange(e_.vram_line_, std::string()); }
 
-size_t Session::running_bytes() const { return e_.running_bytes(b_); }
+size_t Session::running_bytes() const {
+    // A LastKV consumer ring has no checkpointable running state: reserve_checkpoints() and checkpoint_at() skip it.
+    return e_.slot_ringed(b_) ? 0 : e_.running_bytes(b_);
+}
 
 Result Session::running_state(int64_t pos, bool save, basalt::core::RunningState& s) {
+    if (save && e_.slot_ringed(b_))
+        return {Status::NotImplemented, "LastKV consumer ring: prompt checkpoints are off (its KV tail cannot be rewound)"};
     if (!save) clear_drawn();
     std::string err;
     if (!e_.slot_running_state(b_, pos, save, s, err)) return {Status::Error, err};
@@ -57,6 +62,8 @@ Result Session::running_state(int64_t pos, bool save, basalt::core::RunningState
 }
 
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
+    if (e_.slot_ringed(b_))
+        return {Status::NotImplemented, "LastKV consumer ring: a checkpoint cannot restore this session's KV; reading the prompt from the start"};
     clear_drawn();
     if (const Result rr = e_.slot_running_restored(b_, pos, head); !rr.ok()) return rr;
     bind_gen();
@@ -64,14 +71,17 @@ Result Session::running_restored(int64_t pos, const uint8_t* head) {
 }
 
 Result Session::running_restore_begin(int64_t) {
+    if (e_.slot_ringed(b_))
+        return {Status::NotImplemented, "LastKV consumer ring: a checkpoint cannot restore this session's KV; reading the prompt from the start"};
     std::string err;
     if (!e_.slot_restore_begin(b_, err)) return {Status::Error, err};
     return {};
 }
 
-size_t Session::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
+size_t Session::cells_bytes(int64_t positions) const { return e_.slot_ringed(b_) ? 0 : e_.slot_cells_bytes(b_, positions); }
 
 size_t Session::cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const {
+    if (e_.slot_ringed(b_)) return 0;
     size_t bytes = cells_bytes(positions);
     if (!reuse) return bytes;
     size_t i = 0;
@@ -114,10 +124,11 @@ Result Session::save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_
 
 size_t Session::park_cells_bytes(int64_t positions, size_t& full_segments) const {
     full_segments = 0;
-    return e_.slot_cells_bytes(b_, positions, &full_segments);
+    return e_.slot_ringed(b_) ? 0 : e_.slot_cells_bytes(b_, positions, &full_segments);
 }
 
 std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
+    if (e_.slot_ringed(b_)) return {};
     std::vector<size_t> sizes;
     (void) e_.slot_cells_bytes(b_, positions, nullptr, &sizes);
     return sizes;
@@ -125,6 +136,8 @@ std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
 
 Result Session::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                   basalt::core::ConversationSegmentPool* pool) {
+    if (e_.slot_ringed(b_))
+        return {Status::NotImplemented, "LastKV consumer ring: the slot's KV cells cannot be saved (its tail is a ring)"};
     std::string err;
     if (!e_.slot_save_cells(b_, kv, positions, err, pool)) return {Status::Error, err};
     return {};
@@ -132,17 +145,23 @@ Result Session::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, i
 
 Result Session::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                      basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    if (e_.slot_ringed(b_))
+        return {Status::NotImplemented, "LastKV consumer ring: the slot's KV cells cannot be saved (its tail is a ring)"};
     std::string err;
     if (!e_.slot_save_cells(b_, kv, positions, err, nullptr, &reuse, reused_bytes)) return {Status::Error, err};
     return {};
 }
 
 Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    if (e_.slot_ringed(b_))
+        return {Status::NotImplemented, "LastKV consumer ring: the slot's KV cells cannot be restored from a checkpoint"};
     clear_drawn();
     return e_.slot_restore_cells(b_, kv, positions);
 }
 
-bool Session::copies_cells() const { return e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec); }
+bool Session::copies_cells() const {
+    return !e_.slot_ringed(b_) && e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec);
+}
 
 bool Session::can_copy_cells_from(const basalt::model::ModelSession& from, int64_t positions) const {
     const auto* f = dynamic_cast<const Session*>(&from);
@@ -151,9 +170,11 @@ bool Session::can_copy_cells_from(const basalt::model::ModelSession& from, int64
 }
 
 Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t positions) {
-    clear_drawn();
     const Session* f = dynamic_cast<const Session*>(&from);
     if (f == nullptr || &f->e_ != &e_) return {Status::Error, "cells copy only from another slot of this engine"};
+    if (e_.slot_ringed(b_) || e_.slot_ringed(f->b_))
+        return {Status::NotImplemented, "LastKV consumer ring: KV cells cannot be copied or prefix-shared between slots"};
+    clear_drawn();
     return e_.slot_copy_cells(f->b_, b_, positions);
 }
 
@@ -196,6 +217,8 @@ bool Session::streams_cells() const { return e_.n_stages <= 1 && !e_.tp.active; 
 
 Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) {
     std::string err;
+    if (e_.slot_ringed(b_))
+        return {Status::NotImplemented, "LastKV consumer ring: the slot's KV cells cannot be streamed to disk"};
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
     if (!e_.slot_cells_source(b_, kv, positions, err)) return {Status::Error, err};
     return {};
@@ -203,6 +226,8 @@ Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv
 
 Result Session::restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
                                       basalt::core::ConversationKvRead& kv, int64_t positions) {
+    if (e_.slot_ringed(b_))
+        return {Status::NotImplemented, "LastKV consumer ring: the slot's KV cells cannot be restored from disk"};
     clear_drawn();
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
     return e_.slot_restore_cells_read(b_, shapes, kv, positions);

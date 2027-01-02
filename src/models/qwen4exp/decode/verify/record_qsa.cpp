@@ -18,11 +18,20 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_lastkv.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
+
+namespace {
+/// The LastKV decode path's pool gate (qsa_layer): fp16 resident own and donor pools only.
+bool lastkv_state_ok(const QsaState& st) {
+    return st.kv_mode == 0 && !st.kv_int8 && !st.kv_q4 && !st.kv_fp4 && !st.kv_hybrid && !st.kv_k8v5 && !st.kv_rot &&
+           st.k_pool != nullptr && st.v_pool != nullptr && st.page_table != nullptr;
+}
+}  // namespace
 
 bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) {
     using namespace basalt::kernels;
@@ -312,6 +321,43 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool gated_merge = false;   // the fused chunks and their merge both run, and the merge applies the gate
     bool chunk_attn = false;    // the fused chunks run (the gate, if any, is the caller's)
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
+    // LastKV consumer layer: the multi-row two-zone attention in place of the plain QSA merge, under the decode
+    // path's gate (adapter weights for this layer, bound donor state(s), fp16 resident pools).
+    const LastkvWeights* lkv_all = ss.qsa_bufs.lastkv;
+    const LastkvLayerWeights* lkw = lkv_all != nullptr && lkv_all->on() ? lkv_all->layer(l) : nullptr;
+    bool lkv_active = false;
+    if (lkw != nullptr && lastkv_supported(s)) {
+        if (v_.batch_rec_) {
+            lkv_active = v_.d_donor_slots_ != nullptr && !v_.slots_.empty();
+            for (size_t si = 0; lkv_active && si < v_.slots_.size(); ++si) {
+                const SessionState* sl = v_.slots_[si];
+                if (sl == nullptr || sl->qsa_states == nullptr || sl->qsa_bufs.lastkv_donor == nullptr) {
+                    lkv_active = false;
+                    break;
+                }
+                lkv_active = lastkv_state_ok(sl->qsa_states[qi]) && lastkv_state_ok(*sl->qsa_bufs.lastkv_donor);
+            }
+        } else if (const QsaState* donor = ss.qsa_bufs.lastkv_donor) {
+            lkv_active = lastkv_state_ok(st) && lastkv_state_ok(*donor);
+        }
+    }
+    if (!lkv_active) {
+        bool ringed = false;
+        if (v_.batch_rec_) {
+            for (size_t si = 0; !ringed && si < v_.slots_.size(); ++si) {
+                const SessionState* sl = v_.slots_[si];
+                if (sl != nullptr && sl->qsa_states != nullptr && sl->qsa_states[qi].kv_sink_ring) ringed = true;
+            }
+        } else {
+            ringed = st.kv_sink_ring;
+        }
+        if (ringed) {
+            err = "verify: layer " + std::to_string(l) +
+                  " has a LastKV consumer ring pool but the LastKV attention path is not available";
+            basalt::log::error("basalt", "%s", err.c_str());
+            return false;
+        }
+    }
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         if (!qsaf_wide) {   // else on the selection's branch
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
@@ -324,7 +370,20 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         }
         stamp(cur_step, 12);
-        if (st.kv_k8v5) {
+        if (lkv_active) {   // LastKV two-zone attention, pre-gate (the merge's gate is applied below)
+            gated_merge = false;
+            attn_q8 = false;
+            const LastkvConfig& cfg = lkv_all->config();
+            const bool donor_after = l < cfg.donor_layer;
+            if (!lastkv_project_q_window(v_.qcur_, *lkw, v_.q_hi0_, v_.q_hi1_, n, cs) ||
+                !lastkv_attn_window_seg(v_.qcur_, v_.q_hi0_, v_.q_hi1_, seg_tab, v_.d_donor_slots_, v_.sel_,
+                                        v_.step_, v_.cap_, n, cfg.chunk_size, cfg.sink_tokens, donor_after, s,
+                                        v_.out_own_, v_.out_h0_, v_.out_h1_, cs) ||
+                !lastkv_combine_window(v_.out_own_, v_.out_h0_, v_.out_h1_, v_.qcur_, *lkw, v_.attn_, n, cs)) {
+                err = "verify: LastKV batch attention failed at layer " + std::to_string(l);
+                return false;
+            }
+        } else if (st.kv_k8v5) {
             qsa_decode_attn_seg_k8v5(v_.qcur_, seg_tab, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs);
         } else {
             // A rotated cache's merge output is H·o: the merge un-turns each head and gates it, so it can gate and
@@ -356,11 +415,28 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const QsaAttnPools pools = qsa_attn_pools(st);
     // staged chunks and the gate in the merge, the same bits. An NVFP4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
-    gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
-    chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
-    attn_q8 = gated_merge;
+    if (lkv_active) {   // LastKV two-zone attention, pre-gate (the gate is applied below as on the plain fallback)
+        gated_merge = false;
+        chunk_attn = false;
+        attn_q8 = false;
+    } else {
+        gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
+        chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
+        attn_q8 = gated_merge;
+    }
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
-    if (chunk_attn)
+    if (lkv_active) {
+        const LastkvConfig& cfg = lkv_all->config();
+        const bool donor_after = l < cfg.donor_layer;
+        if (!lastkv_project_q_window(v_.qcur_, *lkw, v_.q_hi0_, v_.q_hi1_, n, cs) ||
+            !lastkv_attn_window(v_.qcur_, v_.q_hi0_, v_.q_hi1_, pools, qsa_attn_pools(*ss.qsa_bufs.lastkv_donor),
+                                v_.sel_, v_.step_, v_.cap_, n, cfg.chunk_size, cfg.sink_tokens, donor_after, s,
+                                v_.out_own_, v_.out_h0_, v_.out_h1_, cs) ||
+            !lastkv_combine_window(v_.out_own_, v_.out_h0_, v_.out_h1_, v_.qcur_, *lkw, v_.attn_, n, cs)) {
+            err = "verify: LastKV attention failed at layer " + std::to_string(l);
+            return false;
+        }
+    } else if (chunk_attn)
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
                      v_.attn_scratch_, v_.attn_, n, cs,
                      gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,

@@ -9,6 +9,9 @@
 #include "helpers.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
+#include "basalt/models/qwen4exp/decode/lastkv.hpp"
+
+#include <memory>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -93,6 +96,8 @@ struct Context {
     const bool* df_on = nullptr;
     uint64_t window_arena_planned = 0;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     uint64_t pin_map_bytes = 0;          ///< per-card device page tables for portable pinned host memory
+    std::unique_ptr<basalt::core::LastkvWeights> lastkv_owned;   ///< owns `lastkv` for the whole engine run
+    const basalt::core::LastkvWeights* lastkv = nullptr;   ///< the LastKV adapter weights, null when the pack has none
     basalt::core::DmtpDrafter* dmtp = nullptr;
     const basalt::core::DmtpConfig* dmtp_config = nullptr;
     std::function<bool(std::string&)> prepare_dmtp;
