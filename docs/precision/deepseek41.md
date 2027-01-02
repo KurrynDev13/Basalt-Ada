@@ -119,32 +119,8 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. Each laye
 
 ### Prompt replay
 
-`--prompt-replay` (off by default, **changes output**) shortens the prompt skip: layers 20 to 39 run only a read's last 128
-positions (their window), and 8 more that the window rings can step back, with their windows clipped there. Every earlier row
-stops at layer 20's compressor. DeepSeek's technical report replays 128 positions in its own prefill and simulates that in
-post-training.
-
-- State is saved only from one position before a replayed read's end on, so that a restored state's window rings can still
-  step back. Within a session, a rewind in place goes back at most 8 positions from the furthest one written,
-  and not past the replay's start; anything further restores a saved state.
-- A slot can copy another slot's checkpoint directly only where that slot could save one, so after a replayed read an earlier
-  checkpoint comes from the conversation cache in RAM (`--conversation-cache-mib`), or the prefix is read again.
-- Conversations saved on disk with the flag are not resumed by a server without it, nor the other way round.
-- The drafter's features of a replayed read come from the same rows at every layer it taps; its window holds only replayed rows.
-- Cost, measured on v0.11.0, one card at 450 W, engine defaults, against the same build without the flag. The tokens
-  generated after a read, 24 prompts of 1K to 6K tokens (3,798 rows): KL 0.0045 ± 0.0003 and the same top-1 on 97.7 to 97.8% of rows, where two runs without the
-  flag give 0.0037 ± 0.0002 and 98.3%. 30 of 30 planted facts recalled. At 12K, 24K and 48K tokens (24
-  prompts, 3,739 rows, a fixed answer scored): KL 0.0044 ± 0.0002 and 97.4%; two runs without the flag, 0.0040 ± 0.0002 and
-  97.2%.
-- Against BF16, the quality gate on 1214 UD-IQ1_M: 100 chunks, one card, placement fixed (`--diag-tier-frozen --diag-tier-ram
-  304`). It reads each chunk's first 256 tokens as a prompt, of which layers 20 to 39 then run the last 136, and scores the
-  rest through decode. KL 0.3545 without the flag and 0.3568 with it (paired difference +0.0023 ± 0.0007), top-1 81.25% and
-  81.19% (-0.07 ± 0.06 points), PPL 3.1808 and 3.1977 (ratio up 0.0062 ± 0.0013). The base is the 1017 BF16 one, so only
-  the differences measure the flag.
-- The chat-conversation quality suite has not been run with the flag.
-- Speed on v0.11.0, `basalt-bench -p 1024,4096,16384`: prompt reads went from 321 to 415 t/s (+29%), 912 to 1,261 t/s (+38%)
-  and 2,352 to 2,814 t/s (+20%); decode did not change. There the exact read ran layers 21 to 39 from one start; now each
-  starts 127 rows after the one before, so less is left to gain.
+`--prompt-replay` (off by default, **changes output**) runs layers 20 to 39 on a read's last 136 positions only:
+[how it works, its cost and its speed](deepseek41-prompt-replay.md).
 
 ## Verify windows
 
