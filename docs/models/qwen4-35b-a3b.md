@@ -308,8 +308,9 @@ softmax; chunk size 2048. Layer 27 keeps plain full attention, and the adapters 
 python tools/convert/lastkv_attach.py --into PACK.basalt --lastkv DIR
 ```
 
-`DIR` is a prepared directory (`meta.json` plus `layer_<il>.safetensors`, F32 tensors per consumer layer; see
-`D:/xsw-labs/lastkv/prep_lastkv_weights.py`). The section stores each tensor raw F32 at 256-byte boundaries and records
+`DIR` is a prepared directory (`meta.json` plus `layer_<il>.safetensors`, F32 tensors per consumer layer);
+`python tools/convert/lastkv_prep.py --alphas lastkv_alphas.safetensors --config config.json --out DIR` builds it
+from the released `LastKV-Qwen4-Preview` adapter file and model config. The section stores each tensor raw F32 at 256-byte boundaries and records
 `meta.lastkv` (donor, consumers, chunk_size, sink_tokens, prev_chunk_mode, dimensions, tensor offsets). Only packs whose
 full-attention layers equal the consumer layers plus the donor layer are accepted; `--undo-dir` rolls back. No other
 section moves. A pack without the section, or an engine from before it, runs plain full attention.

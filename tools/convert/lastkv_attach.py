@@ -1,6 +1,6 @@
 """--lastkv DIR --into PACK.basalt: attach LastKV adapter weights (prepared dir) as the `lastkv` section.
 
-DIR is the output of D:/xsw-labs/lastkv/prep_lastkv_weights.py: meta.json plus layer_<il>.safetensors (F32 tensors for
+DIR is the output of tools/convert/lastkv_prep.py: meta.json plus layer_<il>.safetensors (F32 tensors for
 each consumer QSA layer).  The section stores every tensor raw F32 little-endian at 256-byte boundaries; meta.lastkv
 records the LastKV settings (donor_layer, chunk_size, sink_tokens, prev_chunk_mode, rotary_dim, dyn_rank, ...) and each
 layer's tensor offsets.  Only qwen4exp packs whose QSA layers (layer % full_attention_interval == interval - 1) equal
