@@ -141,6 +141,11 @@ void PromptPath::experts_pass(int l, int rows, cudaStream_t st) {
     const Chunk& c = chunks_[0];
     mx::quantize_tokens(c.lat, rows, g.n_latent, g.n_latent, pass_xq_, st);
     bk::moe_sort(c.ids, rows, g.n_used, NE, pass_eb_.sort_scr, pass_eb_.bounds, pass_eb_.tok, pass_eb_.dst, nullptr, st);
+    // The read below waits for the layer's dense work. The other bank is free by now: its copies run beside that work.
+    if (const int next = first_unit_[(size_t) l] + 1; staging_ && banks_ > 1 && next < (int) stage_units_.size() && issued_ == next) {
+        std::string err;
+        if (!issue(next, rows, st, err)) throw std::runtime_error(err);
+    }
     bounds_h_.resize((size_t) NE + 1);
     if (cudaMemcpyAsync(bounds_h_.data(), pass_eb_.bounds, bounds_h_.size() * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess)
@@ -168,7 +173,7 @@ void PromptPath::release_unit(int u, int rows, cudaStream_t st) {
     cudaEventRecord(done_[u % banks_], st);
     // Let the first sort and products launch before another transfer can block their first use.
     std::string err;
-    if (!last && !selective_ && !issue(u + 1, rows, st, err)) throw std::runtime_error(err);
+    if (!last && !selective_ && issued_ == u + 1 && !issue(u + 1, rows, st, err)) throw std::runtime_error(err);
 }
 
 }  // namespace basalt::models::mistral5

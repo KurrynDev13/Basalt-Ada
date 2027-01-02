@@ -302,6 +302,7 @@ private:
     };
     std::vector<Unit> stage_units_;       // in layer order; a whole layer each unless sliced_
     std::vector<int> first_unit_;   // [n_moe + 1]
+    int issued_ = 0;                      // units of this pass whose copies are queued
     cudaStream_t kv_copy_ = nullptr;
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;

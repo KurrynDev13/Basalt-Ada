@@ -911,6 +911,7 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 bool PromptPath::issue(int u, int rows, cudaStream_t st, std::string& err) {
     const Unit& unit = stage_units_[(size_t) u];
     const int l = unit.l, b = u % banks_;
+    issued_ = u + 1;
     const std::span<Staged> staged = std::span(ram_[(size_t) l]).subspan((size_t) unit.k0, (size_t) (unit.k1 - unit.k0));
     if (u == 0 && !peer_ping_.empty()) {
         const auto now = std::chrono::steady_clock::now();
