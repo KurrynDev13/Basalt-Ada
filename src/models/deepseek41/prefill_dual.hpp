@@ -6,7 +6,8 @@ bool PrefillImpl::try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes)
     if (nc_ != 1 || !cd_[0].ffn || !dump_dir_.empty() || skip_layer() <= 0) return false;
     const prefillp::Dims d = m_.prompt_dims();
     const uint64_t need = prefillp::dual_extra_bytes(d, cap_);
-    if (need == 0 || (int64_t) cap_ * g_.n_used < prefillp::kAheadPairs || !cd_[0].ffn->can_dual_ahead(cap_)) return false;
+    if (need == 0 || (int64_t) cap_ * g_.n_used < prefillp::kAheadPairs || !cd_[0].ffn->can_dual_ahead(cap_, skip_layer()))
+        return false;
     // enable_dual() calls ahead_buffers(), allocating the read-ahead pool; reserve room for it plus the caller's margin.
     const uint64_t want_free = prefillp::dual_enable_free_bytes(d, cap_, after_bytes, min_free_bytes);
     const uint64_t reserve = want_free - need;
@@ -69,6 +70,20 @@ bool PrefillImpl::try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes)
     return true;
 }
 
+// Layers a pair's second chunk of T1 tokens at pos1 runs, and those of them whose experts run.
+PrefillImpl::PairLayers PrefillImpl::pair_layers(int64_t pos1, int T1) const {
+    const int yl = skip_layer();
+    const int cut1 = yl > 0 && cut_ > pos1 ? (int) std::min<int64_t>(cut_ - pos1, T1) : 0;
+    const auto first_out = [&](int il) {
+        return il < yl ? 0 : prefillp::first_out(stop_, g_.n_layers, il, kWindow, pos1, cut1, T1);
+    };
+    int run = yl + 1;
+    while (run < g_.n_layers && first_out(run - 1) < T1) ++run;
+    int ffn = run - (run == g_.n_layers ? 1 : 0);
+    if (first_out(ffn - 1) == T1) --ffn;
+    return {run, ffn};
+}
+
 bool PrefillImpl::chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const int32_t* tok1, int T1, int64_t pos1,
                              int off0, std::vector<int32_t>& hist, const int32_t* next, int next_T,
                              const std::function<void(int)>& live) {
@@ -79,10 +94,8 @@ bool PrefillImpl::chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const in
     const auto first_out = [&](int il) -> int {
         return il < yl ? 0 : prefillp::first_out(stop_, g_.n_layers, il, kWindow, pos1, cut1, T1);
     };
-    int n_run_1 = yl + 1;
-    while (n_run_1 < g_.n_layers && first_out(n_run_1 - 1) < T1) ++n_run_1;
-    int n_ffn_1 = n_run_1 - (n_run_1 == g_.n_layers ? 1 : 0);
-    if (first_out(n_ffn_1 - 1) == T1) --n_ffn_1;
+    const PairLayers layers_1 = pair_layers(pos1, T1);
+    const int n_run_1 = layers_1.run, n_ffn_1 = layers_1.ffn;
     const int tap0 = first_out(g_.n_layers - 2);
     std::string err;
 

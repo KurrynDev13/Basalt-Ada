@@ -38,8 +38,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         {
             if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
-            // a workspace that an earlier, shorter call opened is planned again for a long one
-            if (prefill_ && opened_short_ && ride_chunk(plan_tokens)) {
+            // a workspace that an earlier, shorter call opened is planned again for a long one, or one that holds a pair
+            if (prefill_ && ((opened_short_ && ride_chunk(plan_tokens)) ||
+                             (unpaired_cap_ && dual_prompt_ok(r.n_tokens, unpaired_cap_, r.rows_after, true)))) {
                 prefill_->cancel_ahead();
                 close_prompt_path(/*reset_prompt=*/false);
             }
@@ -365,7 +366,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
     }
     // two chunks a pass where they hold more tokens than the one chosen above
     if (!beside && !retained)
-        if (const int c = prefillp::plan_pair(d, free_b, margin, tokens, fit.chunk); c && dual_prompt_ok(tokens, c, rows_after, text_prompt))
+        if (const int c = prefillp::plan_pair(d, free_b, margin, span, fit.chunk); c && dual_prompt_ok(span, c, rows_after, text_prompt))
             fit.chunk = c;
     // the size after `cap`: the next shorter long chunk, then kMaxChunk, then the plan's next one
     const auto narrower = [&](int cap) {
@@ -393,7 +394,9 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int64_t rows_after,
                                   span, cap, ride, (size_t) (free_b >> 20),
                                   (size_t) ((prefillp::chunk_bytes(d, ride, span) + long_margin) >> 20));
             cudaGetLastError();   // a larger size that did not fit left its error behind
-            if (dual_prompt_ok(tokens, cap, rows_after, text_prompt)) {
+            const bool pairs = dual_prompt_ok(span, cap, rows_after, text_prompt);
+            unpaired_cap_ = pairs ? 0 : cap;
+            if (pairs) {
                 // If KV growth or allocator overhead left free VRAM just shy of the dual-chunk threshold,
                 // borrow the deficit from any remaining segmented tier slots before trying to enable dual.
                 const uint64_t want_free = prefillp::dual_enable_free_bytes(d, cap, after, margin);
@@ -488,7 +491,7 @@ uint64_t Session::prefill_lend_bytes(int tokens, int64_t rows_after, bool text_p
     std::string e;
     const core::ExpertTier* const t = ops_->expert_tier(e);
     const bool ahead = nc_ == 1 && !(t && t->peer()) && !m_.prompt_host().ring;
-    const uint64_t dual = dual_prompt_ok(tokens, c, rows_after, text_prompt) ? prefillp::dual_extra_bytes(d, c) : 0;
+    const uint64_t dual = dual_prompt_ok(std::min(tokens, call_tokens_), c, rows_after, text_prompt) ? prefillp::dual_extra_bytes(d, c) : 0;
     return prefillp::chunk_bytes(d, c, tokens) + dual + (ahead ? prefillp::stq_ahead_bytes(d, std::min(c, tokens)) : 0) + prefillp::kMargin + (256ull << 20);
 }
 

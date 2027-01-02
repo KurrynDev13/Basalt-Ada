@@ -87,9 +87,20 @@ bool PrefillFfnImpl::enable_dual(std::string& err) {
     return true;
 }
 
-bool PrefillFfnImpl::can_dual_ahead(int T0) const {
-    return !has_stq_ && !has_share() && tier_ && ord_ &&
-           (int64_t) T0 * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(T0);
+// start_ahead() needs a launch's file pieces in the ring at once: true when it holds them or no expert is only in the file.
+bool PrefillFfnImpl::ring_holds_launch(int n_layers) const {
+    if (m_.prompt_host().ring_pieces >= prefillp::kStageExperts) return true;
+    for (int l = 0; l < n_layers; ++l)
+        for (int e = 0; e < g_.n_expert; ++e) {
+            const core::ExpertTier::Source src = tier_->locate(l, e);
+            if (!src.dev && !src.pinned && !src.peer) return false;
+        }
+    return true;
+}
+
+bool PrefillFfnImpl::can_dual_ahead(int T0, int n_layers) const {
+    return !has_stq_ && !has_share() && tier_ && ord_ && (int64_t) T0 * g_.n_used >= prefillp::kAheadPairs &&
+           !chunk_all_vram_iq(T0, n_layers) && ring_holds_launch(n_layers);
 }
 
 bool PrefillFfnImpl::quantize_routed_input(int il, int T, const float* x, int slot, void* stream, std::string& err) {
@@ -116,7 +127,7 @@ bool PrefillFfnImpl::prepare_routed_slot(int il, int T, const int32_t* ids, int 
             if (!stage_ok(stop_prefetch(), err)) return false;
             ahead_ = false;
             ahead_primed_ = true;
-            if (!can_dual_ahead(T)) {
+            if (!can_dual_ahead(T, run_layers_)) {
                 err = "deepseek41: dual-chunk read-ahead unavailable";
                 return false;
             }

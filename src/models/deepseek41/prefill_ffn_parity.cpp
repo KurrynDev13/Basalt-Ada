@@ -206,9 +206,10 @@ void test_engram_dense_rows(dstest::Verdict& v, void* st) {
     v.expect(dmax < 1e-2 * big, "the tiles and the loop agree to the q8 quantization's error");
 }
 
-// add_launch_rows over order_pairs: the same sums as the whole layer's rows at once, wherever its launches end.
+// add_launch_rows over order_pairs at the model's geometry: the sums of a CPU reference and of weighted_sum_tokens over the
+// whole layer's rows, the same bits wherever launches end and whichever tokens are in the call.
 void test_launch_sums(dstest::Verdict& v, void* st) {
-    constexpr int N = 512, K = 6, NE = 48, NT = 700;
+    constexpr int N = H, K = 6, NE = 384, NT = 350;
     std::mt19937 rng(23);
     std::vector<int32_t> experts((size_t) NE), ids, map((size_t) NT * K);
     for (int e = 0; e < NE; ++e) experts[(size_t) e] = e;
@@ -234,7 +235,7 @@ void test_launch_sums(dstest::Verdict& v, void* st) {
     Dev<float> dw(w);
     Dev<int32_t> dmap(map);
     std::vector<float> first;
-    for (const int experts_per_launch : {1, 7, 32, NE}) {
+    for (const int experts_per_launch : {NE, 7, 32, 100}) {
         std::vector<int64_t> launch_at((size_t) NE);
         for (int e = 0; e < NE; ++e) launch_at[(size_t) e] = start[(size_t) (e / experts_per_launch * experts_per_launch)];
         std::vector<int32_t> ord((size_t) NT * K);
@@ -254,6 +255,26 @@ void test_launch_sums(dstest::Verdict& v, void* st) {
         if (first.empty()) first = got;
         v.expect(std::memcmp(first.data(), got.data(), got.size() * sizeof(float)) == 0,
                  "launch sums do not depend on where launches end");
+    }
+    Dev<float> drows(rows);
+    Dev<float> whole((size_t) NT * N);
+    weighted_sum_tokens(drows.p, dmap.p, dw.p, NT, K, N, whole.p, st);
+    check(cudaStreamSynchronize((cudaStream_t) st), "whole-layer sums sync");
+    const std::vector<float> old = whole.down();
+    const dstest::Err eo = dstest::compare(old, ref), ed = dstest::compare(first, old);
+    std::printf("launch sums, whole layer: weighted_sum_tokens vs reference max abs %.2e, launches vs it %.2e\n", eo.max_abs, ed.max_abs);
+    v.expect(ed.max_abs < 1e-5, "launch sums match weighted_sum_tokens");
+    // the same tokens in calls of other widths, from other positions; the rows stay where the whole layer has them
+    for (const auto& [t0, nt] : {std::pair{0, 1}, std::pair{5, 1}, std::pair{NT - 1, 1}, std::pair{3, 64}, std::pair{101, NT - 101}}) {
+        std::vector<int32_t> ord((size_t) nt * K);
+        prefillp::order_pairs(ids.data() + (size_t) t0 * K, nt, K, std::vector<int64_t>((size_t) NE, 0), ord.data());
+        Dev<int32_t> dord(ord);
+        Dev<float> out(std::vector<float>((size_t) nt * N, 0.f));
+        add_launch_rows(drows.p, dord.p, (int) ord.size(), dmap.p + (size_t) t0 * K, 0, dw.p + (size_t) t0 * K, K, N, out.p, st);
+        check(cudaStreamSynchronize((cudaStream_t) st), "launch sums width sync");
+        const std::vector<float> got = out.down();
+        v.expect(std::memcmp(first.data() + (size_t) t0 * N, got.data(), got.size() * sizeof(float)) == 0,
+                 "launch sums do not depend on the call's tokens");
     }
 }
 

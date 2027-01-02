@@ -390,6 +390,8 @@ public:
     }
 
     bool try_enable_dual(uint64_t after_bytes, uint64_t min_free_bytes) override;
+    struct PairLayers { int run, ffn; };
+    PairLayers pair_layers(int64_t pos1, int T1) const;
 
     int capacity() const override { return cap_; }
 
@@ -487,7 +489,7 @@ public:
             const int T1 = rem0 > 0 ? std::min(cap_, rem0) : 0;
             const bool pair_ok = dual_ready_ && nc_ == 1 && tokens && !embd && dump_dir_.empty() &&
                                  prefillp::dual_pair_shape_ok(pd, cap_, T, T1, cut_ - (pos0 + off), yl) &&
-                                 cd_[0].ffn && cd_[0].ffn->can_dual_ahead(T);
+                                 cd_[0].ffn && cd_[0].ffn->can_dual_ahead(T, pair_layers(pos0 + off + T, T1).ffn);
             int step = T;
             const int32_t* next_ptr = nullptr;
             int next_T = 0;

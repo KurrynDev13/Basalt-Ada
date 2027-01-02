@@ -470,6 +470,7 @@ private:
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int call_tokens_ = 0;         // the tokens of the prompt call being read
     bool opened_short_ = false;   // the open prompt workspace was planned for a call of at most kMaxChunk
+    int unpaired_cap_ = 0;        // its chunk size when the call that opened it was too short for two chunks a pass, else 0
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;

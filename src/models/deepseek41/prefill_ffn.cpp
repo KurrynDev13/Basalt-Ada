@@ -82,9 +82,9 @@ bool PrefillFfnImpl::all_vram_iq(int il, int T) const {
     return true;
 }
 
-bool PrefillFfnImpl::chunk_all_vram_iq(int T) const {
-    if (!has_iq_ || !tier_ || has_share() || run_layers_ <= 0) return false;
-    for (int l = 0; l < run_layers_; ++l)
+bool PrefillFfnImpl::chunk_all_vram_iq(int T, int n_layers) const {
+    if (!has_iq_ || !tier_ || has_share() || n_layers <= 0) return false;
+    for (int l = 0; l < n_layers; ++l)
         if (!all_vram_iq(tier_lo_ + l, T)) return false;
     return true;
 }
@@ -414,7 +414,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(T)) {
+        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs && !chunk_all_vram_iq(T, run_layers_)) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int lim =
@@ -492,7 +492,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!layer_is_exl3(el) && il == tier_lo_ && !ahead_primed_) {
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
-        if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs && !chunk_all_vram_iq(T))
+        if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs && !chunk_all_vram_iq(T, run_layers_))
             ahead_ = start_ahead();
     }
     if (!layer_is_exl3(el) && !ahead_ && all_vram_iq(il, T)) {

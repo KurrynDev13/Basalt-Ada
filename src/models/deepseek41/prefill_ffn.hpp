@@ -105,8 +105,9 @@ public:
     virtual bool enable_dual(std::string& err) { (void) err; return false; }
     virtual void disable_dual() {}
     virtual bool dual_enabled() const { return false; }
-    /// True when this FFN's geometry and placement can run dual-chunk read-ahead for a leading chunk of T0 tokens.
-    virtual bool can_dual_ahead(int T0) const { (void) T0; return false; }
+    /// True when this FFN's geometry and placement can run dual-chunk read-ahead over its first `n_layers` layers for a
+    /// leading chunk of T0 tokens.
+    virtual bool can_dual_ahead(int T0, int n_layers) const { (void) T0; (void) n_layers; return false; }
     /// Quantizes a dual chunk's normed FFN input into slot 0 or 1 so the caller's normed buffer can be reused.
     virtual bool quantize_routed_input(int layer, int n_tokens, const float* x, int slot, void* stream,
                                        std::string& err) {

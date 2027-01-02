@@ -144,7 +144,7 @@ public:
     bool enable_dual(std::string& err) override;
     void disable_dual() override;
     bool dual_enabled() const override { return dual_ready_; }
-    bool can_dual_ahead(int T0) const override;
+    bool can_dual_ahead(int T0, int n_layers) const override;
     bool quantize_routed_input(int layer, int n_tokens, const float* x, int slot, void* stream,
                                std::string& err) override;
     bool prepare_routed_slot(int layer, int n_tokens, const int32_t* ids, int slot, void* stream,
@@ -234,7 +234,8 @@ private:
     bool iq_layer(const ExpertLayer& el) const;
     int iq_vram_slice_tokens(int T) const;
     bool all_vram_iq(int il, int T) const;
-    bool chunk_all_vram_iq(int T) const;
+    bool chunk_all_vram_iq(int T, int n_layers) const;
+    bool ring_holds_launch(int n_layers) const;
     basalt::prefill::iq::Geom iq_geom(int il, const ExpertLayer& el, const kernels::NativeExpertLayout& L) const;
     bool stage_next(int il, std::string& err);
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
