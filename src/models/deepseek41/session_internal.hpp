@@ -63,6 +63,8 @@ namespace basalt::models::deepseek41 {
 
 namespace session_detail {
 
+constexpr uint64_t kLendBeside = prefillp::kMargin + (256ull << 20);   // asked of a tier beside a prompt's buffers
+constexpr uint64_t kBesideLoan = 128ull << 20;   // the most a read whose buffers are in the loan may take beside it: streams, events, kernels
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
 constexpr int kStqStepTailTokens = 128; // the same for STQ/EXL3 packs; DsModel::cpu_share() lowers it for a short prompt
@@ -281,7 +283,7 @@ private:
     bool make_prefill_fit(int tokens, std::string& err);
     uint64_t prefill_lend_bytes(int tokens) const;
     int ride_chunk(int tokens) const;
-    void lend_tiers(uint64_t need_bytes = 0);
+    void lend_tiers(uint64_t need_bytes = 0, bool in_loan = false);
     bool ensure_positions(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
@@ -292,6 +294,7 @@ private:
     void forget_tier_use();
     void detach_short_prompt();
     void release_short_prompt();
+    void end_loan();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);

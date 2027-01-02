@@ -521,7 +521,20 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
     }
     if (lent_bytes_) {
         ++backing_epoch_;
-        lent_bytes_ = 0;
+        void* const taken = lent_data();
+        const uint64_t dirty = loan_dirty_;
+        lent_bytes_ = loan_used_ = loan_dirty_ = 0;
+        if (dirty) {   // a prompt's numbers: a slot that stays empty beside a filled one must hold finite values (ExpertCache::open_sized)
+            cudaError_t ce = cudaDeviceSynchronize();
+            if (ce == cudaSuccess) ce = cudaMemsetAsync(taken, 0, (size_t) dirty, copy_stream_);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(copy_stream_);
+            if (ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier reclaim zero: %s", cudaGetErrorString(ce));
+                tier_failed_ = true;
+                err = s_.name + ": failed to clear returned VRAM expert slots";
+                return false;
+            }
+        }
         count_live();
         if (restore_lent && !restore(false, defer_peer)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;

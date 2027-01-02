@@ -5,6 +5,7 @@
 namespace basalt::models::deepseek41 {
 
 Session::~Session() {
+    if (m_.loan_holder() == this) end_loan();
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);

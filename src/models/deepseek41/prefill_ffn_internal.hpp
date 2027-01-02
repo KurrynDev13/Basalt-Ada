@@ -221,8 +221,7 @@ private:
     template <class P>
     bool dev(P*& p, size_t bytes) {
         void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
-        dev_.push_back(v);
+        if (!m_.prompt_buffer(&v, bytes, dev_)) return false;
         p = (P*) v;
         return true;
     }
