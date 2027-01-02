@@ -4,8 +4,8 @@
 // Routed: a chunk groups (token, slot) pairs by expert. The MMQ products (gate/up, clamped SwiGLU, down) run on all
 // the expert's rows together. The first two groups can take weights copied from pinned RAM during attention. Staging
 // of later launches overlaps the products of the previous one. A second card computes its own
-// experts and a share of the RAM ones, read over its own link, beside the main card (prefill::PeerShare); in a short chunk
-// the CPU also takes RAM experts with few rows. Their rows join the main card's before the weighted sum. Shared: the dense
+// experts and a share of the RAM ones, read over its own link, beside the main card (prefill::PeerShare); in a short chunk,
+// or any chunk of a trellis-coded pack, the CPU also takes RAM experts with few rows. Their rows join the main card's before the weighted sum. Shared: the dense
 // matvec over columns of up to eight tokens.
 #pragma once
 
@@ -57,7 +57,7 @@ constexpr int kReadThreads = 8;     // concurrent blob reads
 constexpr int kSharedRowsMax = 8192;   // ... and of an MXFP8 shared expert: fuller waves of blocks
 constexpr int kMxfp8 = 46;          // ggml's MXFP8
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
-constexpr int kStqCpuRows = 24;     // ... of a trellis-coded pack, in jobs of up to MAXT rows
+constexpr int kStqCpuRows = 24;     // ... of a trellis-coded pack, in a chunk of any length, in jobs of up to MAXT rows
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
 constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
@@ -354,7 +354,7 @@ private:
     std::vector<const uint8_t*> primed_;
     bool acquire_bank(size_t bank, std::string& err);
     const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads);
-    /// A short read's CPU share: takes experts with few rows off the bus (prefillp::stq_cpu_take) and starts the CPU on them.
+    /// A chunk's CPU share: takes experts with few rows off the bus (prefillp::stq_cpu_take) and starts the CPU on them.
     bool plan_share_stq(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<uint8_t>& taken, Share& s,
                         std::string& err);
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
