@@ -154,6 +154,21 @@ int main() {
         std::snprintf(name, sizeof name, "hc_pre_rms_norm T=%d", T);
         bench_line(name, us, (double) T * ND * 4 * (kHcMult + 2) + ND * 4);
     }
+    // a prompt chunk's rows, past the L2: the fused kernel and the two steps it replaces (the sum of f and g is left out of the steps)
+    {
+        constexpr int T = 2048;
+        Dev<float> bs((size_t) T * kHcMult * ND), bf((size_t) T * ND), bg((size_t) T * ND), bc((size_t) T * kHcCoef), bn((size_t) T * ND);
+        for (auto* d : {&bs, &bf, &bg, &bc}) check(cudaMemset(d->p, 0, d->n * sizeof(float)), "zero");
+        double us = bench_stream_us([&](void* st) {
+            hc_post(bf.p, bs.p, bc.p, kHcCoef, T, ND, bs.p, st);
+            hc_pre_rms_norm(bs.p, bc.p, kHcCoef, w.p, T, ND, kEps, nullptr, bn.p, st);
+        }, 100);
+        bench_line("hc_post + hc_pre_rms_norm T=2048", us, (double) T * ND * 4 * (3 * kHcMult + 2));
+        us = bench_stream_us([&](void* st) {
+            basalt::kernels::hc_post_pre_rms_norm(bf.p, bg.p, bs.p, bc.p, kHcCoef, w.p, T, ND, kEps, bn.p, st);
+        }, 100);
+        bench_line("hc_post_pre_rms_norm T=2048", us, (double) T * ND * 4 * (2 * kHcMult + 3));
+    }
     std::printf(v.failures ? "norm_parity: FAILED\n" : "norm_parity: ok\n");
     return v.failures ? 1 : 0;
 }
