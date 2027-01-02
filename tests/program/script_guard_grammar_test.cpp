@@ -777,10 +777,10 @@ void test_thinking_block_script_resample(VocabFixture& vf) {
 //    error at that row, on its own or behind an accepted draft, and a pick of 0 that is the likeliest token stays.
 void test_row_without_scores(VocabFixture& vf) {
     CHECK(row_without_scores({1.0f, NAN, 2.0f}) && !row_without_scores({1.0f, -INFINITY, 2.0f}));
-    const ScriptGuard sg{};
+    const ScriptGuard ban_cjk = make_guard(*vf.sv, CommonOptions::ScriptFilter::ban_cjk);
     const std::vector<WindowScript> wins = {{{}, {kLBrace}}, {{kQuote}, {kQuote, kOk}}};
     const auto run = [&](const std::vector<WindowScript>& w, int bad, bool want_ok, size_t n_ok = 3, size_t n_bad = 1,
-                         const std::vector<ResampleStep>& plan = {}) {
+                         const std::vector<ResampleStep>& plan = {}, const ScriptGuard& sg = {}) {
         g_bad_row = bad;
         const auto solo = run_solo_script(vf, sg, kJsonObject, w, plan);
         const auto slot = run_slot_script(vf, sg, kJsonObject, w, plan);
@@ -800,6 +800,8 @@ void test_row_without_scores(VocabFixture& vf) {
         // {"ok": the closing quote, behind two accepted drafts
         run({{{}, {kLBrace}}, {{kQuote, kOk, kQuote}, {kQuote, kOk, kQuote, kColon}}}, 2, false);
         run(resumed, 1, false, 5, 2, {{kOk, true}});
+        run({{{}, {kLBrace}}, {{}, {kColon}}}, 0, false, 2, 1, {{kQuote, true}});   // the redraw itself answers 0
+        run({{{}, {kLBrace}}, {{kQuote}, {kQuote, kCjk}}}, 1, false, 3, 1, {{kQuote, false}}, ban_cjk);   // the script filter's
     }
 }
 
