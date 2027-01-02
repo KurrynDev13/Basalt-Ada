@@ -1,6 +1,6 @@
 // Parity test of the DeepSeek-V4.1 row norms: rms_norm_rows and hc_pre_rms_norm at the real width against a
 // double-precision host reference, hc_pre_rms_norm against hc_pre (bitwise for the collapsed row), hc_post_pre_rms_norm
-// against its steps (bitwise), independence from the window width and position, and a microbench.
+// against its steps (bitwise) and the double reference, independence from the window width and position, and a microbench.
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "test_util.hpp"
@@ -70,16 +70,59 @@ int main() {
     for (size_t i = 0; i < f_h.size(); ++i) f_h[i] += g_h[i];
     Dev<float> f(f_h);
     bool fused = true;
+    double abs_s = 0, rel_s = 0, abs_n = 0, rel_n = 0;
     for (const bool sum : {false, true}) {
-        Dev<float> want_s(s_h), have_s(s_h), want_n((size_t) Tmax * ND), have_n((size_t) Tmax * ND);
+        const auto run = [&](int start, int T, std::vector<float>& streams, std::vector<float>& normed) {
+            const size_t at = (size_t) start * ND, ats = at * kHcMult;
+            Dev<float> sd(std::vector<float>(s_h.begin() + ats, s_h.begin() + ats + (size_t) T * kHcMult * ND)), nd((size_t) T * ND);
+            basalt::kernels::hc_post_pre_rms_norm(x.p + at, sum ? g.p + at : nullptr, sd.p, coef.p + (size_t) start * kHcCoef, kHcCoef,
+                                                  w.p, T, ND, kEps, nd.p, nullptr);
+            streams = sd.down();
+            normed = nd.down();
+        };
+        Dev<float> want_s(s_h), want_n((size_t) Tmax * ND);
         hc_post(sum ? f.p : x.p, want_s.p, coef.p, kHcCoef, Tmax, ND, want_s.p, nullptr);
         hc_pre_rms_norm(want_s.p, coef.p, kHcCoef, w.p, Tmax, ND, kEps, nullptr, want_n.p, nullptr);
-        basalt::kernels::hc_post_pre_rms_norm(x.p, sum ? g.p : nullptr, have_s.p, coef.p, kHcCoef, w.p, Tmax, ND, kEps, have_n.p, nullptr);
-        const auto ws = want_s.down(), hs = have_s.down(), wn = want_n.down(), hn = have_n.down();
+        std::vector<float> hs, hn, part_s, part_n;
+        run(0, Tmax, hs, hn);
+        const auto ws = want_s.down(), wn = want_n.down();
         fused = fused && !std::memcmp(ws.data(), hs.data(), ws.size() * sizeof(float)) && !std::memcmp(wn.data(), hn.data(), wn.size() * sizeof(float));
+        for (int T : {1, 2, 4})
+            for (int start : {0, 3, 5}) {
+                run(start, T, part_s, part_n);
+                fused = fused && !std::memcmp(part_s.data(), hs.data() + (size_t) start * kHcMult * ND, part_s.size() * sizeof(float)) &&
+                        !std::memcmp(part_n.data(), hn.data() + (size_t) start * ND, part_n.size() * sizeof(float));
+            }
+        // the double reference
+        for (int t = 0; t < Tmax; ++t) {
+            const float* c = &coef_h[(size_t) t * kHcCoef];
+            const float* sr = &s_h[(size_t) t * kHcMult * ND];
+            std::vector<double> want((size_t) kHcMult * ND), row(ND);
+            double ss = 0;
+            for (int i = 0; i < ND; ++i) {
+                const double fi = (double) x_h[(size_t) t * ND + i] + (sum ? (double) g_h[(size_t) t * ND + i] : 0.0);
+                for (int d = 0; d < kHcMult; ++d) {
+                    double o = fi * c[4 + d];
+                    for (int m = 0; m < kHcMult; ++m) o += (double) sr[(size_t) m * ND + i] * c[8 + m * 4 + d];
+                    want[(size_t) d * ND + i] = o;
+                    row[i] += o * c[d];
+                }
+                ss += row[i] * row[i];
+            }
+            const double rs = 1.0 / std::sqrt(ss / ND + (double) kEps);
+            for (int i = 0; i < ND; ++i) row[i] *= rs * w_h[i];
+            const auto a = hs.begin() + (size_t) t * kHcMult * ND, b = hn.begin() + (size_t) t * ND;
+            const Err es = compare(std::vector<float>(a, a + (size_t) kHcMult * ND), want, 1.0);
+            const Err en = compare(std::vector<float>(b, b + ND), row, 1.0);
+            abs_s = std::fmax(abs_s, es.max_abs); rel_s = std::fmax(rel_s, es.max_rel);
+            abs_n = std::fmax(abs_n, en.max_abs); rel_n = std::fmax(rel_n, en.max_rel);
+        }
     }
-    std::printf("hc_post_pre_rms_norm: %s its steps\n", fused ? "bitwise equal to" : "DIFFERS from");
-    v.expect(fused, "hc_post_pre_rms_norm differs from its steps");
+    std::printf("hc_post_pre_rms_norm: %s its steps, and its own shorter calls at other rows\n", fused ? "bitwise equal to" : "DIFFERS from");
+    v.expect(fused, "hc_post_pre_rms_norm differs from its steps or depends on the call");
+    std::printf("hc_post_pre_rms_norm against double: streams max abs %.3g, rel (over at least 1) %.3g; normed row %.3g, %.3g\n",
+                abs_s, rel_s, abs_n, rel_n);
+    v.expect(rel_s < 1e-5 && rel_n < 1e-5, "hc_post_pre_rms_norm error");
 
     // ---- window width and position independence: bitwise
     bool bitwise = true;
