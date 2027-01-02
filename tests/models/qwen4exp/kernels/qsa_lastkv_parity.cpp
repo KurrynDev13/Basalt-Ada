@@ -361,7 +361,7 @@ int main() {
 
     // attention cases (isolated: attn gets the CPU-reference projected queries)
     auto run_attn_case = [&](const char* name, int ps, int64_t C, int64_t sink, int pos,
-                             const std::vector<int32_t>& ids) {
+                             const std::vector<int32_t>& ids, int host_pos = -1) {
         auto max_id = *std::max_element(ids.begin(), ids.end());
         const int pages = (int) (max_id / ps) + 1;
         std::mt19937 prng(rng());
@@ -388,7 +388,8 @@ int main() {
         up(dq, hqcur); up(dq0, ref_q0); up(dq1, ref_q1);
 
         k::QsaShapes cs = s; cs.page_size = ps;
-        k::lastkv_attn_step(dq, dq0, dq1, down_own.view, down_don.view, dids, dstep, cap, pos, C, sink, cs,
+        const int32_t passed_pos = host_pos < 0 ? pos : (int32_t) host_pos;
+        k::lastkv_attn_step(dq, dq0, dq1, down_own.view, down_don.view, dids, dstep, cap, passed_pos, C, sink, cs,
                             doo, doh0, doh1, st);
         ck(cudaStreamSynchronize(st), "attn sync");
 
@@ -423,6 +424,12 @@ int main() {
         std::vector<int32_t> ids;
         for (int j = 0; j <= 40; j += 2) ids.push_back(j);
         run_attn_case("attn two-zone page_size=1", 1, 16, 4, 40, ids);
+    }
+    {   // frozen host scalar pos (captured single-token graph): zone split must follow step[kStepPos]
+        std::vector<int32_t> ids;
+        for (int j = 0; j <= 40; ++j) ids.push_back(j);
+        run_attn_case("attn zone split from step[kStepPos] (host pos frozen)", 4, 16, 4, 40, ids, 0);
+        run_attn_case("attn zone split from step[kStepPos] (host pos offset)", 4, 16, 4, 40, ids, 1000);
     }
 
     // combine (isolated, random operands)
@@ -479,6 +486,49 @@ int main() {
         ck(cudaStreamSynchronize(st), "e2e sync");
         const double e = max_abs_diff(down(dout, H * D), ref_out);
         report(e < 1e-3, "end-to-end project_q+attn+combine", e);
+    }
+
+    // Optional single-token kernel timing: LASTKV_BENCH=1
+    if (std::getenv("LASTKV_BENCH") != nullptr) {
+        const int width = 2048, ps = 4;
+        const int64_t C = 16, sink = 4;
+        const int pages = (width + ps - 1) / ps + 2;
+        const HostPool own = make_pool(pages, ps, rng, 0.6f);
+        const HostPool don = make_pool(pages, ps, rng, 0.6f);
+        DevPool dpo, dpd;
+        dpo.upload(own); dpd.upload(don);
+        std::vector<int32_t> hids(width);
+        for (int j = 0; j < width; ++j) hids[j] = j;
+        int32_t hstep[k::kStepCount];
+        k::qsa_step_fill(hstep, width - 1, s);
+        hstep[k::kStepWidth] = width;
+        float *dq = dalloc<float>(H * D), *dq0 = dalloc<float>(H * D), *dq1 = dalloc<float>(H * D);
+        float *doo = dalloc<float>(H * D), *dh0 = dalloc<float>(H * D), *dh1 = dalloc<float>(H * D);
+        float *dout = dalloc<float>(H * D);
+        int32_t* dids = dalloc<int32_t>(width);
+        int32_t* dstep = dalloc<int32_t>(k::kStepCount);
+        up(dq, hqcur); up(dids, hids); up(dstep, std::vector<int32_t>(hstep, hstep + k::kStepCount));
+        cudaEvent_t ev0, ev1;
+        ck(cudaEventCreate(&ev0), "ev0"); ck(cudaEventCreate(&ev1), "ev1");
+        auto time_ms = [&](auto fn, int iters) {
+            for (int i = 0; i < 2; ++i) fn();
+            ck(cudaEventRecord(ev0, st), "rec0");
+            for (int i = 0; i < iters; ++i) fn();
+            ck(cudaEventRecord(ev1, st), "rec1");
+            ck(cudaEventSynchronize(ev1), "ev sync");
+            float ms = 0.f;
+            ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+            return ms / iters;
+        };
+        const float tp = time_ms([&] { k::lastkv_project_q(dq, wb.dev, dq0, dq1, st); }, 20);
+        const float ta = time_ms([&] {
+            k::lastkv_attn_step(dq, dq0, dq1, dpo.view, dpd.view, dids, dstep, width, width - 1, C, sink, s, doo,
+                                dh0, dh1, st);
+        }, 20);
+        const float tc = time_ms([&] { k::lastkv_combine(doo, dh0, dh1, dq, wb.dev, dout, st); }, 20);
+        std::printf("bench decode width=%d: project %.3f ms  attn %.3f ms  combine %.3f ms  layer total %.3f ms\n",
+                    width, tp, ta, tc, tp + ta + tc);
+        ck(cudaEventDestroy(ev0), "evd0"); ck(cudaEventDestroy(ev1), "evd1");
     }
 
     std::printf("%s\n", g_fail ? "qsa_lastkv_parity: FAIL" : "qsa_lastkv_parity: OK");

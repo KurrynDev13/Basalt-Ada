@@ -389,7 +389,8 @@ std::vector<std::vector<int32_t>> ids_of(const CaseData& d, int n_q) {
 }
 
 void run_batch_case(const char* name, const k::QsaShapes& s, const W& whost, const W& wdev, CaseData& d,
-                    int batch_start, int n_q, int64_t C, int64_t sink, bool donor_after, cudaStream_t st) {
+                    int batch_start, int n_q, int64_t C, int64_t sink, bool donor_after, cudaStream_t st,
+                    int kernel_batch_start = -1) {
     DevPool po, pd;
     po.upload(d.own);
     pd.upload(d.don);
@@ -401,8 +402,9 @@ void run_batch_case(const char* name, const k::QsaShapes& s, const W& whost, con
     up(dids, d.ids);
     up(dsteps, d.steps);
 
-    k::lastkv_attn_batch(dq, wdev, po.view, pd.view, dids, dsteps, d.cap, n_q, batch_start, C, sink,
-                         donor_after, s, dout, st);
+    k::lastkv_attn_batch(dq, wdev, po.view, pd.view, dids, dsteps, d.cap, n_q,
+                         kernel_batch_start < 0 ? batch_start : kernel_batch_start, C, sink, donor_after, s,
+                         dout, st);
     ck(cudaStreamSynchronize(st), "batch sync");
 
     const auto ids = ids_of(d, n_q);
@@ -524,6 +526,11 @@ int main() {
         CaseData d = make_case(s, 16, 2048, 8, 0, 24, after, rng, 32);
         const char* name = after ? "prompt short-context all-own donor_after=1" : "prompt short-context all-own donor_after=0";
         run_batch_case(name, s, wb.host, wb.dev, d, 0, 24, 2048, 8, after, st);
+    }
+    {   // frozen host batch_start_pos (captured graph): the zone split must follow the device steps[kStepPos]
+        CaseData d = make_case(s, 16, 64, 4, 2000, 16, true, rng, 32);
+        run_batch_case("prompt zone split from steps (batch_start_pos frozen)", s, wb.host, wb.dev, d, 2000, 16, 64,
+                       4, true, st, 0);
     }
     // 4. gated BF16 path used by the prefill (qa/qb + Qfb rows), a 12-query slice across the boundary
     {

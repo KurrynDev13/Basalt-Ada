@@ -946,7 +946,10 @@ bool Engine::kv_release_side(const KvSide& sd, basalt::core::SessionState& s, in
     for (size_t b = 0; b < nb; ++b)
         if (&stage_state((size_t) sd.idx, (int) b) == &s) { live_b = (int) b; break; }
     const int64_t live = slot_live(live_b);
-    if (!to_zero && live > 0) {
+    // Trims (regrow false) may not undercut the slot's live span. Releases with regrow true are restores of temporary
+    // backing (the start's warm prompt passes drop the slot back to its initial cells; the image encoder gives back its
+    // spare cells), so their explicit target is kept.
+    if (!regrow && !to_zero && live > 0) {
         const int64_t keep = cells_needed(s, live);
         if (cells < keep) cells = keep;
     }

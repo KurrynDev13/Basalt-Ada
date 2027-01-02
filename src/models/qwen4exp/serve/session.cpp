@@ -800,7 +800,6 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 }
 
 void Session::end_prompt() {
-    e_.note_slot_live(b_, 0);   // the prompt read is over; the slot's next window or backing call states its span again
     read_from_ = INT64_MAX;
     read_pictures_ = false;
     prior_rounds_ = e_.ba_rounds;

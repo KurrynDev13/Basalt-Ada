@@ -868,14 +868,25 @@ private:
     /// back, dropped when the slot backs cells again
     std::vector<int64_t> trim_due_;
     /// per slot: the live position span Engine last learned for it (0: none, or released); kv_release_side never trims
-    /// below cells_needed(span) while it is set, so no caller's trim figure can undercut a live session
-    std::vector<int64_t> slot_live_pos_;
+    /// below cells_needed(span) while it is set, so no caller's trim figure can undercut a live session. Fixed-size and
+    /// atomic so a beside prompt worker and the serving thread may touch it without racing on a resize or a plain load.
+    static constexpr int kMaxLiveSlots = 64;   // matches the server's fixed per-slot tables
+    std::array<std::atomic<int64_t>, kMaxLiveSlots> slot_live_pos_{};
+    /// Positive updates are monotonic: a shorter span from a backing call never lowers the floor while the slot's
+    /// older KV may still be live. Only the explicit release/reset paths call release_slot_live.
     void note_slot_live(int b, int64_t positions) {
-        if (b < 0) return;
-        if (slot_live_pos_.size() <= (size_t) b) slot_live_pos_.resize((size_t) b + 1, 0);
-        slot_live_pos_[(size_t) b] = positions > 0 ? positions : 0;
+        if (b < 0 || b >= kMaxLiveSlots || positions <= 0) return;
+        auto& v = slot_live_pos_[(size_t) b];
+        int64_t cur = v.load(std::memory_order_acquire);
+        while (cur < positions && !v.compare_exchange_weak(cur, positions, std::memory_order_acq_rel, std::memory_order_acquire))
+            {}
     }
-    int64_t slot_live(int b) const { return b >= 0 && (size_t) b < slot_live_pos_.size() ? slot_live_pos_[(size_t) b] : 0; }
+    void release_slot_live(int b) {
+        if (b >= 0 && b < kMaxLiveSlots) slot_live_pos_[(size_t) b].store(0, std::memory_order_release);
+    }
+    int64_t slot_live(int b) const {
+        return b >= 0 && b < kMaxLiveSlots ? slot_live_pos_[(size_t) b].load(std::memory_order_acquire) : 0;
+    }
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};
