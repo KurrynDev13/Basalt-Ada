@@ -174,6 +174,7 @@ int main(int argc, char** argv) {
         std::string no_profile;   // the last step looks for the shipped profile beside bin/, which a build tree has not
         (void) basalt::program::generate::load_request(*o, basalt::core::ModelFile(), *adapter, request, no_profile);
         put("request.prompt_skip", request.prompt_skip); put("request.prompt_replay", request.prompt_replay);
+        put("request.short_text_guard", request.short_text_guard);
     }
     dump_globals();
     return code ? *code : 0;

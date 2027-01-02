@@ -9,6 +9,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
   routing flags.
 - [Calibrated NVFP4 packs](calibrated-nvfp4.md): routed experts rounded against their inputs' statistics (weighted scales, GPTQ error
   feedback, on the GPU), how to build one, and what it buys Qwen4-35B-A3B.
+- [DeepSeek-V4.1-Flash short text guard](deepseek41-short-text-guard.md): what `--short-text-guard` changes and its measured cost.
 - [Qwen3.8-27B](qwen38-27b.md): the dense stack's roundings and quality against its BF16 reference.
 - [Qwen4-35B-A3B](qwen4-35b-a3b.md): the pack's per-part formats, decode and prompt roundings, and quality against its BF16
   reference by kind.
