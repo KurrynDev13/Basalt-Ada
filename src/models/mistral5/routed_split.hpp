@@ -249,7 +249,10 @@ inline bool routed_pays(double split, double card, double copies) { return split
 /// Whether a read, or a longer one's chunk, of `rows` rows is tried as the first routed one although the estimate is against it.
 /// Once an engine start: before one there is only a pass's time to go by, which holds its copies, and such reads would stay passes for good.
 /// What the first one measures decides from then on, so a short read, whose rows cost more each, is not the one tried.
-inline constexpr int kRoutedTry = 6144;
-inline bool routed_first(int rows, bool measured) { return !measured && rows > kPromptChunkFrom && rows <= kRoutedTry; }
+/// A card without room for experts ahead (`ahead`) gains less: there the limit is lower.
+inline constexpr int kRoutedTry = 6144, kRoutedTryLean = 4096;
+inline bool routed_first(int rows, bool measured, bool ahead) {
+    return !measured && rows > kPromptChunkFrom && rows <= (ahead ? kRoutedTry : kRoutedTryLean);
+}
 
 }  // namespace basalt::models::mistral5

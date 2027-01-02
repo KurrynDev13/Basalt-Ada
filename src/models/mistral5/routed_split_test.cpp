@@ -174,9 +174,10 @@ int main() {
     check(pays(256, 0.068, 292, 0.002), "fast link: a short read still pays");
     check(!pays(512, 0.068, 292, -1) && pays(512, 0.068, 292, 292 * 0.068 / 4096), "fast link: the time of a longer pass is enough to try one");
     check(!routed_pays(0, 5, 5), "the card's own work outlasts the copies: never");
-    check(routed_first(500, false) && routed_first(kRoutedTry, false) && !routed_first(kRoutedTry + 1, false), "a read is tried unmeasured");
-    check(!routed_first(kPromptChunkFrom, false), "a short one is not");
-    check(!routed_first(500, true), "once measured, the estimate decides");
+    check(routed_first(500, false, true) && routed_first(kRoutedTry, false, true) && !routed_first(kRoutedTry + 1, false, true), "a read is tried unmeasured");
+    check(routed_first(kRoutedTryLean, false, false) && !routed_first(kRoutedTryLean + 1, false, false), "a shorter one without experts ahead");
+    check(!routed_first(kPromptChunkFrom, false, true), "a short one is not");
+    check(!routed_first(500, true, true), "once measured, the estimate decides");
 
     // a pass's copies have their own time: 10,034 rows on a fast link, 121 copies of 0.096 ms and 1.3 us a row, 26 ms a layer, against a
     // pass of 21 ms

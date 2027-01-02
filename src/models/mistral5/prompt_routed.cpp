@@ -252,7 +252,7 @@ bool PromptPath::routed_pays(int rows) {
     if (pass_ms_ > 0 && rows > card_rows_) card = std::min(card, pass_ms_);
     if (card > 0) card *= (double) rows * g.n_moe;
     judged_ = mistral5::routed_pays(split, card, copies);
-    if (!judged_ && routed_first(rows, card_rows_ > 0)) {
+    if (!judged_ && routed_first(rows, card_rows_ > 0, routed_stage_.ahead_most > 0)) {
         judge_routed();   // a trial: what it measures decides over the next chunk, also one as long
         return true;
     }
