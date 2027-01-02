@@ -385,7 +385,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         if (fits) {
             opened_short_ = call_tokens_ <= prefillp::kMaxChunk;
             if (ride && cap != ride)
-                basalt::log::info("basalt deepseek41", "long call of %d tokens: chunks of %d, not %d (%zu MiB free at planning, %zu MiB wanted)",
+                basalt::log::warn("basalt deepseek41", "long call of %d tokens: chunks of %d, not %d (%zu MiB free at planning, %zu MiB wanted)",
                                   span, cap, ride, (size_t) (free_b >> 20),
                                   (size_t) ((prefillp::chunk_bytes(d, ride, span) + long_margin) >> 20));
             cudaGetLastError();   // a larger size that did not fit left its error behind
@@ -399,7 +399,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         cudaGetLastError();   // nor is its error the next size's: the first kernel launched there would end the engine with it
         if (!e.empty()) err = e;
         if (cap > prefillp::kMaxChunk)
-            basalt::log::info("basalt deepseek41", "chunks of %d did not open (%s; %zu MiB free beside them, %zu MiB wanted): trying %d",
+            basalt::log::warn("basalt deepseek41", "chunks of %d did not open (%s; %zu MiB free beside them, %zu MiB wanted): trying %d",
                               cap, e.empty() ? "too little left" : e.c_str(), (size_t) (left >> 20), (size_t) (after >> 20), narrower(cap));
         if (retained && cap <= prefillp::kMaxChunk) return false;
     }
