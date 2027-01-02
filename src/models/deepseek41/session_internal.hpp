@@ -144,6 +144,7 @@ public:
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    int window_limit(int64_t pos) const override { return m_.tiers().short_text_guard ? short_text_window_limit(pos) : 0; }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;

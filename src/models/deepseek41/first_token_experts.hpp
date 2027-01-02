@@ -23,4 +23,22 @@ inline constexpr bool bars_first_token_experts(int64_t pos, int64_t end) { retur
 static_assert(!bars_first_token_experts(0, 1) && bars_first_token_experts(1, 2) && bars_first_token_experts(1, kShortText) &&
               !bars_first_token_experts(1, kShortText + 1));
 
+/// The widest window at `pos` under the guard, 0 for no limit: a text's first token runs alone and a window ends where the
+/// text stops being short, so rows route alike at any width.
+inline constexpr int short_text_window_limit(int64_t pos) { return pos >= kShortText ? 0 : pos == 0 ? 1 : (int) (kShortText - pos); }
+static_assert(short_text_window_limit(0) == 1 && short_text_window_limit(1) == kShortText - 1 && !short_text_window_limit(kShortText));
+
+/// Whether the table names an expert of `layer`.
+inline constexpr bool has_first_token_experts(int layer) {
+    for (const auto& x : kFirstTokenExperts)
+        if (x.first == layer) return true;
+    return false;
+}
+
+/// Bars them in `layer`'s router bias, n_expert values on the host: no row picks them.
+inline void bar_first_token_experts(float* bias, int n_expert, int layer) {
+    for (const auto& [l, e] : kFirstTokenExperts)
+        if (l == layer && e < n_expert) bias[e] = -1e9f;
+}
+
 }  // namespace basalt::models::deepseek41

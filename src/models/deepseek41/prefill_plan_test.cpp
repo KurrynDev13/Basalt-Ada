@@ -1,4 +1,5 @@
 // src/models/deepseek41/prefill_plan_test.cpp - the prompt chunk choice and the cache give-back rule (host only).
+#include "models/deepseek41/first_token_experts.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <cstdio>
@@ -674,6 +675,21 @@ int main() {
         nd.native_experts = true;                              // some layer runs the MMQ products: none
         CHECK(stq_ahead_bytes(nd, kMaxChunk) == 0);
         CHECK(workspace_bytes(sd, kMaxChunk) == fixed_bytes(sd, kMaxChunk) + per_token_bytes(sd) * (uint64_t) kMaxChunk);   // no plan counts the buffer
+    }
+
+    // --short-text-guard: the bias the router gets
+    {
+        using namespace basalt::models::deepseek41;
+        float bias[400] = {};
+        bar_first_token_experts(bias, 400, 15);
+        CHECK(has_first_token_experts(15) && bias[355] < -1e8f && bias[354] == 0.0f);
+        float two[400] = {};
+        bar_first_token_experts(two, 400, 29);
+        CHECK(two[18] < -1e8f && two[243] < -1e8f);
+        float none[400] = {};
+        bar_first_token_experts(none, 400, 14);
+        CHECK(!has_first_token_experts(14));
+        for (float v : none) CHECK(v == 0.0f);
     }
 
     if (g_fail) return 1;

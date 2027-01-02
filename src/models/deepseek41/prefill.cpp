@@ -906,8 +906,11 @@ private:
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
+                const float* own = bias;
+                if (short_text && !embd) bias = m_.guarded_bias(il);
                 const float* nx = cd.normed + (size_t) rf * n;
                 route_tokens(m_, il, nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st, Tf >= 256 && n % 32 == 0);
+                if (bias != own && pos0 + rf == 0) router_select(cd.rlogits, own, 1, ra, cd.ids, cd.rw, st);   // its first token keeps them
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
