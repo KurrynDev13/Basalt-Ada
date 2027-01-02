@@ -120,10 +120,13 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. Each laye
 ### Two chunks a pass
 
 Two chunks that share a pass ([DeepSeek V4.1](../models/deepseek41.md)) go through the same kernels as one. Three things move the rounding:
-the chunks' width, which experts share a launch, and the order a token's experts are added in. Prompts of 28,000 tokens from 36 texts,
-4,608 scored tokens after them, 1214 UD-IQ1_M, against the build that read one chunk a pass (up to 8,192 rows there, 13,471 to 14,336 here), with
+the chunks' width, which experts share a launch, and the order a token's experts are added in. Prompts of 28,000 tokens from 24 texts,
+96 scored tokens after each, 1214 UD-IQ1_M, against the build that read one chunk a pass (up to 8,192 rows there, 13,952 here), with
 `--diag-tier-frozen --diag-tier-vram 6 --diag-tier-ram 110` so that decode computes every expert in the same place:
-PPL 2.0930 -> 2.0860 (ratio 0.9967, 95% CI by text 0.9916 to 1.0013), mean KL 0.0091, the same top token in 97.5% of positions.
+PPL 2.1869 -> 2.1650 (ratio 0.9900, 95% CI by text 0.9852 to 0.9948), the same top token in 97.0% of positions (96.0 to 98.0). The top
+token is the text's own in 80.90% -> 81.12% of positions (paired +0.22 points, -0.17 to +0.56). With other splits of the chunks (13,471
+to 14,336 rows), 36 texts and 4,608 scored tokens: PPL ratio 0.9967 (0.9916 to 1.0013), mean KL 0.0091. Not scored against BF16: the
+suite's chunks are shorter than a pair.
 
 ## Verify windows
 
