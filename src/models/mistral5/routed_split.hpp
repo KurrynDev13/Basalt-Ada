@@ -255,4 +255,31 @@ inline bool routed_first(int rows, bool measured, bool ahead) {
     return !measured && rows > kPromptChunkFrom && rows <= (ahead ? kRoutedTry : kRoutedTryLean);
 }
 
+/// How long a read's layers took: the last of each length and way. routed_pays() weighs waits, which near a tie says little about the time.
+struct WayTimes {
+    static constexpr int kWidth = 2048, kSteps = 8;
+    // The keys before a read cost it time too, so a pass is not compared with a read further in by more than this, nor a routed read with one
+    // further back. Two chunks: a long prompt's one routed chunk does not put the last pass out of reach.
+    static constexpr int64_t kNear = 32768;
+    static constexpr double kClear = 1.02;      // a pass's interval ends before its last layer's mixer, a routed read's after it
+    struct Seen { int rows = 0; double ms = 0; int64_t pos = 0; };
+    Seen pass[kSteps], routed[kSteps];
+    static int step(int rows) { return std::clamp((rows - 1) / kWidth, 0, kSteps - 1); }
+    void saw(bool was_routed, int rows, double ms, int64_t pos) {
+        if (rows > 0 && rows <= kWidth * kSteps && ms > 0) (was_routed ? routed : pass)[step(rows)] = {rows, ms, pos};
+    }
+    /// Whether a pass is known to read the `rows` rows from position `pos` on faster than a routed read. A longer read, or one further in,
+    /// takes no less time, and a longer one no more a row: that bounds the pass from above and the routed read from below. The time of the
+    /// way not taken fades by 1/200, so one that was held up is measured again in time.
+    bool pass_wins(int rows, int64_t pos) {
+        Seen& p = pass[step(rows)];
+        Seen& r = routed[step(rows)];
+        if (p.rows <= 0 || r.rows <= 0 || p.pos + kNear < pos || r.pos > pos + kNear) return false;
+        const double at_most = p.ms * std::max(1., (double) rows / p.rows), at_least = r.ms * std::min(1., (double) rows / r.rows);
+        const bool wins = at_least > kClear * at_most;
+        (wins ? r : p).ms *= 0.995;
+        return wins;
+    }
+};
+
 }  // namespace basalt::models::mistral5

@@ -87,10 +87,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   card's copies counts among them. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
   the engine has only a pass's time to go by, which holds the copies too: so the first read of 321 to 6,144 rows (4,096 on a
   card without room for experts ahead) is tried as one, once the pool has computed anything, as in a first reply of more than one token.
-  A length the estimate refuses is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of
-  RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up
-  its place for it: with less left the log says so and every read copies the off-card experts in. So does every read of a start
-  that held all experts on the card, also when the KV later takes some of their places, and of a card that shares the host's memory.
+  Past 1,024 rows, where both ways have read about that length, not far apart in the conversation, and the pass took less time, the read
+  is a pass. A length refused is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of RAM, which
+  the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up its place for it:
+  with less left the log says so and every read copies the off-card experts in. So does every read of a start that held all experts on the
+  card, also when the KV later takes some of their places, and of a card that shares the host's memory.
   A layer the driver did not page-lock is routed too, its copies timed by themselves. What the driver still backs is asked first: where
   that is less than the routed reads page-lock at the start, or a driver that refused a layer does not tell, the reads stay passes. The
   log gives the reason whenever they do.

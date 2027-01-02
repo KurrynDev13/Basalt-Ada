@@ -179,6 +179,44 @@ int main() {
     check(!routed_first(kPromptChunkFrom, false, true), "a short one is not");
     check(!routed_first(500, true, true), "once measured, the estimate decides");
 
+    WayTimes w;
+    w.saw(false, 16384, 2100, 0);
+    check(!w.pass_wins(16384, 0), "one way alone is no comparison");
+    w.saw(true, 16384, 2356, 0);
+    check(w.pass_wins(16384, 0) && !w.pass_wins(8192, 0), "the slower way is left at its length, not at another");
+    int refused = 1;
+    while (refused < 100 && w.pass_wins(16384, 0)) ++refused;
+    check(refused > 16 && refused < 32, "and tried again after a while");
+    w.saw(true, 16384, 2000, 0);
+    int taken = 0;
+    while (taken < 100 && !w.pass_wins(16384, 0)) ++taken;
+    check(taken > 4 && taken < 16, "the faster one stays, but a pass that was held up is measured again");
+    w = {};
+    w.saw(false, 5175, 1500, 0), w.saw(true, 4097, 1300, 0);
+    check(!w.pass_wins(4600, 0), "a longer pass and a shorter routed read: a row's time alone would mislead");
+    w.saw(true, 4097, 1600, 0);
+    check(w.pass_wins(4600, 0), "slower although shorter");
+    w = {};
+    w.saw(false, 4400, 1400, 0), w.saw(true, 6000, 1800, 0);
+    check(!w.pass_wins(5000, 0), "a longer routed read, little slower, settles nothing");
+    w.saw(true, 6000, 2600, 0);
+    check(w.pass_wins(5000, 0), "a shorter pass and a longer routed read: each scaled by the rows");
+    w = {};
+    w.saw(false, 16384, 2100, 0), w.saw(true, 16384, 2356, 65536);
+    check(!w.pass_wins(16384, 0), "a routed read far into a conversation says nothing about one at its start");
+    check(!w.pass_wins(16384, 65536), "nor a pass at the start about one there");
+    w.saw(true, 16384, 2356, 8192);
+    check(w.pass_wins(16384, 4096), "near enough");
+    w.saw(true, 16384, 2356, 16384);
+    check(w.pass_wins(16384, 32768) && w.pass_wins(16384, 0), "one routed chunk of a long prompt does not end the comparison");
+    w.saw(false, 16384, 2100, 131072), w.saw(true, 16384, 2356, 0);
+    check(w.pass_wins(16384, 65536), "a pass further in and a routed read further back bound it all the more");
+    w.saw(true, 16384, 2130, 0);
+    check(!w.pass_wins(16384, 0), "1% is no clear answer");
+    w = {};
+    w.saw(false, 2048, 400, 0), w.saw(true, 2049, 600, 0), w.saw(true, 20000, 9000, 0);
+    check(!w.pass_wins(2048, 0) && !w.pass_wins(2049, 0) && !w.pass_wins(16384, 0), "each step by itself, and no read longer than a chunk");
+
     // a pass's copies have their own time: 10,034 rows on a fast link, 121 copies of 0.096 ms and 1.3 us a row, 26 ms a layer, against a
     // pass of 21 ms
     const double split = 121 * 0.096, card = 10034 * 0.0013;

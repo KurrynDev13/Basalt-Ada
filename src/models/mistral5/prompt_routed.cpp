@@ -212,8 +212,9 @@ bool PromptPath::routed_pays(int rows) {
         if (cudaEventQuery(pass_ev_[1]) != cudaSuccess || cudaEventElapsedTime(&ms, pass_ev_[0], pass_ev_[1]) != cudaSuccess) {
             cudaGetLastError();
         } else if (ms > 0) {
+            if (timed_rows_ > kPromptChunkFromSlices) ways_.saw(timed_routed_, timed_rows_, ms, timed_pos_);   // as they are asked for below
             const double each = (double) ms / timed_rows_ / g.n_moe;
-            pass_ms_ = pass_ms_ > 0 ? std::min(pass_ms_, each) : each;
+            if (!timed_routed_) pass_ms_ = pass_ms_ > 0 ? std::min(pass_ms_, each) : each;
         }
         timed_rows_ = 0;
     }
@@ -252,6 +253,8 @@ bool PromptPath::routed_pays(int rows) {
     if (pass_ms_ > 0 && rows > card_rows_) card = std::min(card, pass_ms_);
     if (card > 0) card *= (double) rows * g.n_moe;
     judged_ = mistral5::routed_pays(split, card, copies);
+    // a shorter read refused may run as windows: no pass would be timed
+    if (judged_ && rows > kPromptChunkFromSlices && ways_.pass_wins(rows, pos_)) return judged_ = false;
     if (!judged_ && routed_first(rows, card_rows_ > 0, routed_stage_.ahead_most > 0)) {
         judge_routed();   // a trial: what it measures decides over the next chunk, also one as long
         return true;
@@ -521,7 +524,11 @@ void PromptPath::cpu_merge(float* out, cudaStream_t st) {
         cudaStreamWaitEvent(st, behind_ev_, 0);
         routed_products(std::exchange(behind_layer_, -1), behind_rows_, out, st);
     }
-    if (!cpu_pending_) return;
+    const auto timed = [&] {   // the read's last layer: what the whole of it took
+        if (pass_timed_ && timed_routed_ && r_layers_ && r_layers_ % (uint64_t) m_.geo().n_moe == 0 && cudaEventRecord(pass_ev_[1], st) == cudaSuccess)
+            timed_rows_ = products_rows_;
+    };
+    if (!cpu_pending_) return timed();
     cpu_pending_ = false;
     const double ms = cpu_fut_.get();
     if (units_ > 0) job_ms_ = routed_retimed(job_ms_, ms, units_);
@@ -535,6 +542,7 @@ void PromptPath::cpu_merge(float* out, cudaStream_t st) {
     }
     late_.clear();
     cpu_n_ = 0;
+    timed();
 }
 
 }  // namespace basalt::models::mistral5

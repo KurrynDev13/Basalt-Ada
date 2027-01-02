@@ -42,6 +42,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
     const bool tail = !grouped && rows <= from;
+    prompt_->stands_at(pos0);
     if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err, 0, left)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
