@@ -7,6 +7,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
 - [Flash-Next EXL3 packs](exl3.md): the expert format, kernel parity, and measured quality and speed.
 - [DeepSeek-V4.1-Flash](deepseek41.md): stages, the prompt path, verify windows, quality against its BF16 reference and the lossy
   routing flags.
+- [DeepSeek-V4.1-Flash prompt replay](deepseek41-prompt-replay.md): `--prompt-replay`, its cost against the exact read and its speed.
 - [Calibrated NVFP4 packs](calibrated-nvfp4.md): routed experts rounded against their inputs' statistics (weighted scales, GPTQ error
   feedback, on the GPU), how to build one, and what it buys Qwen4-35B-A3B.
 - [Qwen3.8-27B](qwen38-27b.md): the dense stack's roundings and quality against its BF16 reference.

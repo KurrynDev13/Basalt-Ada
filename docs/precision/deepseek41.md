@@ -117,6 +117,11 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. Each laye
 - After skipping rows toward a read's end, state can be saved and a reply decoded from 128 positions before that end onward. A read
   that gave way sooner can go on only to that end or a later one.
 
+### Prompt replay
+
+`--prompt-replay` (off by default, **changes output**) runs layers 20 to 39 on a read's last 136 positions only:
+[how it works, its cost and its speed](deepseek41-prompt-replay.md).
+
 ## Verify windows
 
 `--spec` runs up to 8 rows at once (the default; 6 with `--suffix-draft 0`). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at

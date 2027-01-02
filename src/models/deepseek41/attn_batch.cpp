@@ -71,7 +71,7 @@ Sizes sizes(CacheFormat f, int adapter_rank, prefillp::AttnPieces piece = {}) {
     return z;
 }
 // per token of the chunk: positions, window bounds, both visible-row limits, top-k ids and count, candidates and count
-constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
+constexpr size_t kTokenBytes = 4 * (7 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
@@ -120,9 +120,9 @@ public:
                   alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) &&
                   alloc(&wbnd_, z.wbnd) && alloc(&stage_, z.stage) &&
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
-                  alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
+                  alloc(&d_pos_buf_, 7 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
-                  cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
+                  cudaHostAlloc((void**) &h_pos_, 7 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
                   cudaEventCreateWithFlags(&pos_copied_, cudaEventDisableTiming) == cudaSuccess;
         if (ok && z.ad_z > 0) ok = alloc(&ad_z_, z.ad_z);
         if (ok) {
@@ -193,6 +193,12 @@ public:
 
     float* adapter_scratch() const override { return ad_z_; }
 
+    void window_floor(int64_t floor, int layer) override {
+        if (floor != floor_) chunk_n_ = 0;   // the clipped bounds are of the old floor: the next call uploads again
+        floor_ = floor;
+        floor_layer_ = layer;
+    }
+
     void rebind(const AttnCaches& caches) override {
         detach();
         c_ = caches;
@@ -241,13 +247,16 @@ private:
             n[t] = p - start[t] + 1;
             l1[t] = p + 1;
             l2[t] = (p + 1) / 2;
+            const int32_t cs = p >= floor_ ? (int32_t) std::max<int64_t>(start[t], floor_) : start[t];
+            pos[5 * T + t] = cs;
+            pos[6 * T + t] = p - cs + 1;
         }
         d_pos_ = d_pos_buf_;
         d_start_ = d_pos_ + T;
         d_n_ = d_start_ + T;
         d_lim_[0] = d_n_ + T;
         d_lim_[1] = d_lim_[0] + T;
-        cudaMemcpyAsync(d_pos_buf_, h_pos_, (size_t) 5 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_pos_buf_, h_pos_, (size_t) 7 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
         cudaEventRecord(pos_copied_, st);
         pos_live_ = true;
         chunk_pos0_ = pos0;
@@ -438,12 +447,14 @@ private:
             return false;
         }
         const int ix = at_ + s0;   // the sub-chunk's first row in the arrays of the uploaded chunk
-        const int32_t *d_pos = d_pos_ + ix, *d_start = d_start_ + ix, *d_n = d_n_ + ix;
+        const bool clip = floor_ > 0 && il >= floor_layer_;   // the second pair of window bounds starts at the floor
+        const int32_t *d_pos = d_pos_ + ix, *d_start = (clip ? d_pos_ + 5 * (size_t) chunk_n_ : d_start_) + ix,
+                      *d_n = (clip ? d_pos_ + 6 * (size_t) chunk_n_ : d_n_) + ix;
         const int32_t* d_lim = ratio ? d_lim_[ratio == 2 ? 1 : 0] + ix : nullptr;
         const int64_t p0 = pos0 + s0, pos_last = p0 + S - 1;
         uint8_t* ring = (*c_.ring)[(size_t) il];
 
-        const int64_t lo = std::max<int64_t>(0, p0 - (kWindow - 1));
+        const int64_t lo = std::max<int64_t>({0, p0 - (kWindow - 1), clip && p0 >= floor_ ? floor_ : 0});
         window_stage_copy(ring, (uint8_t*) stage_, kStageSlots, lo, (int) (p0 - lo), c_.format, stream);
         kv_window_stage(kvraw, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, c_.freq[kind], (uint8_t*) stage_, kStageSlots, ring,
                         std::max(0, S - kWindowSlots), c_.format, stream);
@@ -531,6 +542,8 @@ private:
     int64_t chunk_pos0_ = -1;
     int chunk_n_ = 0;
     int at_ = 0;   ///< the running call's first row in the uploaded chunk
+    int64_t floor_ = 0;
+    int floor_layer_ = 0;
     Fixed fixed_[2];
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
