@@ -44,7 +44,7 @@ constexpr size_t kFileBanks = 4;                   // two for read-ahead, two fo
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
-constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
+constexpr int kShareRows = 2048;                   // rows a layer of a short read, or of an STQ pack's read, may compute on the CPU
 constexpr int kCpuShareRows = 12288;               // pre-allocated pinned CPU output rows for heterogeneous prefill
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
@@ -378,7 +378,7 @@ struct StqPeerItem {
     bool from_ram = true;  ///< false when offloading a main-VRAM expert to an idle split partner
 };
 
-/// How many of a short STQ read's experts the CPU takes, fewest rows first (`rows`: their row counts, ascending), out of
+/// How many of an STQ chunk's experts the CPU takes, fewest rows first (`rows`: their row counts, ascending), out of
 /// `off_card` that are not on the card. It stops where the pool's work would outlast the copies of those left. A job of up
 /// to `job_rows` rows costs one decode of the weights plus a little a row; kStqStagedWork is what one worker does of that
 /// while one expert is staged and computed on the card.

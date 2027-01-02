@@ -45,7 +45,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K
   round activations differently). So which experts are resident can change a token.
-  An all-STQ pack's short prompt chunks compute experts with few rows on the CPU, so there the worker count can change a token too.
+  An all-STQ pack's prompt chunks compute experts with few rows on the CPU, so there the worker count can change a token too.
   A long chunk's experts copied ahead of a layer follow the chunk before, and one copied ahead is computed on the card where the
   CPU would have taken it. No clock enters: the split is the same for the same prompt in the same chunks with the same experts
   on the card, the same room for the buffer and the workspace kept open between the chunks.
