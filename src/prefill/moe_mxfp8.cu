@@ -667,6 +667,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     for (int mt = 0; mt < LiveMT; ++mt)
                         ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
                               smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
+                    // MXFP4 weights: each 32 inputs sum in FP16 with the weights halved, so that no sum overflows (at most
+                    // 32 x 448 x 3 = 43,008). The activation scale takes the factor of 2: block_scale's is at most 2^120.
                     constexpr float kUnhalve = W4 ? 2.0f : 1.0f;
                     float fa0[LiveMT], fa1[LiveMT];
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 890

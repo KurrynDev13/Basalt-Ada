@@ -39,7 +39,7 @@ double e4m3_d(uint8_t b) {
 constexpr double kW4Tol = 2e-5;
 double w4_rel(double err, double sum, double) { return err / std::max(1.0, std::abs(sum)); }
 #else
-constexpr double kW4Tol = 5e-4;   // two rounded FP16 sums can reach about 1e-3 at worst; 2.3e-4 seen here
+constexpr double kW4Tol = 5e-4;   // one FP16 sum of 32 terms; 1.4e-4 seen here
 double w4_rel(double err, double, double mag) { return err / std::max(1e-30, mag); }
 #endif
 double ue8m0_d(uint8_t u) {
