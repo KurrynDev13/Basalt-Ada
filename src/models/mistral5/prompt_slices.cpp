@@ -1,4 +1,4 @@
-// src/models/mistral5/prompt_slices.cpp - prompt reads whose experts are staged in slices (--prompt-tight-staging).
+// src/models/mistral5/prompt_slices.cpp - prompt reads whose experts are staged in slices.
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/expert_tier.hpp"
@@ -28,25 +28,19 @@ uint64_t sliced_pass_bytes(const Geometry& g, int64_t rows, int n) {
 }  // namespace
 
 bool PromptPath::can_slice() const {
-    return prompt_tight_staging() && boundary_ < 0 && m_.tier()->peers().empty() &&
-           all_mxfp4(m_.pack().experts, m_.geo().n_moe);
+    return boundary_ < 0 && m_.tier()->peers().empty() && all_mxfp4(m_.pack().experts, m_.geo().n_moe);
 }
 
 // A pass of several chunks copies each slice once for all of them, and the copies are most of a chunk's time. The plan with
 // the fewest passes over the read, then the widest slice (small ones cost copy calls and overlap), then the widest chunk (less
-// of the dense work's overhead). One chunk of the width and slices begin() found always fits.
-bool PromptPath::plan_slices(int64_t read, int& pass, std::string& err) {
+// of the dense work's overhead).
+std::vector<PromptPath::SlicePlan> PromptPath::slice_plans(int64_t read, int rows, int most) const {
     const Geometry& g = m_.geo();
-    core::ExpertTier* tier = m_.tier();
     const uint64_t slot = m_.stage_slot();
-    struct Plan {
-        int slice, w, n, passes;
-        uint64_t need, staging, run;   // its bytes, and the two large blocks among them
-    };
-    std::vector<Plan> plans;
-    for (int w = rows_; w >= kMinChunk; w -= kMinChunk) {
+    std::vector<SlicePlan> plans;
+    for (int w = rows; w >= std::min(rows, slice_floor_); w -= kMinChunk) {
         const uint64_t base = work_bytes(w) + kMargin - layout_savings(w);
-        for (int slice = slice_; slice >= kMinSlice; slice /= 2) {
+        for (int slice = most; slice >= kMinSlice; slice /= 2) {
             const uint64_t staging = (uint64_t) banks_ * slice * slot;
             for (int n = (int) std::min<int64_t>(limit_, (read + w - 1) / w); n >= 1; --n) {
                 const uint64_t run = n > 1 ? (uint64_t) n * w * g.n_used * g.n_latent * 4 : 0;
@@ -55,9 +49,23 @@ bool PromptPath::plan_slices(int64_t read, int& pass, std::string& err) {
             }
         }
     }
-    std::sort(plans.begin(), plans.end(), [](const Plan& a, const Plan& b) {
+    std::sort(plans.begin(), plans.end(), [](const SlicePlan& a, const SlicePlan& b) {
         return std::tie(a.passes, b.slice, b.w, a.n) < std::tie(b.passes, a.slice, a.w, b.n);
     });
+    return plans;
+}
+
+bool PromptPath::slices_shorten(int64_t read, int rows, int64_t pass_rows, uint64_t avail) const {
+    const core::ExpertTier* tier = m_.tier();
+    for (const SlicePlan& p : slice_plans(read, rows, kSlice))
+        if (blocks_need(p.need, avail, tier->lent_bytes(), tier->free_floor(), p.staging, p.run) <= avail)
+            return slices_pay(read, pass_rows, (int64_t) p.n * p.w);
+    return false;
+}
+
+// One chunk of the width and slices begin() found always fits.
+bool PromptPath::plan_slices(int64_t read, int& pass, std::string& err) {
+    core::ExpertTier* tier = m_.tier();
     uint64_t avail = 0;
     const auto look = [&] {
         size_t free_b = 0, total_b = 0;
@@ -68,7 +76,7 @@ bool PromptPath::plan_slices(int64_t read, int& pass, std::string& err) {
     };
     bool known = look();
     uint64_t refused = UINT64_MAX;   // a lend that failed: nothing as large is asked for again
-    for (const Plan& p : plans) {
+    for (const SlicePlan& p : slice_plans(read, rows_, slice_)) {
         if (!known) break;
         const auto need = [&] { return blocks_need(p.need, avail, tier->lent_bytes(), tier->free_floor(), p.staging, p.run); };
         if (const uint64_t ask = need(); ask > avail) {

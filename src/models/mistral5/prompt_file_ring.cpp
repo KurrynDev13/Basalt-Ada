@@ -41,10 +41,10 @@ void PromptFileRing::begin_pass() {
     taken_ = issued_ = group_ = 0;
 }
 
-void PromptFileRing::add(int layer, const Expert& x) {
-    if (batches_.empty() || batches_.back().layer != layer || batches_.back().n == kBatch) {
+void PromptFileRing::add(int unit, const Expert& x) {
+    if (batches_.empty() || batches_.back().unit != unit || batches_.back().n == kBatch) {
         batches_.emplace_back();
-        batches_.back().layer = layer;
+        batches_.back().unit = unit;
     }
     Batch& b = batches_.back();
     b.experts[(size_t) b.n++] = x;
@@ -63,7 +63,7 @@ bool PromptFileRing::fill(Copies& copies, bool wait, std::string& err) {
         for (size_t s = group_; s < issued_; ++s)
             for (int i = 0; i < batches_[s].n; ++i)
                 if (states_[place(s, i)].load(std::memory_order_acquire) == core::FileReads::State::Pending) return true;
-        std::string later;   // take() tells it, for the layer whose expert it is
+        std::string later;   // take() tells it, for the unit whose expert it is
         (void) reads_->wait(later);
     }
     group_ = issued_;
@@ -88,18 +88,18 @@ bool PromptFileRing::fill(Copies& copies, bool wait, std::string& err) {
     return true;
 }
 
-bool PromptFileRing::take(int layer, Copies& copies, std::string& err) {
-    if (taken_ < batches_.size() && batches_[taken_].layer < layer) {
-        err = "layer " + std::to_string(batches_[taken_].layer) + "'s experts from the pack file were left out";
+bool PromptFileRing::take(int unit, Copies& copies, std::string& err) {
+    if (taken_ < batches_.size() && batches_[taken_].unit < unit) {
+        err = "staging unit " + std::to_string(batches_[taken_].unit) + "'s experts from the pack file were left out";
         return false;
     }
-    while (taken_ < batches_.size() && batches_[taken_].layer == layer) {
+    while (taken_ < batches_.size() && batches_[taken_].unit == unit) {
         if (!fill(copies, /*wait=*/true, err)) return false;
         const Batch& b = batches_[taken_];
         landed_.clear();
         for (int i = 0; i < b.n; ++i) {
             if (std::string why; !reads_->wait_one(states_[place(taken_, i)], why)) {
-                err = "layer " + std::to_string(layer) + ": " + why;
+                err = "staging unit " + std::to_string(unit) + ": " + why;
                 return false;
             }
             const Expert& x = b.experts[(size_t) i];

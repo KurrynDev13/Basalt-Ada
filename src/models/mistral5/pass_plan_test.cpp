@@ -28,6 +28,7 @@ using basalt::models::mistral5::protect_loan;
 using basalt::models::mistral5::room_after;
 using basalt::models::mistral5::room_chunks;
 using basalt::models::mistral5::rows_to_come;
+using basalt::models::mistral5::slices_pay;
 using basalt::models::mistral5::staging_need;
 using basalt::models::mistral5::tier_can_lend_for_prompt;
 using basalt::models::mistral5::whole_rest;
@@ -79,6 +80,13 @@ int main() {
     expect(prompt_chunk_from_routed(128, 512, W), 225, "a quarter of them");
     expect(prompt_chunk_from_routed(29 * 128, 29 * 512, W), 225, "the same with the drafter's layer on both sides");
     expect(prompt_chunk_from_routed(256, 512, W), 320, "half of them: as any read");
+    // slices for the staging of whole layers: where they save a third of the read's passes
+    expect(slices_pay(967126, 2 * 2048, 10 * 4096), true, "a tenth of the passes");
+    expect(slices_pay(480000, 48000, 80000), true, "6 passes for 10");
+    expect(slices_pay(480000, 48000, 72000), false, "7 passes for 10");
+    expect(slices_pay(3000, 4096, 40960), false, "one pass either way");
+    expect(slices_pay(5000, 4096, 40960), true, "one pass for two");
+    expect(slices_pay(5000, 4096, 0), false, "no sliced pass fits");
     // 14,336 experts, 512 a layer
     expect(prompt_peer_resident(10752, 14336, 128, 512), true, "75% on the cards, 25% of a layer on the peers");
     expect(prompt_peer_resident(10751, 14336, 128, 512), false, "one expert short on the cards");

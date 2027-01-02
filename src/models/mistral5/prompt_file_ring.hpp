@@ -13,8 +13,8 @@
 
 namespace basalt::models::mistral5 {
 
-/// The experts of a pass go through it in the order the layers take them, in batches of one layer each; batch i reads into bank
-/// i % banks. So a layer's reads start while the layers before it are computed, as far ahead as the banks go.
+/// The experts of a pass go through it in the order the staging units (a layer, or a slice of one) take them, in batches of one unit
+/// each; batch i reads into bank i % banks. So a unit's reads start while the units before it are computed, as far ahead as the banks go.
 class PromptFileRing {
 public:
     static constexpr int kBatch = 8;   ///< the most experts of a bank
@@ -23,7 +23,7 @@ public:
 
     struct Expert {
         uint64_t at = 0, bytes = 0;    ///< its place in the file
-        int k = 0;                     ///< its slot in the layer's staging
+        int k = 0;                     ///< its slot in the unit's staging
     };
     /// An expert that landed in a bank.
     struct Landed {
@@ -62,17 +62,17 @@ public:
 
     /// Starts a pass with nothing to read. What a pass before it read ahead and did not take is dropped.
     void begin_pass();
-    /// One more expert of the pass, the layers in order.
-    void add(int layer, const Expert& x);
+    /// One more expert of the pass, the units in order.
+    void add(int unit, const Expert& x);
     /// Starts reads into the banks that are free, without waiting.
     void read_ahead(Copies& copies);
-    /// Queues the copies of all the layer's experts, each bank's as soon as it landed, and reads on into the banks that come free.
+    /// Queues the copies of all the unit's experts, each bank's as soon as it landed, and reads on into the banks that come free.
     /// False when an expert could not be read or copied; begin_pass() or close() then clears what is still out.
-    bool take(int layer, Copies& copies, std::string& err);
+    bool take(int unit, Copies& copies, std::string& err);
 
 private:
     struct Batch {
-        int layer = 0, n = 0;
+        int unit = 0, n = 0;
         std::array<Expert, kBatch> experts{};
     };
     /// The largest expert in whole pages, and one more for a start inside a page.

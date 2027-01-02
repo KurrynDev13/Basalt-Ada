@@ -426,7 +426,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     banks_ = boundary_ >= 0 ? 1 : 2;
     const auto savings = [&] { return layout_savings(rows_); };
     sliced_ = false;
-    slice_ = kSlice;
+    slice_ = kSlice, slice_floor_ = kMinChunk;
     // Slices are what a card short of memory reads in, and their width sets the passes over the experts: they count the
     // buffers as laid out. Otherwise the full budget is kept, as at the start's placement.
     const auto own_bytes = [&] { return work_bytes(rows_) + kMargin - (sliced_ ? savings() : 0); };
@@ -460,6 +460,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (direct_staging || boundary_ >= 0 || routed_ || sliced_) return 0;
         return scan_fork_align256(ExpertBufs::hidden_bytes(g, rows_)) +
                scan_fork_align256((uint64_t) rows_ * g.n_used * g.n_latent * sizeof(float));
+    };
+    // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
+    // the other chunks' streams fit beside what the buffers take.
+    const auto pass_fits = [&](uint64_t free_b) {   // the chunks of a pass over whole layers in the free bytes and the loan
+        const uint64_t held = tier->free_floor() + own - savings() + banks_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
+        return room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
     };
     uint64_t extra = pass_extra(rows_);
     bool reserve_scan_fork = true;
@@ -510,7 +516,18 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         const uint64_t need = prompt_need(own, sav_credit, loan_extra, staging, most > 0 ? staging + kStageRoom : 0, avail,
                                           lent_b, tier->free_floor(), direct_staging);
-        if (avail >= need) break;
+        if (avail >= need) {
+            // Chunks were narrowed or left out for want of room, most of which the staging of two whole layers takes.
+            const bool cut = shared && !routed_ && !sliced_ && (rows_ < want || extra < pass_extra(rows_));
+            if (!cut || most <= kSlice || !can_slice()) break;
+            slice_floor_ = std::min(want, kMinPassChunk);
+            if (!slices_shorten(std::max(total_rows, left), want, (int64_t) pass_fits(free_b) * rows_, avail)) break;
+            sliced_ = true, staged_layers = 0, tail_rows = 0;
+            rows_ = want, fit_ = kMaxChunk;
+            own = own_bytes(), extra = 0;
+            round = -1;
+            continue;
+        }
         if (boundary_ < 0 && m_.reclaim_idle_kv(nullptr, 0, idle_kv_prompt_need_vram(need, lent_b), tier->free_floor(), false)) {
             round = -1;
             continue;
@@ -613,7 +630,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             round = -1;
             continue;
         }
-        if (!lent && !sliced_ && !brief && tier->most_off_without_ext(NL) > kSlice && can_slice()) {   // a layer in slices: the staging no longer grows with the experts
+        // a layer in slices: the staging no longer grows with the experts
+        if (!lent && !sliced_ && !brief && tier->most_off_without_ext(NL) > kSlice && can_slice()) {
             sliced_ = true, staged_layers = 0;   // (the riding piece's stream is given up by here: a sliced pass has none)
             rows_ = want, fit_ = kMaxChunk;   // the widest sliced chunk is still to be found
             own = own_bytes(), extra = 0;
@@ -656,11 +674,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
-        // the other chunks' streams fit beside what the buffers take.
-        const uint64_t held = tier->free_floor() + own - savings() + banks_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
-        free_b += tier->lent_bytes();
-        pass = room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
+        pass = pass_fits(free_b + tier->lent_bytes());
     }
     if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/false) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
@@ -849,8 +863,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
                           (unsigned long long) (untouched >> 20));
     if (selective_ && stage_n_ > 0 && tier->reads_open()) open_chosen();
-    if (files && !sliced_) open_files();   // (its reads go by whole layers: slices copy from the mapped file)
-    file_on_ = files > 0 && !sliced_ && file_ring_.is_open();
+    if (files) open_files();
+    file_on_ = files > 0 && file_ring_.is_open();
     up_h_ = std::move(up), dn_h_ = std::move(dn);
     if (!write_tables(st) || (routed_ && cudaStreamSynchronize(copy_) != cudaSuccess)) {   // (a routed read fills on `st` what `copy_` clears)
         free_all();
@@ -975,7 +989,7 @@ bool PromptPath::issue(int u, int rows, cudaStream_t st, std::string& err) {
         batch_src_.push_back(x.host);
         batch_len_.push_back(x.bytes);
     };
-    if (file_on_) read_files(l);   // they land while the RAM tier's go over the link
+    if (file_on_) read_files(u);   // they land while the RAM tier's go over the link
     for (Staged& x : staged) {
         if (!x.host) continue;
         if (x.ready) {
@@ -1051,7 +1065,7 @@ bool PromptPath::issue(int u, int rows, cudaStream_t st, std::string& err) {
             flush_copies(cudaMemcpyHostToDevice, copy_);
         }
     }
-    if (file_on_ && !copy_files(l, st, err)) return false;
+    if (file_on_ && !copy_files(u, st, err)) return false;
     cudaEventRecord(copied_[b], copy_);
     return true;
 }

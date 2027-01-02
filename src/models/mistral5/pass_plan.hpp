@@ -114,6 +114,14 @@ inline uint64_t staging_need(uint64_t need, uint64_t avail, uint64_t loan, uint6
 /// overhead, so at this width the planner trims pass streams before halving further.
 inline constexpr int kMinPassChunk = 2048;
 
+/// Whether a read of `read` rows takes its passes in slices of `sliced` rows over whole layers' staging of `whole` rows a pass: both
+/// copy every expert off the card in once a pass, but slices copy while their own products run and not beside the dense blocks,
+/// so they have to save a third of the passes.
+inline bool slices_pay(int64_t read, int64_t whole, int64_t sliced) {
+    const auto passes = [&](int64_t rows) { return (read + std::max<int64_t>(rows, 1) - 1) / std::max<int64_t>(rows, 1); };
+    return sliced > 0 && 3 * passes(sliced) <= 2 * passes(whole);
+}
+
 /// Full-width chunks a pass targets at chunk width `chunk` (capped by `max_pass` and by the pass span
 /// `pass_limit * max_chunk` when `chunk < max_chunk`).
 inline int pass_target_chunks(int total_rows, int chunk, int max_chunk, int pass_limit, int max_pass, int tail_rows,
