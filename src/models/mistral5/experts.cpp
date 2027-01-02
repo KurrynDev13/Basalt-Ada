@@ -1,9 +1,11 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/decode_copies.hpp"
+#include "models/mistral5/experts_diag.hpp"
 #include "models/mistral5/experts_learn.hpp"
 
 #include "basalt/core/doorbell_nap.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -91,10 +93,83 @@ struct TierExperts::Impl {
     std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
     std::thread server;
     core::DoorbellNap nap;
+    DoorbellDiagState diag;
+    std::atomic<bool> off_diag{false};
+    std::atomic<bool> has_error{false};
+    bool visit_reads_diag = false;
     mutable std::mutex err_mu;
     std::string error;
 
+    static std::mutex& live_mu() {
+        static std::mutex mu;
+        return mu;
+    }
+    static Impl*& live_impl() {
+        static Impl* p = nullptr;
+        return p;
+    }
+
+    static void diag_live(std::FILE* f) {
+        DoorbellSnapshot snap;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(live_mu());
+            Impl* p = live_impl();
+            if (p != nullptr && p->bell != nullptr) {
+                const uint32_t r = std::atomic_ref<uint32_t>(p->bell->ring).load(std::memory_order_acquire);
+                const uint32_t t = std::atomic_ref<uint32_t>(p->bell->ticket).load(std::memory_order_relaxed);
+                const uint32_t d = std::atomic_ref<uint32_t>(p->bell->done).load(std::memory_order_acquire);
+                const uint32_t a = std::atomic_ref<uint32_t>(p->bell->abort).load(std::memory_order_acquire);
+                const int lost = p->pd ? p->pd->lost() : 0;
+                snap = capture_doorbell_snapshot(p->diag, r, t, d, a, p->nap.napping(), p->nap.parked(),
+                                                 p->nap.wakes_relaxed(), p->off_diag.load(std::memory_order_relaxed),
+                                                 p->visit_reads_diag, p->has_error.load(std::memory_order_acquire), lost);
+                ok = true;
+            }
+        }
+        if (ok && f != nullptr) {
+            const std::string line = format_doorbell_stall_line(snap);
+            std::fputs(line.c_str(), f);
+        }
+    }
+
+    static void release_live(std::FILE* f) {
+        bool released = false;
+        {
+            std::lock_guard<std::mutex> lk(live_mu());
+            Impl* p = live_impl();
+            if (p != nullptr && p->bell != nullptr) {
+                std::atomic_ref<uint32_t>(p->bell->abort).store(1, std::memory_order_release);
+                basalt::platform::store_fence();
+                released = true;
+            }
+        }
+        if (released && f != nullptr) {
+            std::fputs("basalt mistral5: aborted the off-card expert doorbell\n", f);
+            std::fflush(f);
+        }
+    }
+
+    void register_live() {
+        {
+            std::lock_guard<std::mutex> lk(live_mu());
+            live_impl() = this;
+        }
+        core::diag_verify_fn().store(&diag_live);
+        core::release_gpu_fn().store(&release_live);
+    }
+
+    void unregister_live() {
+        core::DiagFn expected_diag = &diag_live;
+        core::diag_verify_fn().compare_exchange_strong(expected_diag, nullptr);
+        core::DiagFn expected_rel = &release_live;
+        core::release_gpu_fn().compare_exchange_strong(expected_rel, nullptr);
+        std::lock_guard<std::mutex> lk(live_mu());
+        if (live_impl() == this) live_impl() = nullptr;
+    }
+
     ~Impl() {
+        unregister_live();
         if (server.joinable()) {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
             nap.request_stop();
@@ -116,6 +191,7 @@ struct TierExperts::Impl {
             std::lock_guard<std::mutex> lk(err_mu);
             if (error.empty()) error = why;
         }
+        has_error.store(true, std::memory_order_release);
         basalt::log::error("basalt mistral5", "experts off the card: %s", why.c_str());
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
@@ -128,16 +204,22 @@ struct TierExperts::Impl {
             jobs.data(), job_miss.data(), nj, reading, landed, nm,
             [&](int miss) { return tier->host_blob(layer, missed[miss]); },
             [&](cpu::ExpertJobMulti* first, int n) {
+                diag.set_db(DoorbellPhase::FinishVisitPool);
                 tier->pool()->start_split_multi_native(f, first, n);
                 tier->pool()->finish_split_multi_native();
             },
-            [&] { return tier->next_landed(reading, landed, nm, err); });
+            [&] {
+                diag.set_db(DoorbellPhase::FinishVisitSsd);
+                return tier->next_landed(reading, landed, nm, err);
+            });
         if (!all) fail(err);
     }
 
     // On the doorbell's thread: the pool computes the layer's pairs off the card, each expert's rows in jobs of up to
     // cpu::MAXT, into the mapped rows of their pairs.
     void run(int layer, int rows, bool peer_only) {
+        diag.begin_visit(layer, rows);
+        diag.set_db(DoorbellPhase::PeerLaunch);
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
         // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
@@ -183,16 +265,22 @@ struct TierExperts::Impl {
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[(size_t) r] = 1;
         }
-        if (std::string err; tier->visit_reads() && !tier->visit(layer, missed, nm, reading, err)) {
-            fail(err);
-            return;
+        diag.set_misses(nm);
+        if (tier->visit_reads()) {
+            diag.set_db(DoorbellPhase::VisitReads);
+            if (std::string err; !tier->visit(layer, missed, nm, reading, err)) {
+                fail(err);
+                return;
+            }
         }
+        diag.set_db(DoorbellPhase::Quant);
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         if (tier->visit_reads()) {
             finish_visit(layer, f, nj, missed, nm, reading);
         } else if (nj > 0) {
+            diag.set_db(DoorbellPhase::Pool);
             // Heavy multi-row jobs first so worker straggler tails stay bounded on mixed-nt visits.
             if (rows > 1 && rows <= kRows && ps.empty() && nj > 1) {
                 for (int i = 1; i < nj; ++i) {
@@ -209,6 +297,7 @@ struct TierExperts::Impl {
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
         }
+        if (peer_on) diag.set_db(DoorbellPhase::PeerFinish);
         for (size_t c = 0; peer_on && c < ps.size(); ++c) {
             std::string err;
             if (peer_ran[c] && !ps[c]->finish(out_m, err)) fail("the second card: " + err);
@@ -232,14 +321,19 @@ struct TierExperts::Impl {
                 ring.store(0, std::memory_order_relaxed);
                 run((int) (w >> 8 & 0xffu), (int) (w >> 16), (w & 2u) != 0);
                 fin.store(visit, std::memory_order_release);
+                diag.complete_visit();
+                core::progress_tick();
+                diag.set_db(DoorbellPhase::Idle);
                 busy = std::chrono::steady_clock::now();
                 continue;
             }
             if (nap.stopped()) return;
             basalt::platform::cpu_relax();
             if ((++spins & 63u) != 0) continue;
+            diag.set_db(DoorbellPhase::Nap);
             nap.wait_idle(seen, busy, std::chrono::steady_clock::now(),
                           [&] { return ring.load(std::memory_order_acquire) != 0; });
+            diag.set_db(DoorbellPhase::Idle);
         }
     }
 
@@ -247,6 +341,7 @@ struct TierExperts::Impl {
 
     // The tier's placement into the tables; false when an expert has no place at all.
     bool place(cudaStream_t stream, std::string& err, bool window = false) {
+        const ScopedHostPhase host_scope(diag, HostPhase::Place);
         if (tier->tier_failed()) {
             tables = false;
             residency.fail();
@@ -315,6 +410,7 @@ struct TierExperts::Impl {
         }
         residency.commit(tab_n(), next_on_card);
         off = !residency.all_on_card;
+        off_diag.store(off, std::memory_order_relaxed);
         mtp_on_card = 0;
         if (n_layers == learn_layers + 1) {
             const size_t base = (size_t) learn_layers * n_expert;
@@ -326,9 +422,12 @@ struct TierExperts::Impl {
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false, bool drain_restore = true) {
-        if (tier->reads_open() && !tier->await_reads(err)) {
-            fail(err);
-            return false;
+        if (tier->reads_open()) {
+            const ScopedHostPhase host_scope(diag, HostPhase::AwaitReads);
+            if (!tier->await_reads(err)) {
+                fail(err);
+                return false;
+            }
         }
         tier->settle(drain_restore);
         return place(stream, err, window);
@@ -368,9 +467,12 @@ struct TierExperts::Impl {
     bool learn(std::string& err, bool wait_merge) {
         if (log_rows <= 0) return true;
         // Consecutive prompt windows need not sync between launches. Wait only for the preceding read-back.
-        if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
-            err = std::string("choice log fence: ") + cudaGetErrorString(ce);
-            return false;
+        {
+            const ScopedHostPhase host_scope(diag, HostPhase::LearnSync);
+            if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
+                err = std::string("choice log fence: ") + cudaGetErrorString(ce);
+                return false;
+            }
         }
         const int n = log_rows * k;
         const bool refill = tier->reads_open();
@@ -393,6 +495,7 @@ struct TierExperts::Impl {
                 return nu > 0;
             },
             [&](int group, std::string& e) {
+                const ScopedHostPhase host_scope(diag, HostPhase::LearnMergeFence, group * layers_per_event);
                 if (const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) group]); ce != cudaSuccess) {
                     e = std::string("merge fence: ") + cudaGetErrorString(ce);
                     return false;
@@ -400,6 +503,7 @@ struct TierExperts::Impl {
                 return true;
             },
             [&](int l, std::string& e) {
+                const ScopedHostPhase host_scope(diag, HostPhase::LearnLookup, l);
                 tier->stamps_of(l, uniq.data(), nu, before.data());
                 core::ExpertTier::Lookup lk;
                 if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
@@ -409,7 +513,11 @@ struct TierExperts::Impl {
                 tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
                 return true;
             },
-            [&](std::string& e) { return tier->await_reads(e); }, err);
+            [&](std::string& e) {
+                const ScopedHostPhase host_scope(diag, HostPhase::LearnAwaitReads);
+                return tier->await_reads(e);
+            },
+            err);
         if (!ok) return false;
         log_rows = 0;
         return true;
@@ -506,7 +614,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
                                       g.n_expert, copy_blob, uniform_blobs};
     if (decode_copies_eligible(copy_cfg)) p.copies.enable(copy_blob);
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
+    p.visit_reads_diag = tier.visit_reads();
     p.server = std::thread([&p] { p.serve(); });
+    p.register_live();
     if (!p.off)
         basalt::log::info("basalt mistral5", "experts: all on the card (doorbell standby)");
     else
@@ -556,6 +666,7 @@ int32_t* TierExperts::choices(int l, int rows) const {
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft) {
     Impl& p = *impl_;
+    const ScopedHostPhase host_scope(p.diag, HostPhase::BeginWindow);
     if (failed(err)) return false;
     if (!p.off && p.tables) return true;
     p.nap.wake();
@@ -638,6 +749,7 @@ void TierExperts::abort_window(const std::string& err, cudaStream_t stream) {
 
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
+    const ScopedHostPhase host_scope(p.diag, HostPhase::IssueCopies);
     if (std::string ignored; !p.off || failed(ignored)) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     learn_and_issue_ordered(
@@ -679,6 +791,7 @@ void TierExperts::settle_rows(int row0, int kept) {
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool drain_restore) {
     Impl& p = *impl_;
+    const ScopedHostPhase host_scope(p.diag, HostPhase::PromptBegin);
     if (failed(err)) return false;
     if (p.tier->reads_open()) {
         if (!p.learn(err, /*wait_merge=*/false)) {
