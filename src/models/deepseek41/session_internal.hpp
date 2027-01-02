@@ -144,6 +144,7 @@ public:
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    int window_limit(int64_t pos) const override { return m_.tiers().short_text_guard ? short_text_window_limit(pos) : 0; }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
@@ -218,7 +219,11 @@ public:
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     bool can_resume(int64_t pos, int64_t stop) const override {
-        return prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow);
+        constexpr int rewind = kWindowSlots - kWindow;
+        const int64_t top = ring_top(), deepest = top - rewind;
+        return prefillp::may_step_back(pos, top, replay_floor_, deepest) &&   // the last two: only under --prompt-replay's floor
+               (prefillp::may_go(pos, top, whole_from_, replay_floor_, deepest) ||
+                prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow, replay_floor_ > 0 ? kWindow : 0, rewind));
     }
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
@@ -482,9 +487,10 @@ private:
     int64_t replay_floor_ = 0;   ///< --prompt-replay: windows from layer replay_layer_ on start here at the earliest
     int replay_layer_ = 0;
     int64_t ring_top_ = 0;   ///< the furthest position written since the start or a restore, as far as the window rings remember
-    bool may_go(int64_t pos) {
-        ring_top_ = std::max(ring_top_, (int64_t) hist_.size());   // before a step back shortens what is held
-        return prefillp::may_resume_floor(pos, ring_top_, whole_from_, replay_floor_, ring_top_ - (kWindowSlots - kWindow));
+    int64_t ring_top() const { return std::max(ring_top_, (int64_t) hist_.size()); }
+    bool may_go(int64_t pos) {   // a decode step
+        ring_top_ = ring_top();   // before a step back shortens what is held
+        return prefillp::may_go(pos, ring_top_, whole_from_, replay_floor_, ring_top_ - (kWindowSlots - kWindow));
     }
     void set_replay_floor(int64_t floor) {
         if (floor == 0 && replay_floor_ > 0) whole_from_ = 0;   // back at the start, or restored: no replayed row is held

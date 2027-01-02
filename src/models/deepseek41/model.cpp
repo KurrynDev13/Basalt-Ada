@@ -28,6 +28,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/first_token_experts.hpp"
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
@@ -131,6 +132,11 @@ DsModel::~DsModel() {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
         if (vhead_ws_) cudaFree(vhead_ws_);
+    }
+    for (size_t il = 0; il < guarded_bias_.size(); ++il) {
+        if (!guarded_bias_[il]) continue;
+        core::OnDevice here(card_device(card_of((int) il)));
+        cudaFree(guarded_bias_[il]);
     }
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
@@ -499,6 +505,24 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
     return true;
 }
 
+const float* DsModel::guarded_bias(int il) {
+    const DevTensor* t = tensor(il, "exp_probs_b.bias");
+    if (!t || !has_first_token_experts(il)) return t ? (const float*) t->ptr : nullptr;
+    float*& d = guarded_bias_[(size_t) il];
+    if (d) return d;
+    std::vector<float> h((size_t) pack_.geo.n_expert);
+    float* p = nullptr;
+    cudaError_t rc = cudaMemcpy(h.data(), t->ptr, h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    bar_first_token_experts(h.data(), (int) h.size(), il);
+    if (rc == cudaSuccess) rc = cudaMalloc(&p, h.size() * sizeof(float));
+    if (rc == cudaSuccess) rc = cudaMemcpy(p, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice);
+    if (rc != cudaSuccess) {
+        if (p) cudaFree(p);
+        throw std::runtime_error(std::string("deepseek41: --short-text-guard: ") + cudaGetErrorString(rc));
+    }
+    return d = p;
+}
+
 const DevTensor* DsModel::tensor(const std::string& name) const {
     auto it = dev_.find(name);
     return it == dev_.end() ? nullptr : &it->second;
@@ -770,6 +794,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         return {model::Status::Error, "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count"};
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
+    guarded_bias_.assign((size_t) pack_.geo.n_layers, nullptr);
     path_ = req.paths.front();
     if (!req.adapters.empty()) {   // read before any weight moves
         if (!bank_.read(places(), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};

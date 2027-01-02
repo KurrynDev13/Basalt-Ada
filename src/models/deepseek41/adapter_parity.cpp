@@ -281,6 +281,8 @@ int run() {
             bool run(const int32_t*, int, int64_t, int64_t, std::vector<int32_t>&, std::string&,
                      const model::PrefillCallbacks&, const int32_t*, int) override { return false; }
             bool left_rows() const override { return false; }
+            int skip_layer() const override { return -1; }
+            void set_replay_from(int64_t) override {}
             bool run_embeddings(const float*, int, int64_t, std::vector<int32_t>&, std::string&,
                                 const model::PrefillCallbacks&) override { return false; }
             int capacity() const override { return 1024; }

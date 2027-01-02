@@ -80,7 +80,7 @@ public:
     }
     /// Windows of `layer` and the ones after it start at `floor` at the earliest, in decode and in prompt chunks
     /// (--prompt-replay; 0 = whole windows).
-    virtual void window_floor(int64_t floor, int layer) { (void) floor; (void) layer; }
+    virtual void window_floor(int64_t floor, int layer) = 0;
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
