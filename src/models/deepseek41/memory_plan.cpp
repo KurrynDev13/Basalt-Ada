@@ -42,6 +42,10 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     DsModel m;
     m.pack_ = read.pack;
     std::string err;
+    if (req.head_q8 && !head_to_q8(m.pack_, err)) {
+        p.reason = "deepseek41: " + err;
+        return;
+    }
     adapter::Cost adapters;
     if (!req.adapters.empty()) {
         if (!adapter::cost(m.places(), req.adapters, adapters, err)) {

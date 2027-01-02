@@ -37,6 +37,7 @@ struct TensorRef {
     std::vector<uint64_t> shape;   ///< GGUF order, innermost first
     uint64_t offset = 0;           ///< absolute file offset
     uint64_t bytes = 0;
+    bool to_q8 = false;            ///< BF16 rounded to Q8_0 as it loads (head_to_q8)
 };
 
 struct ExpertLayer {
@@ -144,5 +145,8 @@ inline bool validate_mmq_expert_layer(const ExpertLayer& e, int layer, int64_t n
 
 /// Opens the pack and fills `p`. False with `err` when it is not a DeepSeek-V4.1 pack or is malformed.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
+
+/// --head-q8: the output head is rounded to Q8_0 as it loads. False with `err` for a pack whose head is not BF16.
+bool head_to_q8(Pack& p, std::string& err);
 
 }  // namespace basalt::models::deepseek41

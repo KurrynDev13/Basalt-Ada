@@ -286,3 +286,25 @@ Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer --kld 100 --kld-base dsv41-bf16-base.kld -- --route-prior 0.1
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer -t conv,struct,prose --seed 1 -- --route-prior 0.1
 ```
+
+## Output head
+
+`--head-q8` rounds a BF16 output head to Q8_0 as it loads (ggml's reference rounding). The head reads 1.3 GB a window as BF16 and
+0.7 GB as Q8_0; the 0.6 GiB it frees goes to the expert tier, and the drafter reads the same head. Off by default; a pack whose
+head is not BF16 refuses it.
+
+STQ 1.75 bpw, one RTX 4090 at 300 W, `--spec 4 --route-tail-skip 2 --reproducible --vram-reserve-mib 384`, 12 requests of 600
+tokens a run, two sets in the order BF16, Q8_0, Q8_0, BF16:
+
+| Head | ms a window, each run | Mean | Drafts accepted |
+|---|---|---:|---:|
+| BF16 | 29.88, 30.37, 29.63, 29.70 | 29.90 | 75.3% |
+| `--head-q8` | 28.27, 28.15, 28.39, 28.45 | 28.32 | 75.8% |
+
+Quality, `tools/ppl_gate.py` against the BF16 model, 100 chunks (25,500 rows), the expert tier frozen in both runs:
+
+| Head | KLD | Same top-1 | PPL / reference PPL |
+|---|---:|---:|---:|
+| BF16 | 0.3553 +- 0.0094 | 81.33% | 1.1668 +- 0.0099 |
+| `--head-q8` | 0.3543 +- 0.0093 | 81.33% | 1.1645 +- 0.0098 |
+| paired difference | -0.0010 +- 0.0006 | 0.00 +- 0.07 points | -0.0023 +- 0.0011 |

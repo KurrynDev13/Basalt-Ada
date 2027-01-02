@@ -89,6 +89,7 @@ constexpr int kMxfp4 = 39;
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
+    if (t.to_q8) return core::conv_out_bytes(core::Conv::Bf16ToQ8_0, t.bytes);
     if (t.type == 0 && exact_bf16_router && is_router_weight(name)) return t.bytes / 2;
     return t.bytes;
 }
@@ -157,6 +158,10 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             d.type = 30;
             d.bytes = t.bytes / 2;
         }
+        if (t.to_q8) {
+            d.type = 8;
+            d.bytes = tensor_dev_bytes(name, t);
+        }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
@@ -171,7 +176,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = narrow_router ? core::Conv::Bf16High : core::Conv::Copy;
+        it.conv = t.to_q8 ? core::Conv::Bf16ToQ8_0 : narrow_router ? core::Conv::Bf16High : core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
@@ -591,7 +596,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
             // on the head card the drafter reads its output matrix in place, on card 0 it carries a copy (dspark_load.cpp)
             split_dsp_head_ = dsp + kDrafterScratch;
             const TensorRef* ow = pack_.find("output.weight");
-            split_dsp_card0_ = split_dsp_head_ + (ow ? ow->bytes : 0);
+            split_dsp_card0_ = split_dsp_head_ + (ow ? tensor_dev_bytes(ow->name, *ow) : 0);
             if (req_->drafter_device >= 0 && c.cards.size() == 2 &&
                 req_->drafter_device == c.cards[0].device && req_->drafter_device != c.cards[1].device) {
                 card0_side += split_dsp_card0_;
@@ -770,6 +775,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         return {model::Status::Error, "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count"};
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (req.head_q8 && !head_to_q8(pack_, err)) return {model::Status::Error, "deepseek41: " + err};
     path_ = req.paths.front();
     if (!req.adapters.empty()) {   // read before any weight moves
         if (!bank_.read(places(), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
