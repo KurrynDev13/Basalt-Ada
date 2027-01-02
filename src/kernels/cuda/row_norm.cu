@@ -136,6 +136,50 @@ hc_pre_rms_norm_kernel(const float* x, const float* pre, int pre_stride,
     rms_scale_store(v, n, w, eps, out + (size_t) t * n, red);
 }
 
+// One token: every thread owns whole columns of its four streams, so it may write them in place; the collapse reads the values just stored.
+template <bool Sum>
+__global__ void __launch_bounds__(kThreads)
+hc_post_pre_rms_norm_kernel(const float* __restrict__ f, const float* __restrict__ g, float* x, const float* __restrict__ coef, int coef_stride,
+                            const float* __restrict__ w, int n, float eps, float* __restrict__ out) {
+    __shared__ float red[kThreads / 32];
+    const int t = blockIdx.x, n4 = n >> 2;
+    float co[4 + kHcMult + kHcMult * kHcMult];
+#pragma unroll
+    for (int k = 0; k < 4 + kHcMult + kHcMult * kHcMult; ++k) co[k] = coef[(size_t) t * coef_stride + k];
+    float4* xv = reinterpret_cast<float4*>(x + (size_t) t * kHcMult * n);
+    float4 v[kMaxVec];
+#pragma unroll
+    for (int c = 0; c < kMaxVec; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        if (i < n4) {
+            float4 fv = reinterpret_cast<const float4*>(f + (size_t) t * n)[i];
+            if constexpr (Sum) {
+                const float4 q = reinterpret_cast<const float4*>(g + (size_t) t * n)[i];
+                fv = make_float4(fv.x + q.x, fv.y + q.y, fv.z + q.z, fv.w + q.w);
+            }
+            float4 xs[kHcMult], acc;
+#pragma unroll
+            for (int s = 0; s < kHcMult; ++s) xs[s] = xv[(size_t) s * n4 + i];
+#pragma unroll
+            for (int d = 0; d < kHcMult; ++d) {
+                const float post = co[4 + d], p = co[d];
+                float4 o = make_float4(__fmul_rn(fv.x, post), __fmul_rn(fv.y, post), __fmul_rn(fv.z, post), __fmul_rn(fv.w, post));
+#pragma unroll
+                for (int s = 0; s < kHcMult; ++s) {
+                    const float m = co[8 + s * 4 + d];
+                    o.x = fmaf(xs[s].x, m, o.x); o.y = fmaf(xs[s].y, m, o.y);
+                    o.z = fmaf(xs[s].z, m, o.z); o.w = fmaf(xs[s].w, m, o.w);
+                }
+                xv[(size_t) d * n4 + i] = o;
+                if (d == 0) acc = make_float4(__fmul_rn(o.x, p), __fmul_rn(o.y, p), __fmul_rn(o.z, p), __fmul_rn(o.w, p));
+                else acc = make_float4(fmaf(o.x, p, acc.x), fmaf(o.y, p, acc.y), fmaf(o.z, p, acc.z), fmaf(o.w, p, acc.w));
+            }
+            v[c] = acc;
+        }
+    }
+    rms_scale_store(v, n, w, eps, out + (size_t) t * n, red);
+}
+
 // One thread a row, in double and in index order: the arithmetic of the host loop this replaced, term for term.
 __global__ void layernorm_affine_rows_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                             const float* __restrict__ b, int n_tokens, int n, float eps,
@@ -242,6 +286,14 @@ void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const flo
         const auto kernel = cur ? hc_pre_rms_norm_kernel<true, false> : hc_pre_rms_norm_kernel<false, false>;
         kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
     }
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void hc_post_pre_rms_norm(const float* f, const float* g, float* x, const float* coef, int coef_stride, const float* w, int n_tokens, int n,
+                          float eps, float* out, void* stream) {
+    check_geometry(n);
+    const auto kernel = g ? hc_post_pre_rms_norm_kernel<true> : hc_post_pre_rms_norm_kernel<false>;
+    kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(f, g, x, coef, coef_stride, w, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

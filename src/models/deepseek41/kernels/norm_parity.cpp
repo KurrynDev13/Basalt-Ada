@@ -1,6 +1,7 @@
 // Parity test of the DeepSeek-V4.1 row norms: rms_norm_rows and hc_pre_rms_norm at the real width against a
-// double-precision host reference, hc_pre_rms_norm against hc_pre (bitwise for the collapsed row), independence
-// from the window width and position, and a microbench.
+// double-precision host reference, hc_pre_rms_norm against hc_pre (bitwise for the collapsed row), hc_post_pre_rms_norm
+// against its steps (bitwise), independence from the window width and position, and a microbench.
+#include "basalt/kernels/row_norm.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "test_util.hpp"
 
@@ -61,6 +62,24 @@ int main() {
     }
     std::printf("hc_pre_rms_norm normed row: max rel %.3g\n", worst);
     v.expect(worst < 1e-5, "hc_pre_rms_norm error");
+
+    // ---- hc_post_pre_rms_norm: the streams and the normed row bitwise those of hc_post and hc_pre_rms_norm, with and without the sum
+    auto g_h = randn((size_t) Tmax * ND, 5), coef_h = randn((size_t) Tmax * kHcCoef, 6, 0.5f, 0.1f);
+    Dev<float> g(g_h), coef(coef_h);
+    auto f_h = x_h;
+    for (size_t i = 0; i < f_h.size(); ++i) f_h[i] += g_h[i];
+    Dev<float> f(f_h);
+    bool fused = true;
+    for (const bool sum : {false, true}) {
+        Dev<float> want_s(s_h), have_s(s_h), want_n((size_t) Tmax * ND), have_n((size_t) Tmax * ND);
+        hc_post(sum ? f.p : x.p, want_s.p, coef.p, kHcCoef, Tmax, ND, want_s.p, nullptr);
+        hc_pre_rms_norm(want_s.p, coef.p, kHcCoef, w.p, Tmax, ND, kEps, nullptr, want_n.p, nullptr);
+        basalt::kernels::hc_post_pre_rms_norm(x.p, sum ? g.p : nullptr, have_s.p, coef.p, kHcCoef, w.p, Tmax, ND, kEps, have_n.p, nullptr);
+        const auto ws = want_s.down(), hs = have_s.down(), wn = want_n.down(), hn = have_n.down();
+        fused = fused && !std::memcmp(ws.data(), hs.data(), ws.size() * sizeof(float)) && !std::memcmp(wn.data(), hn.data(), wn.size() * sizeof(float));
+    }
+    std::printf("hc_post_pre_rms_norm: %s its steps\n", fused ? "bitwise equal to" : "DIFFERS from");
+    v.expect(fused, "hc_post_pre_rms_norm differs from its steps");
 
     // ---- window width and position independence: bitwise
     bool bitwise = true;

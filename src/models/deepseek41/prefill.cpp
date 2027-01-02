@@ -805,6 +805,7 @@ private:
             return true;
         };
         float* pre_prev = nullptr;
+        bool normed_ahead = false;
         HcArgs hca;
         hca.n_embd = (int) n;
         hca.rms_eps = 1e-20f;
@@ -877,7 +878,9 @@ private:
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                             wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
-            if (pre_prev) {
+            if (normed_ahead) {
+                normed_ahead = false;   // the layer before made this row beside its last step
+            } else if (pre_prev) {
                 hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps,
                                 nullptr, cd.normed + (size_t) r0 * n, st);
             } else {
@@ -891,14 +894,13 @@ private:
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0 && il < n_ffn) {
                 dump_rows("attn_out", il, pos0 + rf, Tf, cd.attn + (size_t) rf * n, n, card);   // the rows that are whole
-                hc_post(cd.attn + (size_t) rf * n, cd.x + (size_t) rf * 4 * n, cd.coef_a + (size_t) rf * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) rf * 4 * n, st);
+                kernels::hc_post_pre_rms_norm(cd.attn + (size_t) rf * n, nullptr, cd.x + (size_t) rf * 4 * n, cd.coef_a + (size_t) rf * kHcCoef, kHcCoef,
+                                              wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps, cd.normed + (size_t) rf * n, st);
 
                 // FFN sublayer
                 float* coef_f = cd.coef_f[il & 1];   // consecutive layers alternate the card's two mixes
                 hc_mixes_prompt(cd.x + (size_t) rf * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
                                 wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) rf * kHcCoef, st);
-                hc_pre_rms_norm(cd.x + (size_t) rf * 4 * n, cd.coef_a + (size_t) rf * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
-                                nullptr, cd.normed + (size_t) rf * n, st);
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
@@ -914,8 +916,16 @@ private:
                 }
                 dump_rows("ffn_moe_out", il, pos0 + rf, Tf, cd.moe, n, card);
                 dump_rows("ffn_shexp", il, pos0 + rf, Tf, cd.sh, n, card);
-                add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
-                hc_post(cd.sum, cd.x + (size_t) rf * 4 * n, coef_f + (size_t) rf * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) rf * 4 * n, st);
+                // the next layer's attention row comes out of the same pass, unless something changes the streams in between
+                normed_ahead = il + 1 < n_run && (nc_ < 2 || il + 1 != xcut_) && !op_[card]->adapts_chunk(il, At::Stream);
+                for (const int e : en.layers) normed_ahead = normed_ahead && (e != il + 1 || embd);
+                if (normed_ahead) {
+                    kernels::hc_post_pre_rms_norm(cd.moe, cd.sh, cd.x + (size_t) rf * 4 * n, coef_f + (size_t) rf * kHcCoef, kHcCoef,
+                                                  wf(il + 1, "attn_norm.weight"), Tf, (int) n, g_.rms_eps, cd.normed + (size_t) rf * n, st);
+                } else {
+                    add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
+                    hc_post(cd.sum, cd.x + (size_t) rf * 4 * n, coef_f + (size_t) rf * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) rf * 4 * n, st);
+                }
                 op_[card]->adapt_chunk(il, At::Stream, cd.x + (size_t) rf * 4 * n, cd.x + (size_t) rf * 4 * n, Tf, st);
                 dump_rows("l_out", il, pos0 + rf, Tf, cd.x + (size_t) rf * 4 * n, 4 * n, card);
                 pre_prev = coef_f;
