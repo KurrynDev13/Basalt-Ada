@@ -71,60 +71,62 @@ std::vector<int32_t> reference_row(const float* keys, const float* query, const 
     return cpu_cells(scores.data(), step, 4);
 }
 
-// Match the complete ordered selection, including ties that force full replay.
-bool streaming_case(bool bench = false) {
+// Match the complete ordered selection at a given block depth and key stride, including ties and all-zero rows that force full replay.
+bool streaming_depth_case(int blocks, int n, int pitch, int stride, size_t scratch_bytes, bool bench) {
     const auto s = k::qsa_real_shapes();
-    if (!k::qsa_block_scores_bf16_ready(s)) return true;
-    constexpr int n = 256, blocks = 32768, pitch = blocks + 2, stride = 1280, width = 2051;
-    constexpr size_t bytes = 12ull << 20;
-    std::vector<int32_t> steps(n * k::kStepCount);
+    constexpr int width = 2051;
+    std::vector<int32_t> steps((size_t) n * k::kStepCount);
     for (int i = 0; i < n; ++i) {
         const int cells = blocks * 4 - n + i + 1;
-        auto* row = steps.data() + k::kStepCount * i;
+        auto* row = steps.data() + (size_t) k::kStepCount * i;
         row[k::kStepPos] = cells - 1;
         row[k::kStepNKv] = cells;
         row[k::kStepNBid] = cells / 4;
         row[k::kStepWidth] = (int32_t) k::qsa_selection_width(cells, s);
     }
-    float *keys, *q, *scores, *dead;
-    int32_t *dev, *ref, *got;
-    void* scratch;
-    ck(cudaMalloc(&keys, blocks * stride * 4), "keys");
-    ck(cudaMalloc(&q, n * 512 * 4), "query");
-    ck(cudaMalloc(&scores, n * pitch * 4), "scores");
+    float *keys = nullptr, *q = nullptr, *scores = nullptr, *dead = nullptr;
+    int32_t *dev = nullptr, *ref = nullptr, *got = nullptr;
+    void* scratch = nullptr;
+    ck(cudaMalloc(&keys, (size_t) blocks * stride * 4), "keys");
+    ck(cudaMalloc(&q, (size_t) n * 512 * 4), "query");
+    ck(cudaMalloc(&scores, (size_t) n * (size_t) pitch * 4), "scores");
     ck(cudaMalloc(&dead, 128 * 4), "tail");
     ck(cudaMemset(dead, 0, 128 * 4), "zero");
     ck(cudaMalloc(&dev, steps.size() * 4), "steps");
     ck(cudaMemcpy(dev, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "steps");
-    ck(cudaMalloc(&ref, n * width * 4), "reference");
-    ck(cudaMalloc(&got, n * width * 4), "stream");
-    ck(cudaMalloc(&scratch, bytes), "scratch");
-    std::mt19937 rng(147);
+    ck(cudaMalloc(&ref, (size_t) n * width * 4), "reference");
+    ck(cudaMalloc(&got, (size_t) n * width * 4), "stream");
+    ck(cudaMalloc(&scratch, scratch_bytes), "scratch");
+    std::mt19937 rng((uint32_t) (147 + blocks));
     std::normal_distribution<float> normal;
-    std::vector<float> h(blocks * stride), query(n * 512);
+    std::vector<float> h((size_t) blocks * stride), query((size_t) n * 512);
     for (int b = 0; b < blocks; ++b)
-        for (int i = 0; i < 128; ++i) h[b * stride + i] = normal(rng);
+        for (int i = 0; i < 128; ++i) h[(size_t) b * stride + i] = normal(rng);
     for (auto& x : query) x = normal(rng);
     ck(cudaMemcpy(keys, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "keys");
     bool ok = true;
     for (int pass = 0; pass < 3; ++pass) {
-        const int count = pass == 1 ? 129 : n;
+        const int count = pass == 1 ? std::min(n, 129) : n;
         if (pass == 2) {
             for (auto& x : query) x = (float) ((int) (rng() % 15) - 7);
             for (int b = 0; b < blocks; ++b)
-                for (int i = 0; i < 128; ++i) h[b * stride + i] = (float) ((int) (rng() % 15) - 7);
+                for (int i = 0; i < 128; ++i) h[(size_t) b * stride + i] = (float) ((int) (rng() % 15) - 7);
             ck(cudaMemcpy(keys, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "integer keys");
         }
         ck(cudaMemcpy(q, query.data(), query.size() * 4, cudaMemcpyHostToDevice), "queries");
-        const auto active = steps[(count - 1) * k::kStepCount + k::kStepNBid] + 1;
+        const auto active = steps[(size_t) (count - 1) * k::kStepCount + k::kStepNBid] + 1;
         if (!k::qsa_block_scores_bf16(keys, stride, dead, q, dev, count, pitch, s, scores, nullptr, active) ||
-            !k::qsa_block_topk_part(scores, dev, count, pitch, width, s, ref, scratch, bytes, nullptr, active)) { ok = false; break; }
-        ck(cudaMemset(scores, 0xff, n * pitch * 4), "poison");
-        if (!k::qsa_prompt_stream(keys, stride, q, dev, steps.data(), count, pitch, width, s, scores, got, scratch, bytes, nullptr)) {
+            !k::qsa_block_topk_part(scores, dev, count, pitch, width, s, ref, nullptr, active)) {
             ok = false;
             break;
         }
-        std::vector<int32_t> a(count * width), b(count * width);
+        ck(cudaMemset(scores, 0xff, (size_t) n * (size_t) pitch * 4), "poison");
+        if (!k::qsa_prompt_stream(keys, stride, q, dev, steps.data(), count, pitch, width, s, scores, got, scratch,
+                                  scratch_bytes, nullptr)) {
+            ok = false;
+            break;
+        }
+        std::vector<int32_t> a((size_t) count * width), b((size_t) count * width);
         ck(cudaMemcpy(a.data(), ref, a.size() * 4, cudaMemcpyDeviceToHost), "reference");
         ck(cudaMemcpy(b.data(), got, b.size() * 4, cudaMemcpyDeviceToHost), "stream");
         for (int i = 0; i < count; ++i) {
@@ -135,53 +137,81 @@ bool streaming_case(bool bench = false) {
             cudaEvent_t begin, end;
             ck(cudaEventCreate(&begin), "start");
             ck(cudaEventCreate(&end), "end");
-            constexpr int repeats = 20;
+            const int repeats = blocks >= 131072 ? 8 : 20;
             for (int leg = 0; leg < 8; ++leg) {
                 const bool stream = leg % 4 == 1 || leg % 4 == 2;
                 ck(cudaEventRecord(begin), "start");
                 for (int j = 0; j < repeats; ++j) {
                     if (stream) {
                         ok &= k::qsa_prompt_stream(keys, stride, q, dev, steps.data(), n, pitch, width, s, scores, got,
-                                                   scratch, bytes, nullptr);
+                                                   scratch, scratch_bytes, nullptr);
                     } else {
                         ok &= k::qsa_block_scores_bf16(keys, stride, dead, q, dev, n, pitch, s, scores, nullptr, active);
-                        ok &= k::qsa_block_topk_part(scores, dev, n, pitch, width, s, ref, scratch, bytes, nullptr, active);
+                        ok &= k::qsa_block_topk_part(scores, dev, n, pitch, width, s, ref, nullptr, active);
                     }
                 }
                 ck(cudaEventRecord(end), "end");
                 ck(cudaEventSynchronize(end), "wait");
                 float ms = 0;
                 ck(cudaEventElapsedTime(&ms, begin, end), "elapsed");
-                std::printf("prefill %s %.3f us\n", stream ? "stream" : "partitioned", 1000 * ms / repeats);
+                std::printf("prefill %dK (%d q, pitch %d, stride %d) %s %.3f us\n", (blocks * 4) / 1024, n, pitch,
+                            stride, stream ? "stream" : "partitioned", 1000 * ms / repeats);
             }
             cudaEventDestroy(begin);
             cudaEventDestroy(end);
         }
-        if (pass == 0) {
+        if (pass == 0 && n >= 256) {
             // Repeat a subwindow at a different CTA offset without changing the positions.
             constexpr int offset = 37, sub = 192;
-            if (!k::qsa_prompt_stream(keys, stride, q + offset * 512, dev + offset * k::kStepCount,
-                                      steps.data() + offset * k::kStepCount, sub, pitch, width, s, scores, got,
-                                      scratch, bytes, nullptr)) { ok = false; break; }
-            std::vector<int32_t> slice(sub * width);
+            if (!k::qsa_prompt_stream(keys, stride, q + (size_t) offset * 512, dev + (size_t) offset * k::kStepCount,
+                                      steps.data() + (size_t) offset * k::kStepCount, sub, pitch, width, s, scores, got,
+                                      scratch, scratch_bytes, nullptr)) {
+                ok = false;
+                break;
+            }
+            std::vector<int32_t> slice((size_t) sub * width);
             ck(cudaMemcpy(slice.data(), got, slice.size() * 4, cudaMemcpyDeviceToHost), "subwindow");
             for (int r = 0; r < sub; ++r) {
-                const int live = steps[(offset + r) * k::kStepCount + k::kStepWidth];
-                const auto start = slice.begin() + r * width;
-                ok = ok && std::equal(start, start + live, a.begin() + (offset + r) * width);
+                const int live = steps[(size_t) (offset + r) * k::kStepCount + k::kStepWidth];
+                const auto start = slice.begin() + (size_t) r * width;
+                ok = ok && std::equal(start, start + live, a.begin() + (size_t) (offset + r) * width);
             }
         }
         if (pass == 2) {
-            for (int r : {0, 1, 2, 3, 252, 253, 254, 255}) {
-                const auto cells = reference_row(h.data(), query.data() + 512 * r, steps.data() + k::kStepCount * r, stride);
-                ok = ok && std::equal(cells.begin(), cells.end(), b.begin() + r * width);
+            const int check_rows[] = {0, 1, 2, 3, n - 4, n - 3, n - 2, n - 1};
+            for (int r : check_rows) {
+                const auto cells =
+                    reference_row(h.data(), query.data() + (size_t) 512 * r, steps.data() + (size_t) k::kStepCount * r, stride);
+                ok = ok && std::equal(cells.begin(), cells.end(), b.begin() + (size_t) r * width);
             }
         }
         std::fill(query.begin(), query.end(), 0.f);
     }
-    std::printf("streaming prefill: ordered selection, shifted subwindow, ties and double reference: %s\n", ok ? "ok" : "FAIL");
+    std::printf("streaming prefill %dK (%d q, pitch %d, stride %d): ordered selection, shifted subwindow, ties and double reference: %s\n",
+                (blocks * 4) / 1024, n, pitch, stride, ok ? "ok" : "FAIL");
     cudaFree(keys); cudaFree(q); cudaFree(dead); cudaFree(scores);
     cudaFree(dev); cudaFree(ref); cudaFree(got); cudaFree(scratch);
+    return ok;
+}
+
+bool streaming_case(bool bench = false) {
+    const auto s = k::qsa_real_shapes();
+    if (!k::qsa_block_scores_bf16_ready(s)) return true;
+    bool ok = true;
+    // 128K baseline (stride 1280), 128K under 512K pitch with multi-slice rows > MaxQ (320 > 256),
+    // contiguous stride 128 (--kv-disk / --kv-resident / --vram-elastic) and 12-layer stride 1536 (397B),
+    // plus 256K, 512K, and 1M depths exercising adaptive 1-in-S sampling and general-depth recovery.
+    ok = streaming_depth_case(32768, 256, 32770, 1280, 12ull << 20, bench) && ok;
+    if (!bench) {
+        ok = streaming_depth_case(32768, 320, 131074, 1280, 16ull << 20, false) && ok;
+        ok = streaming_depth_case(65536, 256, 65538, 128, 16ull << 20, false) && ok;
+        ok = streaming_depth_case(65536, 256, 65538, 1536, 16ull << 20, false) && ok;
+        ok = streaming_depth_case(65536, 257, 65538, 128, 2ull << 20, false) && ok;
+    }
+    ok = streaming_depth_case(65536, 256, 65538, 1280, 16ull << 20, bench) && ok;
+    ok = streaming_depth_case(131072, 256, 131074, 1280, 16ull << 20, bench) && ok;
+    ok = streaming_depth_case(262144, bench ? 256 : 128, 262146, 1280, 16ull << 20, bench) && ok;
+    if (bench) ok = streaming_depth_case(131072, 256, 131074, 128, 16ull << 20, true) && ok;
     return ok;
 }
 
@@ -199,9 +229,9 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     }
     std::mt19937 rng((uint32_t) (ctx * 31 + capacity));
     std::normal_distribution<float> nd(0.f, 1.f);
-    constexpr int kSets = 6;
+    constexpr int kSets = 7;
     const char* const set_names[kSets] = {"continuous", "64 levels", "equal scores", "equal below the tail", "rising",
-                                          "one partition"};
+                                          "one partition", "late winner after ties"};
     std::vector<float> sets[kSets];
     for (auto& v : sets) v.resize((size_t) (nq * max_blocks));
     std::vector<float>&scores = sets[0], &tied = sets[1], &equal = sets[2], &level = sets[3], &rising = sets[4], &one = sets[5];
@@ -212,30 +242,27 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         // the tail block as the scorers leave it: far above the others when it holds cells
         const bool tail = st[k::kStepNKv] % s.idx_block != 0;
         if (tail) row[st[k::kStepNBid]] += 1e9f;
-        const int64_t mid = st[k::kStepNBid] / 2 / 4096 * 4096;   // the first block of the partition the last set raises
+        const int64_t mid = st[k::kStepNBid] / 2 / 4096 * 4096;   // the partition raised in the one-partition case
         for (int64_t b = 0; b < max_blocks; ++b) {
             const size_t at = (size_t) (i * max_blocks + b);
             const bool is_tail = tail && b == st[k::kStepNBid];
             tied[at] = is_tail ? row[b] : std::floor(row[b] * 8.0f) / 8.0f;   // ~64 levels
             equal[at] = 0.25f;
             level[at] = is_tail ? row[b] : 0.25f;
+            // The radix fallback fills its tie quota in the first tile, then finds the only higher score much later.
+            sets[6][at] = is_tail ? row[b] : (b == st[k::kStepNBid] - 1 ? 1.0f : 0.25f);
             rising[at] = is_tail ? row[b] : (float) b * 0.5f - 1000.0f;
             one[at] = is_tail ? row[b] : row[b] + (b >= mid && b < mid + 4096 ? 100.0f : 0.0f);
         }
     }
     const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
-    // the partitioned select's candidates: the whole call's, and three queries' (the call in slices)
-    const uint64_t part_bytes = counted ? k::qsa_block_topk_part_scratch_bytes(nq, active) : 0;
-    const uint64_t part_slice = counted ? k::qsa_block_topk_part_scratch_bytes(3, active) : 0;
     int32_t *d_steps = nullptr, *ids_ref = nullptr, *ids_new = nullptr, *ids_part = nullptr;
     float* d_scores = nullptr;
-    void* d_part = nullptr;
     ck(cudaMalloc(&d_steps, steps.size() * 4), "malloc");
     ck(cudaMalloc(&d_scores, scores.size() * 4), "malloc");
     ck(cudaMalloc(&ids_ref, (size_t) (nq * cap) * 4), "malloc");
     ck(cudaMalloc(&ids_new, (size_t) (nq * cap) * 4), "malloc");
     ck(cudaMalloc(&ids_part, (size_t) (nq * cap) * 4), "malloc");
-    if (part_bytes > 0) ck(cudaMalloc(&d_part, part_bytes), "malloc");
     ck(cudaMemcpy(d_steps, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "upload");
     std::vector<int32_t> a((size_t) (nq * cap)), b(a.size()), c(a.size());
     const auto free_buffers = [&] {
@@ -244,7 +271,6 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         cudaFree(ids_ref);
         cudaFree(ids_new);
         cudaFree(ids_part);
-        cudaFree(d_part);
     };
     // the queries of `got` whose cells are the reference's, -1 when one of the three checked on the CPU is not the
     // CPU's selection
@@ -289,25 +315,15 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         same_new[set] = matches(sc, b, "dispatched");
         same_part[set] = nq;
         if (counted) {
-            // the whole call, then slices of three queries; both must be the reference's cells
-            for (const uint64_t bytes : {part_bytes, part_slice}) {
-                ck(cudaMemset(ids_part, 0xff, a.size() * 4), "memset");
-                if (!k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, d_part, bytes, nullptr, active)) {
-                    std::fprintf(stderr, "the partitioned select refused context %lld\n", (long long) ctx);
-                    failed = true;
-                    break;
-                }
-                ck(cudaDeviceSynchronize(), "sync");
-                ck(cudaMemcpy(c.data(), ids_part, c.size() * 4, cudaMemcpyDeviceToHost), "down");
-                same_part[set] = std::min(same_part[set], matches(sc, c, "partitioned"));
-            }
-            // a scratch short of one query's candidates is refused, and nothing is launched
-            if (!failed && part_bytes > 0 &&
-                k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, d_part, part_bytes / (uint64_t) nq - 8,
-                                       nullptr, active)) {
-                std::fprintf(stderr, "the partitioned select took a scratch short of one query: context %lld\n", (long long) ctx);
+            ck(cudaMemset(ids_part, 0xff, a.size() * 4), "memset");
+            if (!k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, nullptr, active)) {
+                std::fprintf(stderr, "the partitioned select refused context %lld\n", (long long) ctx);
                 failed = true;
+                break;
             }
+            ck(cudaDeviceSynchronize(), "sync");
+            ck(cudaMemcpy(c.data(), ids_part, c.size() * 4, cudaMemcpyDeviceToHost), "down");
+            same_part[set] = matches(sc, c, "partitioned");
         }
         if (failed || same_new[set] < 0 || same_part[set] < 0) {
             failed = true;
@@ -325,7 +341,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         bool alone = std::equal(single.begin(), single.end(), b.begin() + middle * cap);
         if (counted) {
             alone = alone && k::qsa_block_topk_part(d_scores + middle * max_blocks, d_steps + middle * k::kStepCount, 1, max_blocks,
-                                                    cap, s, ids_part, d_part, part_bytes, nullptr, one_active);
+                                                    cap, s, ids_part, nullptr, one_active);
             ck(cudaMemcpy(single.data(), ids_part, single.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "download single");
             alone = alone && std::equal(single.begin(), single.end(), b.begin() + middle * cap);
         }
@@ -353,7 +369,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     const float t_ref = timed([&] { k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr); });
     const float t_new = timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); });
     const float t_part = counted ? timed([&] {
-        k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, d_part, part_bytes, nullptr, active);
+        k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, nullptr, active);
     }) : 0.0f;
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     free_buffers();
@@ -395,6 +411,8 @@ int main(int argc, char** argv) {
                                     {262160, 524288}, {300001, 524288}, {327720, 1048576},  {524288, 524288},
                                     {9000, 1048576},  {800003, 1048576}, {1048576, 1048576}};
         bool ok = streaming_case();
+        // Cross 32,768 complete blocks in a single batch, including a winner in the last one-block tile.
+        ok = run_case(131076, 8, 3, 131076, true) && ok;
         for (const auto& c : cases) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's
