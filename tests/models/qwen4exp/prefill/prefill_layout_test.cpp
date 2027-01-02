@@ -6,7 +6,8 @@
 // expert source, a resident and a streamed KV, the ring depths, and BF16 or 8-bit hyper-connection matrices;
 // `layout_fits` also fails when the hc read that sums the MoE combine writes over the combine's inputs.  The expert
 // layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a tail: the FP4 path), mixed
-// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1), fused (Q4_K / IQ4_NL: every layer on the fused kernels) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a
+// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1), fused (Q4_K / IQ4_NL: every layer on the fused kernels), q2 (no native layout, as in the IQ and Q2_0 packs),
+// stq (every expert STQ PAIR1) and stq-mixed.  Needs a
 // CUDA device for the MMQ plan (exit 77 without).
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -30,7 +31,7 @@ namespace {
 namespace cpu = basalt::kernels::cpu;
 using basalt::prefill::Prefill;
 
-constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Nl = 20;
+constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Nl = 20, kStq = 204;
 
 bool load_layout(const std::string& mode, const basalt::core::ModelGeometry& g, std::string& err) {
     const int64_t layers = g.n_layers;
@@ -43,6 +44,7 @@ bool load_layout(const std::string& mode, const basalt::core::ModelGeometry& g, 
         if (mode == "kquant") { gt = kQ4K; dt = kQ51; }
         if (mode == "fused") { gt = kQ4K; dt = kIq4Nl; }
         if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
+        if (mode == "stq" || (mode == "stq-mixed" && l % 2 == 1)) gt = dt = kStq;
         cpu::NativeFmt f;
         if (!cpu::native_fmt(gt, dt, (int) g.n_embd, (int) g.n_ff, f, err)) return false;
         t << l << ' ' << gt << ' ' << dt << ' ' << off << ' ' << f.bytes << '\n';

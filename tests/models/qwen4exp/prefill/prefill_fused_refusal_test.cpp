@@ -1,5 +1,5 @@
-// prefill_fused_refusal_test - a resolved expert with no place: the three GPU-grouped fused paths refuse it (the
-// flat NVFP4, the fused int8 and the MXFP8 batches).  A stale residency entry - a
+// prefill_fused_refusal_test - a resolved expert with no place: the four GPU-grouped fused paths refuse it (the
+// flat NVFP4, the fused int8, the MXFP8 and the STQ batches).  A stale residency entry - a
 // slot at or past the cache's live count - resolves device_slot to null; the paths passed it into their blob
 // tables unchecked, and the kernel read address 0 instead of ending the request.  Each path is driven to its blob
 // table with the stale entry and no routing, so every expert takes the resident branch: the refusal is the exact
@@ -127,6 +127,7 @@ struct PrefillFusedRefusalTest {
                     {"fused int8", [](Prefill::Run::Chunk::Experts& x) { return x.fused(); }},
                     {"flat NVFP4", [](Prefill::Run::Chunk::Experts& x) { return x.fp4_fused(); }},
                     {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }},
+                    {"STQ", [](Prefill::Run::Chunk::Experts& x) { return x.stq_flat(); }},
                 };
                 for (const Path& path : paths) {
                     err.clear();
@@ -154,7 +155,7 @@ struct PrefillFusedRefusalTest {
         }   // the destructor frees what init made
         cudaStreamDestroy(cs);
         if (bad) return 1;
-        std::printf("ok - the three fused paths refuse a stale slot and take their step's entries\n");
+        std::printf("ok - the four fused paths refuse a stale slot and take their step's entries\n");
         return 0;
     }
 };
