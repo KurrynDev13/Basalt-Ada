@@ -62,13 +62,11 @@ def other_prompt_after_yield(args, extra):
         try:
             solo(eng, 0, words[-40:])
             eng.send("BGEN 1 8 temperature=0 " + ",".join(map(str, words)))
-            asked, at = False, -1
+            eng.send("BYIELD 1")    # as above: a lone read's first part may already be most of the prompt
+            at = -1
             while True:
                 f = eng.read().split()
-                if f[0] == "PP" and int(f[1]) >= 4096 and not asked:
-                    eng.send("BYIELD 1")
-                    asked = True
-                elif f[0] == "YIELDED":
+                if f[0] == "YIELDED":
                     at = int(f[2])
                 elif f[0] == "BADM":
                     break
