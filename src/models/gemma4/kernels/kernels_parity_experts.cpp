@@ -256,9 +256,14 @@ void experts_mxfp8_checks(std::mt19937& rng) {
             for (int r = 0; r < E; ++r)
                 ed = std::max(ed, std::fabs((double) pr.out[(size_t) pair * E + r] - o[(size_t) r]) / std::max(1.0, std::fabs(o[(size_t) r])));
         }
-        expect(eh < 2e-3, "mxfp8 experts, prompt gate/up GELU vs double on its E4M3 rows (fp16 H)", eh);
 #if BASALT_CUDA_CC < 90
-        const double down_tol = 1e-3;   // the FP8 tensor cores drop low bits of every sum there
+        const double h_tol = 5e-3;      // each 32 inputs sum in FP16 there; this error is relative to h, not to its terms
+#else
+        const double h_tol = 2e-3;
+#endif
+        expect(eh < h_tol, "mxfp8 experts, prompt gate/up GELU vs double on its E4M3 rows (fp16 H)", eh);
+#if BASALT_CUDA_CC < 90
+        const double down_tol = 1e-3;   // the same FP16 sums
 #else
         const double down_tol = 2e-5;
 #endif

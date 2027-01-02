@@ -149,8 +149,8 @@ two that brings the largest magnitude within E4M3's 448, each value divided by i
   MXFP8 weights on the tensor cores, each block's dot exact, the sums in fp32 in one fixed order (W8A8): a row's bits do
   not depend on the window's other rows. The MLP's SwiGLU is taken in fp32 and rounded to Q8_1 for the down projection.
 - **Prompt:** a product's input rows are rounded to MXFP8 (E4M3 codes, a power-of-two scale per 32 values) and multiplied
-  on the block-scaled FP8 tensor cores with FP32 accumulation. The SwiGLU is fused into the gate and up product, written
-  as fp16 and rounded to MXFP8 for the down projection.
+  on the block-scaled FP8 tensor cores with FP32 accumulation (on GeForce RTX 40 each 32 inputs sum in FP16, the blocks
+  in FP32). The SwiGLU is fused into the gate and up product, written as fp16 and rounded to MXFP8 for the down projection.
 - **Quality suite:** Meta's BF16 checkpoint as an 8-bit pack, over the [suite above](#quality-suite) (417 conversations,
   322,164 assistant rows, `--kv int8`, `--spec 0`, decode): mean KLD 0.0084 +- 0.0002, top-1 97.19 +- 0.07%, PPL ratio
   1.0072 +- 0.0002. The NVFP4 pack on the same rows: 0.0493 +- 0.0012, 93.09 +- 0.16%, 1.071 +- 0.002.
