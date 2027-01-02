@@ -795,6 +795,49 @@ int main() {
                 } else {
                     CHECK(false);
                 }
+                // With refill_beside_windows the slots of a loan come back empty and refill() fills them a few a call, with the same experts bit for bit.
+                loan_p.reset();
+                sp.refill_beside_windows = true;
+                auto back_p = std::make_unique<core::ExpertTier>(sp); auto& back = *back_p;
+                core::LoadPlan load2;
+                core::Loader loader2;
+                if (back.open(res, h_rows, load2, err) && loader2.run(load2, err) && back.attach(err)) {
+                    const auto held = [&] {   // what each expert on the card holds there
+                        std::vector<std::vector<uint8_t>> v;
+                        for (int l = 0; l < sp.n_layers; ++l)
+                            for (int e = 0; e < kExperts; ++e) {
+                                const uint8_t* dev = (const uint8_t*) back.locate(l, e).dev;
+                                std::vector<uint8_t> x(dev ? (size_t) (e >= 32 ? L_big.bytes : L_sm.bytes) : 0);   // as build_mixed_file above
+                                CHECK(!dev || cudaMemcpy(x.data(), dev, x.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+                                v.push_back(std::move(x));
+                            }
+                        return v;
+                    };
+                    const auto count = [](const auto& v) { return std::count_if(v.begin(), v.end(), [](const auto& x) { return !x.empty(); }); };
+                    const auto before = held();
+                    for (int round = 0; round < 2; ++round) {   // the second loan is taken with most experts still away
+                        uint64_t avail = 0, total = 0;
+                        CHECK(core::device_memory(-1, avail, total, err));
+                        CHECK(back.lend(avail - back.free_floor() + back.slots_by_card()[0].bytes - seg, /*scratch=*/true));
+                        void* const b = back.lent_data();
+                        CHECK(b && cudaMemset(b, 0xff, back.lent_bytes()) == cudaSuccess);
+                        back.refill(5);   // nothing while the loan is out
+                        back.settle();
+                        CHECK(count(held()) == first_empty);
+                        std::vector<uint8_t> left((size_t) back.lent_bytes(), 1);
+                        CHECK(back.reclaim(err, /*restore=*/true) && count(held()) == first_empty);
+                        CHECK(b && cudaMemcpy(left.data(), b, left.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+                        CHECK(std::all_of(left.begin(), left.end(), [](uint8_t v) { return v == 0; }));   // no prompt's numbers beside a filled slot
+                        back.refill(5);
+                        back.settle();
+                        CHECK(count(held()) == first_empty + 5 && back.refilling());
+                    }
+                    for (int i = 0; i < 1000 && count(held()) < count(before); ++i) back.refill(5), back.settle();
+                    back.refill(5);
+                    CHECK(held() == before && !back.refilling());
+                } else {
+                    CHECK(false);
+                }
             }
             platform::close_fd(mfd);
         }

@@ -513,6 +513,7 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
 bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, bool defer_peer) {
+    const bool behind = restore_lent && s_.refill_beside_windows && !reads_.is_open();   // refill() brings them back
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     if (!defer_peer && has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/false)) {
@@ -521,9 +522,22 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
     }
     if (lent_bytes_) {
         ++backing_epoch_;
+        void* const taken = lent_data();
+        const size_t n = (size_t) lent_bytes_;
         lent_bytes_ = 0;
+        if (behind) {   // slots stay empty beside filled ones, whose last loads read into the next: not a prompt's numbers (ExpertCache::open_sized)
+            cudaError_t ce = cudaMemsetAsync(taken, 0, n, copy_stream_);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(copy_stream_);
+            if (ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier reclaim zero: %s", cudaGetErrorString(ce));
+                tier_failed_ = true;
+                err = s_.name + ": failed to clear returned VRAM expert slots";
+                return false;
+            }
+        }
         count_live();
-        if (restore_lent && !restore(false, defer_peer)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        if (behind) refill_ = recalled();
+        else if (restore_lent && !restore(false, defer_peer)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;
     }
     if (ext_lent_bytes_) {
@@ -541,8 +555,8 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
         ext_live_.clear();
         ext_loan_zero_pending_ = true;
         ++backing_epoch_;
-        if (restore_lent && s_.refill_beside_windows && !reads_.is_open()) {
-            refill_ = true;
+        if (behind) {
+            refill_ = recalled();
             if (!finish_bulk()) {
                 err = s_.name + ": failed to clear returned VRAM expert slots";
                 return false;
@@ -675,7 +689,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
 }
 
 void ExpertTier::refill(int n) {
-    if (!refill_ || tier_failed_ || ext_per_layer_ <= 0 || ext_lent_bytes_ > 0 || recall_.empty()) return;
+    if (!refill_ || tier_failed_ || lent_bytes_ > 0 || ext_lent_bytes_ > 0 || recall_.empty() || !base_ready()) return;
     const int64_t nb = base_slots();
     const auto owned = [&](int l, int e) {   // resident, or on its way to a slot
         if (res_[(size_t) l * n_expert_ + e] >= 0) return true;
@@ -685,15 +699,16 @@ void ExpertTier::refill(int n) {
         return in(base_lo_[(size_t) l], live_n(l)) || in(nb + ext_lo(l), ext_live_n(l));
     };
     n -= (int) queue_.size();
+    const bool whole = closed_wanted(0) == 0;
     // One expert a layer and round, so that every layer's most recently used come first. A layer is done when it has no
-    // expert or no free slot left; what use brought in meanwhile stays.
+    // expert or no free slot left; what use brought in meanwhile stays. While slots are closed its list waits for them.
     int done = 0;
     for (; n > 0 && done < n_layers_; refill_at_ = (refill_at_ + 1) % n_layers_) {
         std::vector<int32_t>& r = recall_[(size_t) refill_at_];
         size_t i = 0;
         while (i < r.size() && (!pinned(refill_at_, r[i]) || owned(refill_at_, r[i]))) ++i;
         const bool put = i < r.size() && bulk_place(refill_at_, r[i], stamp_[(size_t) refill_at_ * n_expert_ + r[i]]);
-        if (i < r.size() && !put) r.clear();
+        if (i < r.size() && !put) { if (whole) r.clear(); }
         else r.erase(r.begin(), r.begin() + (ptrdiff_t) std::min(i + 1, r.size()));
         if (put) --n, done = 0;
         else ++done;
