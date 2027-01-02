@@ -5,6 +5,8 @@ BF16: its routed experts are MXFP4, the format they were trained in, and no BF16
 the release's own bits. The method is the [quality suite](quality-suite.md); the pack and its converter are in
 [model file](../model-file/mistral5.md), the model in its [guide](../models/mistral5.md).
 
+See [MXFP4 expert parity](mxfp4-expert-parity.md) for the optional aligned arithmetic and greedy replay mode.
+
 ## Where each stage rounds
 
 | Part | Format |

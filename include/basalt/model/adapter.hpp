@@ -137,6 +137,7 @@ struct LoadRequest {
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
     int64_t prompt_cache_every = 0;   ///< token interval for checkpoints inside a long prompt (0: off)
+    bool mxfp4_expert_parity = false;  ///< opt in to aligned MXFP4 expert arithmetic
     bool reproducible = false;        ///< avoid placement decisions based on transfer completion times
     bool short_text_guard = false;    ///< a short text's rows keep off the experts of its first token (changes output)
     bool draft_follow = true;         ///< those experts follow the text (not with --reproducible: they arrive by disk time)

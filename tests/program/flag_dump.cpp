@@ -73,6 +73,7 @@ void dump_common(const CommonOptions& o) {
     put("gpu_share", o.gpu_share); put("gpu_plan", o.gpu_plan); put("arch", o.arch);
     put("ppl_base", o.ppl_base); put("ppl_out", o.ppl_out); put("spec", o.spec);
     put("spec_given", o.spec_given); put("suffix_draft", o.suffix_draft); put("ngram_draft", o.ngram_draft); put("mtp_max_t", o.mtp_max_t);
+    put("mxfp4_expert_parity", o.mxfp4_expert_parity);
     put("reproducible", o.reproducible); put("spec_oracle", o.spec_oracle); put("draft_experts", o.draft_experts);
     put("drafter_device", o.drafter_device); put("diag_teacher", o.diag_teacher); put("diag_tier_frozen", o.diag_tier_frozen);
     put("diag_sleep_refuse", o.diag_sleep_refuse);

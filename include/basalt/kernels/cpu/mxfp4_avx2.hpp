@@ -22,6 +22,23 @@ void mxfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
 
+/// Gateless MXFP4 W_up (768 inputs): match the CUDA warp's half-block and reduction order.
+void mxfp4_256_cuda_order_up_rows(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
+                                float* const* out, int r0, int r1);
+
+/// V1 scalar-lane reference and explicit V2 ISA rungs, retained for strict parity tests.
+void mxfp4_256_cuda_order_up_rows_reference(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
+                                          float* const* out, int r0, int r1);
+void mxfp4_256_cuda_order_up_rows_base(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
+                                     float* const* out, int r0, int r1);
+void mxfp4_256_cuda_order_up_rows_vnni(const uint8_t* w, size_t row_bytes, const void* const* act, int nt,
+                                     float* const* out, int r0, int r1);
+
+/// Gateless MXFP4 column-major W_down against Q8_0 (768 x 4096), ranges aligned to 64 rows.
+void mxfp4_256_cuda_order_sparse_down_rows(const uint8_t* w, const void* const* hq, int nt, float* const* out, int r0, int r1);
+void mxfp4_256_cuda_order_sparse_down_rows_base(const uint8_t* w, const void* const* hq, int nt, float* const* out, int r0, int r1);
+void mxfp4_256_cuda_order_sparse_down_rows_vnni(const uint8_t* w, const void* const* hq, int nt, float* const* out, int r0, int r1);
+
 /// Explicit ISA rungs (`_base`: AVX2 vpmaddubsw+vpmaddwd; `_vnni`: AVX-VNNI vpdpbusd behind cpu_avxvnni_ok).
 void mxfp4_256_gu_rows_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                             const void* const* act, int nt, float* const* ff, int r0, int r1);
@@ -44,6 +61,13 @@ inline bool mxfp4_256_fits(int, int) noexcept { return false; }
 inline void mxfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*,
                               int, int) {}
 inline void mxfp4_256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_cuda_order_up_rows(const uint8_t*, size_t, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_cuda_order_up_rows_reference(const uint8_t*, size_t, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_cuda_order_up_rows_base(const uint8_t*, size_t, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_cuda_order_up_rows_vnni(const uint8_t*, size_t, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_cuda_order_sparse_down_rows(const uint8_t*, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_cuda_order_sparse_down_rows_base(const uint8_t*, const void* const*, int, float* const*, int, int) {}
+inline void mxfp4_256_cuda_order_sparse_down_rows_vnni(const uint8_t*, const void* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_gu_rows_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
                                    float* const*, int, int) {}
 inline void mxfp4_256_gu_rows_vnni(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,

@@ -9,6 +9,7 @@
 
 #include "mxfp4_cpasync.cuh"
 #include "iq_kernels_quant.cuh"
+#include "basalt/kernels/mxfp4_relu2.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -16,6 +17,12 @@ namespace {
 constexpr int kStNff = 4096;                    // the down row's inputs
 constexpr int kStDnBytes = (kStNff / 32) * 17;  // a down row: 128 blocks of 17 bytes
 constexpr int kStBuf = 8 * kStDnBytes;
+
+// Keep the canonical arithmetic in a single device function instead of expanding
+// its rational evaluation into each large grouped expert kernel.
+static __device__ __noinline__ float mxfp4_relu2_device(float u) {
+    return mxfp4_relu2(u);
+}
 
 // mxfp4_gu_pair24 with the activation blocks in shared memory (plain loads: __ldg is for global memory).
 __device__ __forceinline__ Mxfp4Q8Half st_load_q8_half(const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -333,14 +340,21 @@ native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, 
             __syncthreads();
             if (warp < n) {
                 const float u = tile[32 * warp + lane];
-                const float r = u <= 0.0f ? 0.0f : fmaxf(L.relu2_cap * tanhf(u / L.relu2_cap), 0.0f);
+                // Keep the fused and separate activation bitwise identical on the Nano geometry.
+                float h;
+                if (L.mxfp4_expert_parity && mxfp4_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap)) {
+                    h = mxfp4_relu2_device(u);
+                } else {
+                    const float r = u <= 0.0f ? 0.0f : fmaxf(L.relu2_cap * tanhf(u / L.relu2_cap), 0.0f);
+                    h = __fmul_rn(r, r);
+                }
                 const long long i = (long long) (e + warp) * L.n_ff + 32 * (long long) blockIdx.x + lane;
                 if constexpr (MASK) {
-                    const int8_t q = q8_1_store_code(__fmul_rn(r, r), hq, i);
+                    const int8_t q = q8_1_store_code(h, hq, i);
                     const uint32_t b = __ballot_sync(0xffffffffu, q != 0);
                     if (lane == 0) act_mask[i >> 5] = b;
                 } else {
-                    q8_1_store(__fmul_rn(r, r), hq, i);
+                    q8_1_store(h, hq, i);
                 }
             }
         }

@@ -112,6 +112,15 @@ public:
         }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
+        if (o.mxfp4_expert_parity && o.reproducible) {
+            if (o.max_running > 1) {
+                basalt::log::error("basalt mistral5", "--mxfp4-expert-parity with --reproducible requires --max-running 1");
+                return 2;
+            }
+            // Use the pack's MTP drafter only, not prompt-lookup proposals.
+            o.suffix_draft = 0;
+            o.ngram_draft = 0;
+        }
         if (prompt_tight_staging())
             o.lossy.push_back({"--prompt-tight-staging", "--prompt-tight-staging reads long prompts in chunks where the default uses decode windows"});
         return std::nullopt;

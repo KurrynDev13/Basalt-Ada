@@ -32,7 +32,12 @@ What the flag does not cover:
   `--expert-cache` sets a total slot count, not a per-layer limit.
   `--adapt-swaps 0` and `--peer-adapt-swaps 0` stop their adaptive swaps ([adaptive](adaptive.md)).
 
-Output: the card and the CPU pool round differently, so a frozen run's text differs from an unfrozen run's. Existing
+Output: the card and the CPU pool can round differently, so a frozen run's text can differ from an unfrozen run's.
+For the supported 768 x 4096 gateless MXFP4 experts, [`--mxfp4-expert-parity`](../precision/mxfp4-expert-parity.md)
+opts in to aligned AVX2/AVX-VNNI and CUDA projections, canonical squared-ReLU and sparse Q8 down arithmetic.
+The original arithmetic remains the default. In combination with `--reproducible`, it also fixes expert job grouping,
+uses the standard router projection and turns off prompt lookup. This combined mode refuses unsupported geometry,
+placement and partial sparse down alignment; it is intended for greedy replay, not an unconditional bitwise guarantee. Existing
 identity checks pin the tier this way and add the other pins their page names
 ([DeepSeek](../precision/deepseek41.md), [Hy4-flash](../precision/hy4-flash.md)). That is how those checks are run, not a
 promise for every model, window width or request mix.
@@ -64,7 +69,8 @@ Limits:
   experts. Replay from a fresh start, or add `--adapt-swaps 0` and `--peer-adapt-swaps 0`.
 - Concurrent requests repeat only when they are admitted at the same windows.
 - With `--expert-cache auto` the slot count can differ between starts. Pass an explicit count.
-- It changes which path computes an expert, not the arithmetic of either path.
+- On its own, it changes which path computes an expert, not the arithmetic of either path.
+  For supported MXFP4 experts, combining it with `--mxfp4-expert-parity` also aligns the arithmetic.
 
 ## Performance tradeoff
 

@@ -6,6 +6,7 @@
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/mxfp4_relu2.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -383,7 +384,7 @@ template<bool PDL, bool MASK = false>
 __global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
                                                                  const int32_t* __restrict__ grp_start,
                                                                  const int32_t* __restrict__ n_groups, int n_ff, float cap,
-                                                                 block_q8_1* __restrict__ hq,
+                                                                 bool canonical, block_q8_1* __restrict__ hq,
                                                                  uint32_t* __restrict__ act_mask) {
     if constexpr (PDL) pdl_trigger();
     const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
@@ -394,13 +395,20 @@ __global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __
         const long long e = i / n_ff;
         const int c = (int) (i - e * n_ff);
         const float u = c < half ? gate[e * half + c] : up[e * half + c - half];
-        const float r = u <= 0.0f ? 0.0f : fmaxf(cap * tanhf(u / cap), 0.0f);
+        // Match the fused Nano activation without changing other gateless geometries.
+        float h;
+        if (canonical) {
+            h = mxfp4_relu2_device(u);
+        } else {
+            const float r = u <= 0.0f ? 0.0f : fmaxf(cap * tanhf(u / cap), 0.0f);
+            h = __fmul_rn(r, r);
+        }
         if constexpr (MASK) {
-            const int8_t q = q8_1_store_code(__fmul_rn(r, r), hq, i);
+            const int8_t q = q8_1_store_code(h, hq, i);
             const uint32_t b = __ballot_sync(0xffffffffu, q != 0);
             if ((i & 31) == 0) act_mask[i >> 5] = b;
         } else {
-            q8_1_store(__fmul_rn(r, r), hq, i);
+            q8_1_store(h, hq, i);
         }
     }
 }
@@ -558,19 +566,20 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const bool sw_v1 = v1;
     if constexpr (ACT == Act::Relu2) {
         if (!fused_relu2) {
+            const bool canonical = L.mxfp4_expert_parity && mxfp4_relu2_geometry(L.up_type, L.n_embd, L.n_ff, L.relu2_cap);
             const dim3 gr((unsigned) ((nh + 255) / 256));
             if (sparse_dn && chain)
                 launch_dependent(relu2_q8_1_entries_kernel<true, true>, gr, s, (const float*) gate, (const float*) up, grp_start,
-                                 n_groups, (int) L.n_ff, L.relu2_cap, hq, act_mask);
+                                 n_groups, (int) L.n_ff, L.relu2_cap, canonical, hq, act_mask);
             else if (sparse_dn)
                 relu2_q8_1_entries_kernel<false, true><<<gr, 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff,
-                                                                          L.relu2_cap, hq, act_mask);
+                                                                          L.relu2_cap, canonical, hq, act_mask);
             else if (chain)
                 launch_dependent(relu2_q8_1_entries_kernel<true>, gr, s, (const float*) gate, (const float*) up, grp_start,
-                                 n_groups, (int) L.n_ff, L.relu2_cap, hq, (uint32_t*) nullptr);
+                                 n_groups, (int) L.n_ff, L.relu2_cap, canonical, hq, (uint32_t*) nullptr);
             else
                 relu2_q8_1_entries_kernel<false><<<gr, 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff, L.relu2_cap,
-                                                                    hq, nullptr);
+                                                                    canonical, hq, nullptr);
         }
     } else if constexpr (ACT == Act::Gelu) {
         if (chain)

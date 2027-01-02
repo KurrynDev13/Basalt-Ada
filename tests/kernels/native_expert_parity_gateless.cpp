@@ -3,6 +3,7 @@
 // rows, the CPU tier (native_fmt_gateless) and the GPU's grouped kernel (native_expert_gateless). Each differs from the
 // reference by its activation rounding only; each token's rows are the same bits alone and beside the others.
 #include "native_expert_parity.hpp"
+#include "basalt/kernels/mxfp4_relu2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "../../src/kernels/cpu/sectors/async.hpp"
 
@@ -11,10 +12,10 @@
 
 namespace native_expert_parity_test {
 
-static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type) {
+static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type, bool parity = false) {
     constexpr int64_t GH = 768, GF = 4096;
     constexpr float cap = 16.f;
-    std::printf("gateless pair %d/%d\n", (int) up_type, (int) down_type);
+    std::printf("gateless pair %d/%d (parity %s)\n", (int) up_type, (int) down_type, parity ? "on" : "off");
     int failures = 0;
     cpu::NativeFmt f;
     std::string err;
@@ -23,8 +24,10 @@ static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type)
         return 1;
     }
     cpu::native_fmt_gateless(f, cap);
+    f.mxfp4_expert_parity = parity;
     auto L = basalt::kernels::native_expert_layout(up_type, down_type, GH, GF);
     basalt::kernels::native_expert_gateless(L, cap);
+    L.mxfp4_expert_parity = parity;
     if (L.bytes != f.bytes || L.down_off != f.down_off) {
         std::printf("gateless: the GPU layout (%zu, down at %zu) and the CPU's (%zu, down at %zu) disagree\n", L.bytes,
                     L.down_off, f.bytes, f.down_off);
@@ -93,7 +96,7 @@ static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type)
             a[k] = act[k].data();
             fp[k] = ff[k].data();
         }
-        // Apply the original clamp to the same rounded projection. Include a split across an odd row.
+        // Compare the appropriate reference projection and activation. Include a split across an odd row.
         cpu::NativeFmt up;
         if (!cpu::native_fmt(up_type, up_type, GF, GH, up, err) || up.d_row != f.up_row) return 1;
         up.down_off = f.up_off;
@@ -103,10 +106,15 @@ static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type)
             cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, 211);
             cpu::native_gu_rows(f, blob.data(), a, n, fp, 211, (int) GF);
             for (int k = 0; k < n; ++k) {
-                cpu::native_down_rows(up, blob.data(), a + k, 1, rp, 0, (int) GF);
+                const bool canonical = parity && basalt::kernels::mxfp4_relu2_geometry(up_type, GH, GF, cap) && f.gu_act == GGML_TYPE_Q8_0 && cpu::cpu_avx2_ok();
+                if (canonical) cpu::mxfp4_256_cuda_order_up_rows_reference(blob.data() + f.up_off, f.up_row, a + k, 1, rp, 0, (int) GF);
+                else cpu::native_down_rows(up, blob.data(), a + k, 1, rp, 0, (int) GF);
                 for (float& u : raw) {
-                    const float v = std::max(cap * std::tanh(u / cap), 0.f);
-                    u = v * v;
+                    if (canonical) u = basalt::kernels::mxfp4_relu2(u);
+                    else {
+                        const float v = std::max(cap * std::tanh(u / cap), 0.f);
+                        u = v * v;
+                    }
                 }
                 if (std::memcmp(fp[k], raw.data(), GF * sizeof(float))) ++failures;
             }
@@ -696,8 +704,10 @@ int check_gateless(cudaStream_t s) {
         {GGML_TYPE_MXFP4, GGML_TYPE_IQ2_S},
         {GGML_TYPE_MXFP4, GGML_TYPE_MXFP4},
     };
-    int failures = 0;
+    int failures = check_relu2(s);
     for (const auto& pair : pairs) failures += gateless_pair(s, pair[0], pair[1]);
+    // Exercise both the default and opt-in arithmetic on the supported geometry.
+    failures += gateless_pair(s, GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, true);
     return failures;
 }
 
