@@ -660,7 +660,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                           smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
                 // Each 32 inputs sum in FP16 with the weights scaled down, so that no sum overflows: MXFP4's halved (at
                 // most 32 x 448 x 3 = 43,008), MXFP8's by 2^-8 (at most 32 x 448 x 448 / 256 = 25,088). The activation
-                // scale takes the factor of 2 (block_scale's is at most 2^120), the finished sum the 2^8.
+                // scale takes the factor of 2 (block_scale's is at most 2^120), the finished sum the 2^8. An MXFP8 sum of at most
+                // 2^-17, two of the smallest products, rounds to zero by this.
                 constexpr float kUnhalve = W4 ? 2.0f : 1.0f;
                 float fa0[MT], fa1[MT];
                 [[maybe_unused]] uint32_t ah[MT][2][4];
