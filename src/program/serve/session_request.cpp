@@ -21,9 +21,9 @@ void SessionRequest::decode_state_begin() {
     nbuf_.assign((size_t) max_lookup_window(), 0);
     ng_used_ = false;
     wide_copy_ = basalt::spec::WideCopy();
-    if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
-        rt_.sfx->sync(ids32.data(), ids32.size());
-    if (rt_.ng && (!in_slot || solo_req)) rt_.ng->sync(ids32.data(), ids32.size());
+    if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(lookup_ids()))
+        rt_.sfx->sync(ids32.data(), lookup_ids());
+    if (rt_.ng && (!in_slot || solo_req)) rt_.ng->sync(ids32.data(), lookup_ids());
 }
 
 void SessionRequest::decode_stats_begin() {
@@ -403,14 +403,14 @@ void SessionRequest::prompt_sfx_begin() {
     const bool eligible = rt_.sfx && (!in_slot || solo_req) && !req_decode_only && max_new > 0 &&
                           n - read_from >= 1024 && !ids32.empty();
     const int32_t* const data = ids32.data();
-    const size_t count = ids32.size();
+    const size_t count = lookup_ids();
     sfx_sync_.start(eligible, [this, data, count]() {
         rt_.sfx->sync(data, count);
     });
 }
 
 void SessionRequest::prompt_sfx_end() {
-    sfx_sync_.finish(ids32.size());
+    sfx_sync_.finish(lookup_ids());
 }
 
 Flow SessionRequest::prompt_end() {
