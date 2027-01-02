@@ -59,7 +59,7 @@ int SessionRuntime::init_before_input() {
         if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
         // a replayed read's rows are not a full read's: a server without the option must not resume them
         if (o.prompt_replay) text += " prompt-replay";
-        if (o.short_text_guard) text += " short-text-guard";   // other rows than without it
+        if (o.short_text_guard > 0) text += " short-text-guard";   // other rows than without it
         disk.set_row_cells(session().disk_row_cells());
         if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");

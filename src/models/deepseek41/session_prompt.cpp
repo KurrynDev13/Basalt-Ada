@@ -91,7 +91,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             prefill_->set_replay_from(from);
             set_replay_floor(prefillp::replay_floor(replay_floor_, r.pos, from));
             kv_valid_ = std::min(kv_valid_, r.pos);
-            prefill_->short_text = m_.tiers().short_text_guard && read_end_ <= kShortText;
+            prefill_->short_text = guarded() && read_end_ <= kShortText;
             const bool ran = prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n);
             if (prefill_->left_rows() && (ran || replay_floor_ > 0))   // a failed replayed read's rows are short as well
                 whole_from_ = prefillp::whole_from(stop, kWindow, replay_floor_, kWindowSlots - kWindow);

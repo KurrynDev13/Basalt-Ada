@@ -12,7 +12,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, KvRoomRefused
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import Event, OutputParser, ends_in_a_quote, forced_call
-from serve.prompt import CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText
+from serve.prompt import CHAT_KEY, CLIP_KEY, CTX_SLACK, REPLY_KEY, PromptText
 from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
 from serve.util.text import IM_END, Detokenizer, StopMatcher, stop_strings
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
@@ -73,7 +73,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
         budget_ready = False
-        sampling = self.with_defaults(sampling)
+        sampling = {**(self.with_defaults(sampling) or {}), CHAT_KEY: True}   # this is the chat routes' run
         # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
         # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it. Apply the model and
         # launch defaults first so they get the same IDs as an explicit request.

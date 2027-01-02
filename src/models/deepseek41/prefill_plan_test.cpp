@@ -680,6 +680,12 @@ int main() {
     // --short-text-guard: the bias the router gets
     {
         using namespace basalt::models::deepseek41;
+        // which requests: all under the flag; else chat ones on the named checkpoint, without --no-short-text-guard
+        CHECK(guards_request(true, false, false) && guards_request(false, true, true));
+        CHECK(!guards_request(false, true, false) && !guards_request(false, false, true));
+        CHECK(guards_chat_by_default(0, "DeepSeek-V4.1-Flash-1214"));
+        CHECK(!guards_chat_by_default(-1, "DeepSeek-V4.1-Flash-1214") && !guards_chat_by_default(1, "DeepSeek-V4.1-Flash-1214"));
+        CHECK(!guards_chat_by_default(0, "DeepSeek-V4.1-Flash"));
         float bias[400] = {};
         bar_first_token_experts(bias, 400, 15);
         CHECK(has_first_token_experts(15) && bias[355] < -1e8f && bias[354] == 0.0f);

@@ -2,9 +2,11 @@
 //
 // The checkpoint routes token 0 at the start of a text through a chain of its own experts, which make its hidden state very
 // large. In a short text another token can take the same chain, and the reply then breaks off or repeats itself. Barring these
-// experts for every text row but the one at position 0 stops that (--short-text-guard). The cause and the table: SGLang PR #58929.
+// experts for every text row but the one at position 0 stops that (--short-text-guard; on for chat requests unless
+// --no-short-text-guard). The cause and the table: SGLang PR #58929.
 #pragma once
 #include <cstdint>
+#include <string_view>
 #include <utility>
 
 namespace basalt::models::deepseek41 {
@@ -17,6 +19,14 @@ inline constexpr const char* kFirstTokenCheckpoint = "V4.1-Flash-1214";
 inline constexpr std::pair<int, int> kFirstTokenExperts[] = {
     {15, 355}, {16, 3}, {18, 147}, {20, 180}, {21, 320}, {22, 121}, {23, 268}, {24, 339}, {25, 244}, {26, 170}, {27, 223},
     {28, 7}, {29, 18}, {29, 243}, {30, 50}, {31, 370}, {33, 332}, {34, 344}, {35, 282}, {35, 316}, {35, 364}, {37, 290}};
+
+/// Whether a server guards chat requests on its own: neither flag (`flag` 0, CommonOptions::short_text_guard), this checkpoint.
+inline constexpr bool guards_chat_by_default(int flag, std::string_view checkpoint) {
+    return flag == 0 && checkpoint.find(kFirstTokenCheckpoint) != std::string_view::npos;
+}
+/// Whether a request is guarded: every one under --short-text-guard (`every`), else one a chat template made (`chat`)
+/// where chat requests are (`chats`).
+inline constexpr bool guards_request(bool every, bool chats, bool chat) { return every || (chats && chat); }
 
 /// Whether rows at `pos`, of a text of `end` tokens so far, keep off these experts: not the first row, not a longer text.
 inline constexpr bool bars_first_token_experts(int64_t pos, int64_t end) { return pos > 0 && end <= kShortText; }

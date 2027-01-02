@@ -130,7 +130,7 @@ class Requests(unittest.TestCase):
             self.assertEqual((status, reply["model"]), (200, "Qwen4" if name == "q.basalt" else name))
             sampling = self.engine.requests[-1][1]
             self.assertEqual((sampling.get(ADAPTER_KEY), sampling["temperature"]), (adapter, temperature))
-        self.assertEqual(ProcessEngine.sampling_keys(sampling | {ADAPTER_KEY: "Qwen4%20pi"}), " adapter=Qwen4%20pi temperature=0.9")
+        self.assertEqual(ProcessEngine.sampling_keys(sampling | {ADAPTER_KEY: "Qwen4%20pi"}), " adapter=Qwen4%20pi chat=1 temperature=0.9")
         self.assertEqual(self.svc.sampling_defaults, {"temperature": 0.9})
 
     def test_the_adapter_name_wins_over_its_base_file(self):

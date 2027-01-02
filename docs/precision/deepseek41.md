@@ -146,6 +146,18 @@ post-training.
   and 2,352 to 2,814 t/s (+20%); decode did not change. There the exact read ran layers 21 to 39 from one start; now each
   starts 127 rows after the one before, so less is left to gain.
 
+### Short-text guard
+
+DeepSeek-V4.1-Flash-1214 routes a text's first token through experts of its own. Another token of a short text can take the
+same chain, and the reply then breaks off or repeats itself. The guard (**changes output**) bars those 22 experts for every
+text token but the first, while prompt and reply together are at most 128 tokens.
+
+- A server guards the requests that came through a chat template (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`).
+  `/v1/completions`, the KoboldAI routes, scoring and the `generate` command are not guarded.
+- `--short-text-guard` guards every request, `--no-short-text-guard` none.
+- A cached prefix is reused as it was computed, whichever kind of request computed it. A chat request and a raw completion
+  that start with the same tokens can therefore share rows, and so can a conversation saved on disk without the guard.
+
 ## Verify windows
 
 `--spec` runs up to 8 rows at once (the default; 6 with `--suffix-draft 0`). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at

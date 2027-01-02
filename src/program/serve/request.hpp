@@ -67,6 +67,7 @@ protected:
     int req_ppl_force{};   ///< ppl_force=1: draft and size windows as decode does, judged against the chunk's tokens
     long long req_score{};
     int req_score_top{};
+    bool req_chat{};
     int req_clip{};
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};
@@ -254,6 +255,8 @@ protected:
     virtual uint64_t adapter_wanted() const { return req_decode_only ? 0 : req_adapter; }
     /// Tell the session which adapter to run with.
     virtual void set_adapter(uint64_t id) { (void) id; }
+    /// Tell the session whether a chat template made this prompt (req_chat).
+    virtual void set_chat(bool chat) { (void) chat; }
     /// Snapshot the neutral running state at `to` before enabling a decode-only adapter.
     virtual bool capture_neutral_snap(int64_t to, ConvCheckpoint& out) { (void) to; (void) out; return false; }
     /// Restores `neutral_snap` (or falls back to an earlier neutral checkpoint / clears live) and resets adapter to 0.

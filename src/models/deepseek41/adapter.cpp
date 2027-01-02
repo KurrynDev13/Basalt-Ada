@@ -145,7 +145,7 @@ public:
         const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;
         if (const std::optional<int> c = model::finish_route_flags(o, used ? (int) used->num() : 0, kRoutePriorBare, "basalt deepseek41"))
             return c;
-        if (o.short_text_guard && meta) {
+        if (o.short_text_guard > 0 && meta) {
             const core::Json* name = kv ? kv->get("general.name") : nullptr;
             if (!name || name->s.find(kFirstTokenCheckpoint) == std::string::npos) {
                 basalt::log::error("basalt deepseek41", "--short-text-guard is made for DeepSeek-V4.1-Flash-1214; this pack is %s",
@@ -154,6 +154,12 @@ public:
             }
             o.lossy.push_back({"--short-text-guard", "--short-text-guard: texts of up to 128 tokens keep off the first token's "
                                                      "experts, which is not the model's own routing"});
+        }
+        const core::Json* named = kv ? kv->get("general.name") : nullptr;
+        if (o.serve && named && guards_chat_by_default(o.short_text_guard, named->s)) {   // only a server gets chat requests
+            o.short_text_chat = true;
+            basalt::log::info("basalt deepseek41", "short-text guard on for chat requests (changes output up to 128 tokens); "
+                                                   "--no-short-text-guard turns it off");
         }
         if (!meta) return std::nullopt;
         const core::Json* native = kv ? kv->get("deepseek41.context_length") : nullptr;

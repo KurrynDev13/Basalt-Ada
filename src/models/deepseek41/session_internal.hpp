@@ -142,9 +142,13 @@ public:
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_adapter(adapter_);
     }
 
+    void set_chat(bool chat) override { chat_ = chat; }
+    /// Whether the request in this session keeps off the first token's experts while its text is short.
+    bool guarded() const { return guards_request(m_.tiers().short_text_guard, m_.tiers().short_text_chat, chat_); }
+
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
-    int window_limit(int64_t pos) const override { return m_.tiers().short_text_guard ? short_text_window_limit(pos) : 0; }
+    int window_limit(int64_t pos) const override { return guarded() ? short_text_window_limit(pos) : 0; }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
@@ -431,7 +435,8 @@ private:
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
     int adapter_ = adapter::Bank::kBase;  ///< the conversation's (set_adapter)
-    // --short-text-guard: the captured heads read their router bias here, [layer] on its card (empty without the option)
+    bool chat_ = false;                   ///< the request came through a chat template (set_chat)
+    // --short-text-guard: the captured heads read their router bias here, [layer] on its card (empty where no request is guarded)
     std::vector<float*> head_bias_;
     int head_guarded_ = -1;      // whether head_bias_ holds the guarded biases (-1: not filled yet)
     int64_t read_end_ = 0;       // the length of the prompt being read, its last token (the first window's) included

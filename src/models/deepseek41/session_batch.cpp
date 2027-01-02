@@ -339,8 +339,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             ra.prior = lossy_->route_prior();
         }
         route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
-        for (int i = 0; m_.tiers().short_text_guard && i < v.n; ++i) {   // the short texts' rows choose again
-            if (!bars_first_token_experts(v.reqs[i].pos, v.reqs[i].pos + rows(i))) continue;
+        for (int i = 0; i < v.n; ++i) {   // the guarded short texts' rows choose again
+            if (!seg(i)->guarded() || !bars_first_token_experts(v.reqs[i].pos, v.reqs[i].pos + rows(i))) continue;
             const size_t r = (size_t) row0(i), k = (size_t) g_.n_used;
             router_select(rlogits_ + r * (size_t) g_.n_expert, m_.guarded_bias(il), rows(i), ra, ids_ + r * k, rw_ + r * k, st);
         }

@@ -14,6 +14,7 @@ from serve.engine.errors import KvRoomRefused, split_err
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
 REPLY_KEY = "_reply"        # sampling key: the prompt's token count where the reply this request continues begins
 ADAPTER_KEY = ("adapter",)  # an adapter entry's engine name; no string, so that no request body can hold it
+CHAT_KEY = ("chat",)       # a chat template made the prompt (Service.generate); no string, as ADAPTER_KEY
 CLIP_KEY = "_clip"          # an id continuation keeps the text prompt's permission to clip to the remaining room
 
 

@@ -662,6 +662,7 @@ Flow Request::restore() {
         runtime_.adapter_cached = want_adapter;
     }
     set_adapter(want_adapter);
+    set_chat(req_chat);   // the session keeps it until its next request, in its slot's windows too
     // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
     // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
     runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {

@@ -76,6 +76,9 @@ CASES = [
     ("deepseek41", ["--ple-row-cache", "0"], None, "engram_cache_rows=0"),
     ("deepseek41", [], None, "request.prompt_replay=false"),                          # what the model is asked for
     ("deepseek41", ["--prompt-replay"], None, "request.prompt_replay=true"),
+    ("deepseek41", [], None, "short_text_guard=0"),
+    ("deepseek41", ["--short-text-guard"], None, "short_text_guard=1"),
+    ("deepseek41", ["--no-short-text-guard"], None, "short_text_guard=-1"),
     ("deepseek41", ["--ple-row-cache", "4194304"], None, "engram_cache_rows=4194304"),
     ("deepseek41", ["--ple-row-cache", "-1"], 2, "--ple-row-cache must fit"),
     ("deepseek41", ["--ple-row-cache", "4294967296"], 2, "--ple-row-cache must fit"),

@@ -239,7 +239,7 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
                          (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
     const int wmax = can_win ? kMaxWindow : 1;
     for (int i = 0; i < n;) {
-        const int w = !head_bias_.empty() && pos + i == 0 ? 1 : std::min(wmax, n - i);   // the first token keeps its experts
+        const int w = guarded() && pos + i == 0 ? 1 : std::min(wmax, n - i);   // the first token keeps its experts
         window_end_ = read_end_;
         const bool ok = step(tokens + i, w, pos + i, false, nullptr, nullptr, err);
         window_end_ = 0;
@@ -329,7 +329,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
     }
-    if (!set_head_bias(bars_first_token_experts(pos, std::max<int64_t>(pos + T, window_end_)))) return false;
+    if (!set_head_bias(guarded() && bars_first_token_experts(pos, std::max<int64_t>(pos + T, window_end_)))) return false;
     // Issue the first Engram layer's SSD reads immediately at window entry (before stage_token and embedding upload)
     // so they overlap both window setup and layer 0; defer later Engram layers until after the first Engram layer's
     // head launches so they never contend with it on the SSD queue.
