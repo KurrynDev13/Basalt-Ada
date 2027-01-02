@@ -726,8 +726,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                             d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
                         } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-                            // Below sm_90 the codes are widened exactly and take the FP16 sums above: Ada's own FP8 MMA
-                            // drops low product bits even with an FP32 output.
+                            // Below sm_90 the codes are widened exactly and take the FP16 sums above: the native FP8
+                            // MMA drops low product bits there even with an FP32 output.
                             kernels::mma_e4m3(d, af[mt], b0, b1);
 #endif
                         }

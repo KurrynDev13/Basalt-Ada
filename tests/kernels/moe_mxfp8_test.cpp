@@ -864,7 +864,7 @@ int main(int argc, char** argv) {
         mx::plan_blocks_w4(db, 1, dblk4, nullptr);
         mx::plan_blocks(db, 1, dblk8, nullptr);
 
-        auto run_zb = [&](const std::vector<uint8_t>& hw, bool w4, bool cm, bool sec) {
+        auto run_zb = [&](const std::vector<uint8_t>& hw, bool w4, bool cm, bool sec, float want = 0.0f) {
             uint8_t* dw;
             ck(cudaMalloc(&dw, hw.size()), "zb dw");
             ck(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "zb dw cp");
@@ -882,7 +882,7 @@ int main(int argc, char** argv) {
             float max_abs = 0.0f;
             for (float v : hy) {
                 if (!std::isfinite(v)) return INFINITY;
-                max_abs = std::max(max_abs, std::abs(v));
+                max_abs = std::max(max_abs, std::abs(v - want));
             }
             return max_abs;
         };
@@ -911,7 +911,7 @@ int main(int argc, char** argv) {
             std::fill(w8.begin(), w8.end(), (uint8_t) 0x38);   // 1.0
             for (size_t i = 0; i < (size_t) R * (C / 128); ++i)
                 std::memset(reinterpret_cast<block_mxfp8*>(w8.data())[i].d, e, 4);
-            large_ok &= run_zb(w8, false, false, false) == std::ldexp((float) C, e - 127 - 20);
+            large_ok &= run_zb(w8, false, false, false, std::ldexp((float) C, e - 127 - 20)) == 0.0f;
         }
         for (void* q : {(void*) dx, da, (void*) dout, (void*) db, (void*) dblk4, (void*) dblk8}) cudaFree(q);
         std::printf("moe_mxfp8 UE8M0 0xFF zero-block: w4=%.3e cm=%.3e sectors=%.3e mxfp8=%.3e\n", e_rm, e_cm, e_sec, e_mx8);
