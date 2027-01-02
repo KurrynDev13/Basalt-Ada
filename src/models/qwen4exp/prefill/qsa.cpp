@@ -375,8 +375,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
     // qsa_block_topk returns the cells it returns from the 3xTF32 row.  Its scratch is m.attn, which the attention below
     // writes and nothing reads before; the key norms are this layer's and chunk's (the appends above are complete).
-    // --exp qsa_select_3x=1 scores every call in 3xTF32; --exp qsa_two_pass_check=1 compares each two-pass call with
-    // the 3xTF32 scores and ids of the same queries (the counts are logged at the prompt's end).
+    // --exp qsa_select_3x=1 scores every call in 3xTF32 (bypassing both the BF16 MMA scorer and two-pass);
+    // --exp qsa_two_pass_check=1 compares each two-pass call with the 3xTF32 scores and ids of the same queries (the
+    // counts are logged at the prompt's end).
     namespace tp = basalt::kernels::two_pass;
     static const bool tp_off = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
     static const bool tp_check = !tp_off && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
@@ -390,7 +391,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
     // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
     int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
-    const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
+    const bool bf_ready = !tp_off && basalt::kernels::qsa_block_scores_bf16_ready(s);
     if (bf_ready) {
         const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
         // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
@@ -412,9 +413,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                 m.steps_host.data() + t0 * basalt::kernels::kStepCount, nb, sel_stride, m.cap,
                                                 s, m.sel_scores, m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs)) continue;
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
-        const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
-                                                                    steps0, nb, sel_stride, s, m.sel_scores, m.cs,
-                                                                    active);
+        const bool bf_call = !tp_off && basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                               steps0, nb, sel_stride, s, m.sel_scores, m.cs,
+                                                                               active);
         if (!bf_call && !tp_tried) {
             tp_tried = true;
             tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
