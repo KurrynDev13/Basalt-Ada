@@ -495,6 +495,9 @@ private:
     DoneCounts done_counts() override;
     void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
     void progress_line(const char* tag, int64_t at_pos);
+    /// The request's ids the prompt lookups may read: a score= request's ids go on past its prompt, with the text it has
+    /// still to write, and a lookup that saw those would draft the answer.
+    size_t lookup_ids() const { return ppl != nullptr ? std::min(ids32.size(), (size_t) n) : ids32.size(); }
 
     basalt::core::DecodeHostTiming host_timing_{};
     basalt::core::DecodeHostTiming::AdaptStats adapt0_{};
