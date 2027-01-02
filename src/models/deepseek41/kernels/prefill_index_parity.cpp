@@ -330,7 +330,7 @@ void bench() {
                bench_stream_us([&](void* s) { indexer_select_batch(a, qr.p, x.p, dpos.p, T, ws.p, s); }, 10),
                (double) n_comp * kIdxRowBytes);
     // the prompt's call shapes: tokens a call and key rows
-    for (const auto& [t, n] : {std::pair{183, 98304}, std::pair{343, 49152}}) {
+    for (const auto& [t, n] : {std::pair{343, 49152}, std::pair{176, 98304}, std::pair{32, 491520}}) {
         Dev<uint8_t> keys(packed_rows(n, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 57));
         for (int i = 0; i < t; ++i) pos[i] = 2 * n - t + i;
         Dev<int32_t> at(std::vector<int32_t>(pos.begin(), pos.begin() + t));

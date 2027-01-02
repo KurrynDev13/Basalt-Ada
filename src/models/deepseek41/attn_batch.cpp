@@ -460,10 +460,11 @@ private:
                     err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
                     return false;
                 }
-                // tokens per indexer call: the score buffers of a call (rows x tokens) stay inside the workspace
+                // tokens per indexer call: the score buffers of a call (rows x tokens) stay inside the workspace, and the
+                // kernels take 16 tokens a block
                 const size_t rows = (size_t) ((p0 + S) / ratio) + 1;
                 const int index_tokens = (int) std::max<size_t>(16, std::min<size_t>(kSub, (kIndexBudget - 4096) /
-                    ((kIdxHeads * kIdxDim + kIdxHeads) * 4 + rows * 9)));
+                    ((kIdxHeads * kIdxDim + kIdxHeads) * 4 + rows * 9)) & ~(size_t) 15);
                 for (int g0 = 0; g0 < S; g0 += index_tokens) {
                     const int n = std::min(index_tokens, S - g0);
                     IndexerArgs ia;
