@@ -50,6 +50,29 @@ class _Generation(Extension):
         return caller()
 
 
+class _Sandbox(ImmutableSandboxedEnvironment):
+    """The sandbox, quick enough to run over a whole conversation at each call: a message's field is read straight from
+    its dict, where the sandbox would try an attribute first, and the verdict on an attribute is kept by type and name,
+    all it depends on. Names a dict has itself (`items`, `update`) go the sandbox's way."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._safe: dict[tuple[type, str], bool] = {}
+
+    def getattr(self, obj, attribute):
+        if type(obj) is dict and not hasattr(dict, attribute):
+            return obj[attribute] if attribute in obj else self.undefined(obj=obj, name=attribute)
+        return super().getattr(obj, attribute)
+
+    def is_safe_attribute(self, obj, attr, value):
+        safe = self._safe.get((type(obj), attr))
+        if safe is None:
+            safe = super().is_safe_attribute(obj, attr, value)
+            if len(self._safe) < 1024:           # a template can build names from what a client sent
+                self._safe[type(obj), attr] = safe
+        return safe
+
+
 class ChatTemplate:
     """The model's chat template, rendered with the Jinja settings of transformers' apply_chat_template."""
 
@@ -64,8 +87,7 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                            extensions=["jinja2.ext.loopcontrols", _Generation])
+        env = _Sandbox(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _Generation])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = source
@@ -450,12 +472,16 @@ def _is_source(item: dict, key: str) -> bool:
 
 
 def _has_tag_with(v, pat, prefix: str) -> bool:
-    if isinstance(v, str):
-        return (not prefix or prefix in v) and pat.search(v) is not None
-    if isinstance(v, dict):
-        return any(_has_tag_with(x, pat, prefix) for k, x in v.items() if not _is_source(v, k))
-    if isinstance(v, list):
-        return any(_has_tag_with(x, pat, prefix) for x in v)
+    left = [v]
+    while left:
+        v = left.pop()
+        if isinstance(v, str):
+            if (not prefix or prefix in v) and pat.search(v) is not None:
+                return True
+        elif isinstance(v, dict):
+            left.extend([x for k, x in v.items() if not _is_source(v, k)] if "source" in v else v.values())
+        elif isinstance(v, list):
+            left.extend(v)
     return False
 
 
