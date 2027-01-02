@@ -7,6 +7,14 @@ can also use system RAM and peer GPUs. The optional `-DPEER_AMPERE=ON` enables A
 The C++/CUDA engine is in `src/` and `include/`, with each model under `src/models/<model>`.
 The Python server in `serve/` provides OpenAI- and Anthropic-compatible APIs.
 
+## Upstream syncs
+
+A merge that takes upstream's side of a file both sides changed drops the fork's change with no conflict and no failing test. Before a sync merges into `main`:
+
+- **Audit the merge.** `python3 tools/sync_audit.py <main before the sync> <upstream revision> <sync branch>` lists every code file where lines the fork had added are gone; `--show PATH` prints them. Read each listed file and answer it in the sync PR: upstream carries the change, the change is restored, or it is dropped on purpose and why. An empty list proves nothing, and where upstream split a file the lines that moved count as lost: the tool's docstring says what it cannot see.
+- **Try every fork-only switch.** A switch can still be accepted after the code behind it is gone. Check that each one changes what it is meant to change.
+- **Use a merge commit.** Rebase and squash drop the record that upstream's commits are in, and the next audit starts from the wrong base.
+
 ## Rules
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) in full, along with these agent-specific rules.
@@ -17,6 +25,6 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) in full, along with these agent-specif
 - **Read before answering.** Check the code, docs and existing results before stating a fact about Basalt.
 - **Prevent duplicate PRs and require evidence.** Before proposing or opening a PR, check open issues and PRs for the same work. Don’t claim ABBA or KLD validation is complete unless the underlying run evidence is available, verifiable, and tied to the candidate and baseline revisions.
 - **No amends, no force-pushes.** Always make new commits.
-- **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
+- **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits). An upstream sync takes a merge commit.
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
