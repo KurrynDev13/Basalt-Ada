@@ -113,6 +113,10 @@ struct MqaArgs {
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
     float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied (may be null if xq_out set)
     void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
+    /// sparse_mqa_tc only, in place of out: the rows as prefill::mxfp8::quantize_rows gives them for the grouped wo_a, [8 groups][mx_rows][4096],
+    /// this call's tokens at mx_t0 up
+    void* mx_out = nullptr;
+    int mx_rows = 0, mx_t0 = 0;
 };
 
 /// Floats of workspace sparse_mqa needs.

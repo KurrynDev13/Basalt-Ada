@@ -2,6 +2,7 @@
 // their values and against the scalar sparse_mqa at the real geometry (64 heads x 512, up to 128 window rows and 512
 // selected rows, with the sink and the inverse RoPE), and the token's independence of the call's width. Prints
 // microbench lines.
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_attn.hpp"
@@ -88,7 +89,7 @@ std::vector<uint8_t> packed(std::vector<float>& v, bool window, bool fp16) {
 
 struct Result {
     double max_abs, rms_rel;
-    bool token_independent;
+    bool token_independent, codes;
 };
 
 Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
@@ -113,7 +114,7 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     const auto ref = reference(c, q, win, comp, sel, limit, wstart, sinks, pos, rope);
 
     Dev<uint8_t> wdev(wrows), cdev(crows);
-    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * 64 * 512), dws(sparse_mqa_workspace_floats(c.T, c.n_sel));
+    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * 64 * 512), dws(c.T <= kAttnMaxTokens ? sparse_mqa_workspace_floats(c.T, c.n_sel) : 1);
     Dev<int32_t> dsel(sel), dlim(limit), dws0(wstart), dwn(wn), dpos(pos);
 
     MqaArgs a;
@@ -127,17 +128,42 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     dstest::check(cudaStreamSynchronize(s), "run");
     const auto got = dout.down();
     const auto e = dstest::compare(got, ref, 1e-2);
-    Dev<float> dscalar((size_t) c.T * 64 * 512);
-    {
+    if (c.T <= kAttnMaxTokens) {   // the decode kernel takes a window
+        Dev<float> dscalar((size_t) c.T * 64 * 512);
         MqaArgs b = a;
         b.out = dscalar.p;
         sparse_mqa(b, dws.p, s);
         dstest::check(cudaStreamSynchronize(s), "scalar");
+        std::printf("%s: rms_rel vs scalar %.2e\n", name, dstest::compare(got, dscalar.down(), 1e-2).rms_rel);
     }
-    const auto es = dstest::compare(got, dscalar.down(), 1e-2);
 
+    bool same = true, codes = true;
+    {   // wo_a's MXFP8 input written by the kernel, in two calls, against the rows of `out` quantized
+        namespace mx = basalt::prefill::mxfp8;
+        const size_t bytes = mx::act_bytes((int64_t) c.T * kAttnGroups, kAttnGroupIn);
+        std::vector<int32_t> ids;
+        for (int k = 0; k < kAttnGroups; ++k)
+            for (int t = 0; t < c.T; ++t) ids.push_back(t * kAttnGroups + k);
+        Dev<int32_t> dids(ids);
+        Dev<uint8_t> want(std::vector<uint8_t>(bytes, 0x55)), have(std::vector<uint8_t>(bytes, 0x55));
+        mx::quantize_rows(dout.p, dids.p, (int64_t) c.T * kAttnGroups, kAttnGroupIn, kAttnGroupIn, want.p, s);
+        for (int t0 = 0; t0 < c.T; t0 += (c.T + 1) / 2) {
+            MqaArgs b = a;
+            b.n_tokens = std::min((c.T + 1) / 2, c.T - t0); b.q = dq.p + (size_t) t0 * 64 * 512; b.win_start = dws0.p + t0; b.win_n = dwn.p + t0;
+            b.sel = c.n_sel ? dsel.p + (size_t) t0 * c.n_sel : nullptr; b.comp_limit = dlim.p + t0; b.pos = dpos.p + t0;
+            b.out = nullptr; b.mx_out = have.p; b.mx_rows = c.T; b.mx_t0 = t0;
+            sparse_mqa_tc(b, dws.p, s);
+        }
+        dstest::check(cudaStreamSynchronize(s), "codes");
+        codes = want.down() == have.down();
+        if (bench) {
+            MqaArgs b = a;
+            b.out = nullptr; b.mx_out = have.p; b.mx_rows = c.T;
+            const double two = dstest::bench_us([&] { sparse_mqa_tc(a, dws.p, nullptr); mx::quantize_rows(dout.p, dids.p, (int64_t) c.T * kAttnGroups, kAttnGroupIn, kAttnGroupIn, want.p, nullptr); });
+            std::printf("T %d: attention and quantize %.1f us, in one kernel %.1f us\n", c.T, two, dstest::bench_us([&] { sparse_mqa_tc(b, dws.p, nullptr); }));
+        }
+    }
     // token t alone must give the same bits as inside the batch
-    bool same = true;
     for (int t = 0; t < c.T && same; ++t) {
         MqaArgs b = a;
         b.n_tokens = 1; b.q = dq.p + (size_t) t * 64 * 512; b.win_start = dws0.p + t; b.win_n = dwn.p + t;
@@ -156,10 +182,10 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         dstest::bench_line(name, us, ((double) c.win_n[0] * kWinRowBytes + (double) c.n_sel * kCompRowBytes) * c.T +
                                          (double) c.T * 64 * 512 * 8);
     }
-    std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e (vs scalar %.2e)  token-independent %s\n", name, c.T,
-                c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, es.rms_rel, same ? "yes" : "NO");
+    std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e  token-independent %s, MXFP8 rows %s\n", name, c.T,
+                c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO", codes ? "equal" : "DIFFER");
     cudaStreamDestroy(s);
-    return {e.max_abs, e.rms_rel, same};
+    return {e.max_abs, e.rms_rel, same, codes};
 }
 
 }  // namespace
@@ -175,12 +201,14 @@ int main() {
         {"window only fp16 T4", {4, 0, 128, 10, false, {128, 5, 77, 1}, true}},
         {"short sel T2", {2, 200, 128, 300, false, {128, 20}}},
         {"window only T4", {4, 0, 128, 10, false, {128, 5, 77, 1}}},
+        {"chunk T32", {32, 512, 1056, 3000, true, std::vector<int>(32, 128)}},
         {"nothing visible T2", {2, 64, 128, 100, true, {0, 3}}},
     };
     for (auto& r : rows) {
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);
         v.expect(res.rms_rel < 3e-3, r.name);
         v.expect(res.token_independent, "token independence");
+        v.expect(res.codes, "the kernel's MXFP8 rows against quantize_rows");
     }
     run(rows[0].c, 7, true, "mqa_tc T1 sel512 win128");
     run(rows[1].c, 8, true, "mqa_tc T4 sel512 win128");

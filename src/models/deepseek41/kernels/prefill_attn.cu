@@ -23,6 +23,7 @@
 // SOFTWARE.
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 #include "basalt/throw.hpp"
 #include "cache_rows.cuh"
 #include "mqa_tc_helpers.cuh"
@@ -70,7 +71,7 @@ __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, flo
 // - 16 threads/key coalesced 128-bit loads directly from FP8 window (528 B) and FP4 compressed (288 B) rows.
 // - 2x-rate FP16-accumulate MMA (mma.m16n8k16.f16.f16.f16.f16) flushed to FP32 per 32-dim pair (QK^T) and per 32-key
 //   tile (PV), hardware __expf softmax, and fused in-register inverse RoPE on dims 448..511.
-template <bool kPacked>
+template <bool kPacked, bool kMx>
 __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bool sparse) {
     extern __shared__ __align__(128) unsigned char smraw[];
     constexpr int M = kBlockHeads;
@@ -315,7 +316,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     }
 
     __syncthreads();
-    // Normalize, apply fused inverse RoPE on dims 448..511 (dq == 7), and store float2 to a.out.
+    // Normalize, apply fused inverse RoPE on dims 448..511 (dq == 7), and store float2 to a.out, or with kMx keep them for the codes below.
     const int row = rg * 16 + (lane >> 2);
     const float i0 = 1.f / l_s[row], i1 = 1.f / l_s[row + 8];
     const float pos_f = (float) a.pos[t];
@@ -329,8 +330,37 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             rotate_pair(x0, x1, pos_f, step, a.rope.mscale, true);
             rotate_pair(y0, y1, pos_f, step, a.rope.mscale, true);
         }
-        *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
-        *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
+        if constexpr (kMx) {
+            acc[j][0] = x0, acc[j][1] = x1, acc[j][2] = y0, acc[j][3] = y1;
+        } else {
+            *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
+            *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
+        }
+    }
+    if constexpr (kMx) {   // a block of 32 dims is four of the steps above over the four lanes of a head
+        uint8_t* codes = static_cast<uint8_t*>(a.mx_out);
+        uint8_t* scales = codes + prefill::mxfp8::scale_off((int64_t) kAttnGroups * a.mx_rows, kAttnGroupIn);
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const int head = h0 + row + 8 * hh;
+            const size_t r = (size_t) (head >> 3) * a.mx_rows + a.mx_t0 + t;
+            const int col0 = (head & 7) * kAttnHeadDim + dq * 64;
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                float amax = 0.f;
+#pragma unroll
+                for (int j = 4 * b; j < 4 * b + 4; ++j) amax = fmaxf(amax, fmaxf(fabsf(acc[j][2 * hh]), fabsf(acc[j][2 * hh + 1])));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                float inv;
+                const uint8_t sb = prefill::mxfp8::block_scale(amax, inv);
+#pragma unroll
+                for (int j = 4 * b; j < 4 * b + 4; ++j)
+                    *reinterpret_cast<uint16_t*>(codes + r * kAttnGroupIn + col0 + j * 8 + (lane & 3) * 2) = (uint16_t) __nv_cvt_float2_to_fp8x2(
+                        make_float2(acc[j][2 * hh] * inv, acc[j][2 * hh + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                if ((lane & 3) == 0) scales[r * (kAttnGroupIn / 32) + (col0 >> 5) + b] = sb;
+            }
+        }
     }
 }
 
@@ -339,16 +369,16 @@ void check(const char* what) {
     if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
-template <bool kPacked>
+template <bool kPacked, bool kMx>
 void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
+        cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked, kMx>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
         if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
     }
-    mqa_tc_fused_kernel<kPacked><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
+    mqa_tc_fused_kernel<kPacked, kMx><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
     check("mqa_tc_fused");
 }
 
@@ -362,8 +392,8 @@ void sparse_mqa_tc(const MqaArgs& a, float* workspace, void* stream) {
         basalt::throw_invalid("sparse_mqa_tc: arguments");
     cudaStream_t s = (cudaStream_t) stream;
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
-    if (packed) launch_fused<true>(a, sparse, s);
-    else launch_fused<false>(a, sparse, s);
+    if (packed) a.mx_out ? launch_fused<true, true>(a, sparse, s) : launch_fused<true, false>(a, sparse, s);
+    else a.mx_out ? launch_fused<false, true>(a, sparse, s) : launch_fused<false, false>(a, sparse, s);
 }
 
 }  // namespace basalt::models::deepseek41

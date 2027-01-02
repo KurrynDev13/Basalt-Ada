@@ -353,7 +353,13 @@ private:
         return true;
     }
 
-    // wo_a of the S tokens in attn_, into dst
+    // The attention writes wo_a's MXFP8 input itself, in place of attn_
+    bool codes_ahead(int il) const {
+        const DevTensor* oa = m_.tensor(il, "attn_output_a.weight");
+        return oa && oa->type == kMxfp8;
+    }
+
+    // wo_a of the S tokens in attn_ (in xq_ with codes_ahead), into dst
     bool dense_group(int il, int S, float* dst, void* stream, std::string& err) {
         namespace mmq = basalt::prefill::mmq;
         const DevTensor* oa = m_.tensor(il, "attn_output_a.weight");
@@ -362,7 +368,7 @@ private:
             return false;
         }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+        if (!codes_ahead(il)) mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
         mmq::Product p;
         p.w = oa->ptr;
         p.type = oa->type;
@@ -508,6 +514,7 @@ private:
             a.pos = d_pos + l0;
             a.rope = c_.rope[kind];
             a.out = attn_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
+            if (codes_ahead(il)) a.mx_out = xq_, a.mx_rows = S, a.mx_t0 = l0;
             sparse_mqa_tc(a, mws_, stream);
         }
         return true;
