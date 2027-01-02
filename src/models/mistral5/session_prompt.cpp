@@ -3,6 +3,7 @@
 #include "models/mistral5/vision_tp2_plan.hpp"
 
 #include "basalt/core/cuda_error.hpp"
+#include "basalt/log.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -42,7 +43,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
     const bool tail = !grouped && rows <= from;
-    if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err, 0, left)) return false;
+    if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err, 0, left, pos0 == 0 && !embeds && tokens)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
         if (prompt_->began() && m_.tier()->ext_lent_bytes() > 0 && !prompt_end(err)) return false;
@@ -193,8 +194,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         scan_fork_ = -1;
         prompt_->hold(false);
         err = e.what();
-        std::string rest;   // the path closes: nothing of this read is left for a next one
-        (void) prompt_end(rest);
+        unwind_read();
         return false;
     }
     win_pos_ = pos0 + rows;
@@ -263,9 +263,38 @@ uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_
                                  kv_grow_bytes, direct, direct ? layout_savings(want) : 0);
 }
 
+void Session::unwind_read() noexcept {
+    stale_ = true;
+    if (m_.tp2() || !prompt_) return;
+    unwind_prompt(prompt_->needs_cleanup(), [&](std::string& err) { return prompt_end(err); },
+                  [](const char* reason) { basalt::log::warn("basalt mistral5", "prompt cleanup failed: %s", reason); });
+}
+
+model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+    model::Result result;
+    try {
+        result = read_prompt(r);
+    } catch (...) {
+        unwind_read();
+        throw;
+    }
+    if (!m_.tp2() && (prompt_->head_in_use() || (!result.ok() && prompt_->needs_cleanup()))) {
+        std::string err;
+        if (!prompt_end(err)) {
+            stale_ = true;
+            if (!result.ok()) {
+                basalt::log::warn("basalt mistral5", "prompt cleanup failed: %s", err.c_str());
+                return result;
+            }
+            return {model::Status::Error, "mistral5: " + err};
+        }
+    }
+    return result;
+}
+
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
 // windows of kRows rows (each window's rows kept before the next one).
-model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
+model::Result Session::read_prompt(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;

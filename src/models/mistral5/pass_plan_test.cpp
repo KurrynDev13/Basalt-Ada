@@ -2,6 +2,7 @@
 // chunks as it has slots (the rest is the next pass's), the short last chunk takes the stream made for it only when it fits that
 // stream, and a window-sized last chunk is left to the window kernels; the slots are those the room beside the buffers holds.
 #include "models/mistral5/pass_plan.hpp"
+#include "models/mistral5/prompt_head.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -62,9 +63,75 @@ std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
     }
     return ends;
 }
+void check_head() {
+    basalt::models::mistral5::PromptHead h;
+    std::vector<uint8_t> buffer(4 * 1024 * 1024 + 17, 91);
+    const auto save = [&](uint8_t* to, size_t n) { std::memcpy(to, buffer.data(), n); return true; };
+    const auto write = [&](const uint8_t* from, size_t n) { std::memcpy(buffer.data(), from, n); return true; };
+    const auto read = [&](uint8_t* to, size_t off, size_t n) { std::memcpy(to, buffer.data() + off, n); return true; };
+    const auto fail = [](auto...) { return false; };
+    expect(h.save(buffer.size(), fail), 0, "failed save");
+    expect(h.active(), 0, "no loan after save failure");
+    expect(h.save(buffer.size(), save) && h.active(), 1, "save before staging");
+    expect(h.take(buffer.data(), 3) == buffer.data(), 1, "first slice allocation");
+    expect(h.take(buffer.data(), 1) == buffer.data() + 256, 1, "aligned second block");
+    expect(h.take(buffer.data(), buffer.size()) == nullptr, 1, "head has a fixed capacity");
+    expect(h.take(buffer.data(), SIZE_MAX) == nullptr, 1, "no rounding overflow");
+    expect(h.save(buffer.size(), save), 0, "cannot nest loans");
+    std::fill(buffer.begin(), buffer.end(), 0);
+    expect(h.restore(fail, read) || !h.active(), 0, "failed restore blocks reuse");
+    expect(h.restore(write, fail) || !h.active(), 0, "failed verification blocks reuse");
+    const auto corrupt = [&](const uint8_t* from, size_t n) {
+        write(from, n);
+        buffer.back() ^= 1;
+        return true;
+    };
+    expect(h.restore(corrupt, read) || !h.active(), 0, "verify the last partial block");
+    expect(h.restore(write, read) && !h.active(), 1, "restore after cancellation");
+    expect(std::all_of(buffer.begin(), buffer.end(), [](uint8_t b) { return b == 91; }), 1, "every byte restored");
+    expect(h.restore(fail, fail), 1, "no copy after restore");
+}
+
+void check_unwind() {
+    using basalt::models::mistral5::unwind_prompt;
+    int closes = 0, warnings = 0;
+    std::string warning;
+    const auto report = [&](const char* s) { ++warnings; warning = s; };
+    const auto close = [&](std::string& err) { ++closes; err = "restore failed"; return false; };
+    unwind_prompt(false, close, report);
+    expect(closes, 0, "inactive path stays closed");
+    try {
+        try {
+            throw std::bad_alloc();
+        } catch (...) {
+            unwind_prompt(true, close, report);
+            throw;
+        }
+    } catch (const std::bad_alloc&) {
+        expect(closes, 1, "read is closed before head activation");
+        expect(warnings == 1 && warning == "restore failed", 1, "cleanup cause reported");
+    }
+    unwind_prompt(true, [](std::string&) -> bool { throw std::bad_alloc(); }, report);
+    expect(warnings, 2, "cleanup exception cannot mask the original");
+    unwind_prompt(true, [](std::string&) { return true; }, report);
+    expect(warnings, 2, "successful cleanup is quiet");
+}
+
 }  // namespace
 
 int main() {
+    check_unwind();
+    check_head();
+    using basalt::models::mistral5::saves_passes;
+    expect(saves_passes(253205, 512, 2, 20), 1, "narrow slices near a full pool");
+    expect(saves_passes(16379, 512, 32, 48), 0, "one pass");
+    expect(saves_passes(32790, 2048, 8, 16), 0, "two passes and a tail");
+    expect(saves_passes(8192, 512, 4, 8), 0, "only two passes saved");
+    expect(saves_passes(12288, 512, 4, 8), 1, "half as many passes");
+    expect(saves_passes(12289, 512, 4, 8), 0, "odd final pass");
+    expect(saves_passes(131072, 512, 16, 16), 0, "same capacity");
+    expect(saves_passes(131072, 512, 16, 12), 0, "smaller capacity");
+    expect(saves_passes(0, 512, 1, 8), 0, "empty read");
     // where a read runs as chunks: 320 rows, two windows on a resident tensor pair, 1,024 rows beside a peer that holds enough
     expect(prompt_chunk_from(false, false, W), 320, "one card, or a peer that holds little");
     expect(prompt_chunk_from(true, false, W), 2 * W, "a resident tensor pair");

@@ -45,6 +45,15 @@ inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks
                                      (uint64_t) std::max(1, chunks)});
 }
 
+/// Extra staging is worth a round trip of the head only for a long series of sweeps.
+/// Keep the chunk width and at least halve the pass count, saving at least three sweeps.
+inline bool saves_passes(int64_t rows, int width, int slots, int more) {
+    if (rows <= 0 || width <= 0 || slots <= 0 || more <= slots) return false;
+    const auto passes = [&](int n) { return 1 + (rows - 1) / ((int64_t) width * n); };
+    const int64_t before = passes(slots), after = passes(more);
+    return before - after >= 3 && after <= before / 2;
+}
+
 /// The chunks of a pass over `rows` rows, `chunk` rows each: at most `cap` of the full width and, when the path has a stream for it
 /// (`tail_rows` > 0), one more, short chunk of at most `tail_rows` rows after them. A last chunk of at most `window_rows` rows is left
 /// to the window kernels. The pass then takes min(rows, chunks * chunk) rows; the rest is the next pass's.

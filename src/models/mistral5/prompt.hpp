@@ -10,6 +10,7 @@
 #pragma once
 
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt_head.hpp"
 
 #include <cuda_runtime.h>
 
@@ -97,7 +98,8 @@ public:
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
     /// Slices plan their passes over `left` rows, the read's rows to go (these included).
     /// On a memory shortage, restore the tier and set windows for the rest of this read. A short rest of a sliced read sets windows too.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int left = 0);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int left = 0,
+               bool first_text = false);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -140,6 +142,8 @@ public:
     /// A nested loan restores only the arena mapped when that specific operation began.
     bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1, bool defer_peer = false);
     bool began() const { return began_; }
+    bool needs_cleanup() const { return began_ || preparing_; }
+    bool head_in_use() const { return saved_head_.active(); }
     /// True when the prompt chunk owns separate expert output and hidden-plane buffers beside the mixer's projection. A routed read
     /// has its choices and activations back on the host before its experts run, so none of them run beside the mixer, nor do the
     /// experts of a layer native_experts() reads.
@@ -247,7 +251,8 @@ private:
     void release_unit(int u, int rows, cudaStream_t st);
     bool can_slice() const;
     bool plan_slices(int64_t read, int& pass, std::string& err);   // rows_, slice_ and the pass's chunks for a sliced read
-    bool open_pass(int n);                                         // the other buffers of a sliced pass of n chunks
+    bool prepare_pass(int rows, int& pass, PromptHead& head, cudaStream_t st, std::string& err);
+    bool open_pass(int n, PromptHead& head);                                         // the other buffers of a sliced pass of n chunks
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all(int n);   // for passes of n sliced chunks (1: any other)
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
@@ -264,6 +269,8 @@ private:
     int banks_ = 2;
     int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
+    bool preparing_ = false;   // the sliced read owns a loan, even before its pass buffers are allocated
+    PromptHead saved_head_;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     int cap_ = kMaxChunk;               // the widest a fresh read tries: less after a sliced chunk's buffers did not allocate

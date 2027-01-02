@@ -106,6 +106,12 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   with the fewest passes over the read, then the widest slice (64, 32 or 16), then the widest chunk (steps of 512 rows).
   A read of up to 1,024 rows is never sliced, as a sweep over the experts costs more than its windows: it runs routed where that
   fits, else as windows.
+  For a fresh text read with MTP and one slot, the planner can place the extra sliced pass buffers in the idle
+  output matrix before reserving any regular pass blocks. This keeps the original chunk and slice widths and leaves
+  the unused part of the loan available for expert copies. The planner requires at least three fewer passes and at
+  most half the regular pass count. It saves the borrowed prefix in host RAM if there is enough room above the reserve.
+  After the read, including cancellation, it restores and verifies those bytes before decode. A failed restore requires
+  a model reload. Without room for the host copy the regular plan stands.
 - **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
   in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
