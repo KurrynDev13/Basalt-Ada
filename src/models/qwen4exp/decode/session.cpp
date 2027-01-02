@@ -77,10 +77,13 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
-    // One QSA state carries the RoPE table; the others borrow it.
-    if (q_total > 0)
-        n += qsa_state_bytes(g, max_cells, true, 0, elastic_kv) +
-             (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, elastic_kv);
+    // One QSA state carries the RoPE table; the others borrow it.  Sizes differ per layer when a LastKV consumer ring
+    // is active, so each state is priced by its global layer.
+    if (q_total > 0) {
+        const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+        for (int64_t j = 0; j < q_n; ++j)
+            n += qsa_state_bytes(g, max_cells, j == 0, 0, elastic_kv, (q_ord0 + j) * I + (I - 1));
+    }
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
@@ -115,8 +118,14 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
-    const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(q_total > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    auto qsa_layer_at = [&](int64_t j) { return (s.qsa_ord0 + j) * I + (I - 1); };
+    auto qsa_bytes_at = [&](int64_t j) {
+        return qsa_state_bytes(g, max_cells, j == 0, 0, qsa_kv_elastic() > 0, qsa_layer_at(j));
+    };
+    uint64_t qsa_arena_bytes = 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_arena_bytes += qsa_bytes_at(j);
+    s.qsa_state_arena = take(q_total > 0 ? qsa_arena_bytes : 0);
     s.qsa_states = new QsaState[(size_t) q_total]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
@@ -148,11 +157,16 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
     group.layers = s.qsa_alloc;
-    qsa_set_kv_group(&group);
+    // LastKV consumer ring states keep their K/V in their own kept-page arenas: only the others take group K/V tenants.
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0,
-                           s.kv_disk, (int) j) == 0) {
+        if (!qsa_state_ring_active(g, max_cells, qsa_layer_at(j))) ++group.kv_layers;
+    qsa_set_kv_group(&group);
+    uint64_t qoff = 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const int64_t layer = qsa_layer_at(j);
+        const uint64_t sz = qsa_bytes_at(j);
+        if (qsa_state_init(g, max_cells, qp + qoff, s.qsa_states[s.qsa_ord0 + j],
+                           j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0, s.kv_disk, (int) j, layer) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -160,6 +174,13 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             s.qsa_states = nullptr;
             return 0;
         }
+        const QsaState& qst = s.qsa_states[s.qsa_ord0 + j];
+        if (qst.kv_sink_ring)
+            basalt::log::info("basalt", "LastKV ring: QSA layer %lld own-KV pages %lld -> %lld (sink %lld + ring %lld)",
+                              (long long) layer, (long long) qst.n_pages, (long long) qst.n_slots,
+                              (long long) qst.ring_first_page, (long long) qst.ring_pages);
+        qoff += sz;
+    }
     qsa_set_kv_group(nullptr);
     if (group.arena != nullptr) { s.kv_group = group.arena; s.kv_extra.push_back(group.arena); }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
@@ -186,7 +207,13 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
     session_state_counts(g, layer_lo, layer_hi, q_ord0, q_n, q_total, gdn_ord0, gdn_n);
     uint64_t n = 0;
     n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
-    if (q_total > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false, 0, elastic_kv), SESSION_STATE_ALIGN);
+    if (q_total > 0) {
+        const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+        uint64_t qb = 0;
+        for (int64_t j = 0; j < q_n; ++j)
+            qb += qsa_state_bytes(g, max_cells, false, 0, elastic_kv, (q_ord0 + j) * I + (I - 1));
+        n += align_up(qb, SESSION_STATE_ALIGN);
+    }
     n += align_up(ple_hist_bytes(), SESSION_STATE_ALIGN);
     return n + 4096;
 }
@@ -218,16 +245,27 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     int64_t q_total = 0;
     session_state_counts(g, layer_lo, layer_hi, s.qsa_ord0, s.qsa_alloc, q_total, s.gdn_ord0, s.gdn_alloc);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
-    const uint64_t rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(q_total > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    auto qsa_layer_at = [&](int64_t j) { return (s.qsa_ord0 + j) * I + (I - 1); };
+    auto qsa_bytes_at = [&](int64_t j) {
+        return qsa_state_bytes(g, max_cells, false, 0, qsa_kv_elastic() > 0, qsa_layer_at(j));
+    };
+    uint64_t qsa_arena_bytes = 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_arena_bytes += qsa_bytes_at(j);
+    s.qsa_state_arena = take(q_total > 0 ? qsa_arena_bytes : 0);
     s.qsa_states = new QsaState[(size_t) q_total]();
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
     group.layers = s.qsa_alloc;
-    qsa_set_kv_group(&group);
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope) == 0) {
+        if (!qsa_state_ring_active(g, max_cells, qsa_layer_at(j))) ++group.kv_layers;
+    qsa_set_kv_group(&group);
+    uint64_t qoff = 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const uint64_t sz = qsa_bytes_at(j);
+        if (qsa_state_init(g, max_cells, qp + qoff, s.qsa_states[s.qsa_ord0 + j], rope, 0, nullptr, -1,
+                           qsa_layer_at(j)) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -235,6 +273,8 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
             s.qsa_states = nullptr;
             return 0;
         }
+        qoff += sz;
+    }
     qsa_set_kv_group(nullptr);
     if (group.arena != nullptr) { s.kv_group = group.arena; s.kv_extra.push_back(group.arena); }
     s.ple_hist = (float*) take(ple_hist_bytes());
@@ -242,12 +282,35 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
 }
 
 bool slot_state_remap(SessionState& s, std::string& err) {
-    // the state's ranges were backed again, zeroed (mode 0 page tables are the shared identity, outside them;
-    // mode 1 resets its residency map and disk state so a fresh slot starts empty).
+    // the state's ranges were backed again, zeroed (non-ring mode 0 page tables are the shared identity, outside
+    // them; a LastKV ring's logical->physical table lives inside the range and is (re)written here; mode 1 resets
+    // its residency map and disk state so a fresh slot starts empty).
     if (s.kv_disk != nullptr) s.kv_disk->reset_state();
     bool reset = false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& st = s.qsa_states[s.qsa_ord0 + j];
+        if (st.kv_sink_ring) {
+            if (st.page_table == nullptr || st.n_pages <= 0 || st.ring_pages <= 0) {
+                err = "slot_state_remap: a ring state has no page table";
+                return false;
+            }
+            if (!qsa_ring_table_safe(st.n_pages, st.ring_first_page, st.ring_pages, st.n_slots)) {
+                err = "slot_state_remap: unsafe LastKV ring page table";
+                return false;
+            }
+            std::vector<int32_t> tab((size_t) st.n_pages);
+            for (int64_t pg = 0; pg < st.n_pages; ++pg)
+                tab[(size_t) pg] = (int32_t) (pg < st.ring_first_page
+                                                  ? pg
+                                                  : st.ring_first_page + (pg - st.ring_first_page) % st.ring_pages);
+            // Safe to upload synchronously: only a fresh (0-cell) side is remapped, after its map and on the serving
+            // thread before the slot's first launch; no verifier stream can have a window of this slot in flight, and a
+            // window of another slot reads only its own state (the arenas are per slot).
+            if (cudaMemcpy(st.page_table, tab.data(), tab.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = std::string("slot_state_remap: writing a ring page table failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
         if (st.kv_mode == 1) {
             if (!basalt::kernels::kv_stream_reset(st.map, nullptr, &err)) return false;
             if (st.kv_disk != nullptr) st.kv_disk->rewind_blocks(st.kv_disk_layer, 0);
@@ -298,7 +361,15 @@ int64_t session_kv_cells(const SessionState& s) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.kv_arena == nullptr && st.kv_group == nullptr) return -1;   // not elastic
-        if (st.kv_arena != nullptr) c = c < 0 ? st.kv_arena->cells() : std::min(c, st.kv_arena->cells());
+        // A LastKV ring arena reports INT64_MAX/4 cells once all its kept pages are mapped: then it wraps and covers
+        // any span (it must not bound the session's cells). While only some kept pages are mapped its physical pages
+        // are the identity for logical pages below them, so its backed cells are a real limit and are audited here:
+        // every ensure/read/trim check over session_kv_cells then sees a ring arena that fell behind the others.
+        if (st.kv_arena != nullptr) {
+            const int64_t have = st.kv_arena->cells();
+            const bool ring_full = st.kv_sink_ring && have >= st.n_slots * st.kv_arena->page_cells();
+            if (!ring_full) c = c < 0 ? have : std::min(c, have);
+        }
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
     return c;
@@ -326,7 +397,17 @@ uint64_t session_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64
     if (layer_lo < 0) layer_lo = 0;
     int64_t q_ord0 = 0, states = 0, q_total = 0, gdn_ord0 = 0, gdn_n = 0;
     session_state_counts(g, layer_lo, layer_hi, q_ord0, states, q_total, gdn_ord0, gdn_n);
-    uint64_t b = qsa_kv_floor_bytes(g, max_cells, states, solo, gran, cells);
+    // LastKV ring consumers keep their K/V in a separate kept-page arena, outside the shared elastic group range.
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    int64_t ring_states = 0;
+    uint64_t ring_bytes = 0;
+    for (int64_t j = 0; j < states; ++j) {
+        const int64_t layer = (q_ord0 + j) * I + (I - 1);
+        if (!qsa_state_ring_active(g, max_cells, layer)) continue;
+        ++ring_states;
+        ring_bytes += qsa_ring_pool_bytes(g, max_cells, layer, gran, cells);
+    }
+    uint64_t b = qsa_kv_floor_bytes(g, max_cells, states, solo, gran, cells, false, 0, ring_states) + ring_bytes;
     if (!solo) b += KvArena::array_bytes(slot_state_bytes(g, max_cells, layer_lo, layer_hi, true), 0, 1, max_cells, 0, gran, cells);
     return b;
 }
@@ -396,6 +477,14 @@ bool session_kv_needs_privatize(const SessionState& s, int64_t cells) {
 uint64_t session_kv_share_prefix(SessionState& dst, SessionState& src, int64_t prefix_cells, std::string& err) {
     err.clear();
     if (&dst == &src || prefix_cells <= 0) return 0;
+    // A LastKV consumer ring pool's physical pages are reused by later positions, so its prefix is not immutable and
+    // cannot be copy-on-write shared; callers fall back (prompt re-read/slot copy refused) rather than half-sharing.
+    for (const SessionState* s : {&dst, &src})
+        for (int64_t j = 0; s->qsa_states != nullptr && j < s->qsa_alloc; ++j)
+            if (s->qsa_states[s->qsa_ord0 + j].kv_sink_ring) {
+                err = "prefix sharing is not supported for a LastKV consumer ring pool";
+                return 0;
+            }
     uint64_t shared = 0;
     const auto rollback = [&] {
         std::string drop_err;

@@ -570,6 +570,11 @@ void model_sources(const ModelFile& m, ModelSources& s) {
             s.dflash2 = m.range(sec->s);
     if (s.dflash2.empty()) s.dflash2 = m.range("dflash2");
     if (s.dflash2.empty()) s.dflash2 = m.range("dflash2/data");
+    s.lastkv = {};
+    if (const Json* lk = m.meta().get("lastkv"))
+        if (const Json* sec = lk->get("section"); sec && sec->is_string() && !sec->s.empty())
+            s.lastkv = m.range(sec->s);
+    if (s.lastkv.empty()) s.lastkv = m.range("lastkv");
     s.dmtp = m.range("dmtp");
     s.vision = m.range("vision/mmproj");
     s.model_path = m.path();

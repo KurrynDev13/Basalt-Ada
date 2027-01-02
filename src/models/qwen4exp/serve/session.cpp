@@ -757,6 +757,7 @@ int64_t Session::prompt_checkpoint_rows() const {
 
 // Gate mid-prompt shared-prefix cuts to full expert residency so short tails do not switch routed experts to CPU/MMQ.
 bool Session::shares_prompt_prefixes() const {
+    if (e_.slot_ringed(b_)) return false;   // ring sessions take no prompt checkpoints or shared-prefix cuts
     if (e_.g.n_expert <= 0 || e_.tp.active) return true;
     const int64_t experts = e_.g.n_layers * e_.g.n_expert;
     return !e_.split_ready && ((int64_t) e_.host_res.size() == experts ? experts_home(e_.host_res, 0, experts)
@@ -769,6 +770,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     clear_drawn();
     std::string err;
     if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};
+    // A beside read runs on its worker thread: its slot's open commit is settled on the serving thread in the setup job
+    // (zero_slot / privatize_slot), not here, since the window chains belong to the serving thread.
     if (r.beside) return prefill_beside(r);
     if (std::string why; r.between && !beside_ok(why)) e_.note_beside(why);
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at

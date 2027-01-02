@@ -586,6 +586,11 @@ private:
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     basalt::core::SessionState& tp_slot_state(int b);
     void make_tp_view(basalt::core::SessionState& v, int b);
+    /// Binds a carved session or view's LastKV scratch pointers: the adapter weights and its own donor-layer state.
+    void bind_lastkv_state(basalt::core::SessionState& s) const;
+    void bind_view_lastkv(basalt::core::SessionState& v, const basalt::core::SessionState& t) const;
+    /// True when slot b's QSA states include a LastKV consumer ring.
+    bool slot_ringed(int b) const;
     bool tp_regions(int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
@@ -862,6 +867,26 @@ private:
     /// per slot: the positions a trim refused while a prompt's loan was out keeps (-1: none); applied once the loan is
     /// back, dropped when the slot backs cells again
     std::vector<int64_t> trim_due_;
+    /// per slot: the live position span Engine last learned for it (0: none, or released); kv_release_side never trims
+    /// below cells_needed(span) while it is set, so no caller's trim figure can undercut a live session. Fixed-size and
+    /// atomic so a beside prompt worker and the serving thread may touch it without racing on a resize or a plain load.
+    static constexpr int kMaxLiveSlots = 64;   // matches the server's fixed per-slot tables
+    std::array<std::atomic<int64_t>, kMaxLiveSlots> slot_live_pos_{};
+    /// Positive updates are monotonic: a shorter span from a backing call never lowers the floor while the slot's
+    /// older KV may still be live. Only the explicit release/reset paths call release_slot_live.
+    void note_slot_live(int b, int64_t positions) {
+        if (b < 0 || b >= kMaxLiveSlots || positions <= 0) return;
+        auto& v = slot_live_pos_[(size_t) b];
+        int64_t cur = v.load(std::memory_order_acquire);
+        while (cur < positions && !v.compare_exchange_weak(cur, positions, std::memory_order_acq_rel, std::memory_order_acquire))
+            {}
+    }
+    void release_slot_live(int b) {
+        if (b >= 0 && b < kMaxLiveSlots) slot_live_pos_[(size_t) b].store(0, std::memory_order_release);
+    }
+    int64_t slot_live(int b) const {
+        return b >= 0 && b < kMaxLiveSlots ? slot_live_pos_[(size_t) b].load(std::memory_order_acquire) : 0;
+    }
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};

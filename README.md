@@ -22,6 +22,7 @@
 - **Expert placement.** Supported mixture-of-experts models can use system RAM or [peer GPUs](docs/configuration/gpus.md) for experts that don't fit on the main card. Build with `-DPEER_AMPERE=ON` to use Ampere peers for experts.
 - **Long context.** On Qwen4 and Qwen3.8-Flash-Next, `--kv k8v4` stores keys in 8 bits and values in 4 bits. Use [`--kv-resident`](docs/configuration/index.md) to limit how much of the cache stays in VRAM.
 - **Memory management.** On cards with up to 16 GiB of VRAM, the Qwen4 MTP drafter caches frequently used RAM experts on the GPU. Between requests, [`POST /v1/trim`](docs/api.md) can move conversations to disk and release RAM.
+- **LastKV retrofit packs.** Qwen4 packs can carry an optional `lastkv` section (cross-layer donor-KV attention for the nine consumer full-attention layers): about 10x less KV for those layers and long-context concurrency on a 12 GiB card. See [LastKV retrofit packs](docs/lastkv.md).
 
 ## Requirements
 

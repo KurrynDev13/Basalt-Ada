@@ -22,6 +22,15 @@ PromptRead::SplitPlan PromptRead::split_plan(int64_t a0, int64_t b0, const char*
         if (b0 - a0 > rt_.read_cap()) decline(skip);
         return plan;
     }
+    const auto ringed = [](const basalt::core::SessionState* s) {
+        for (int64_t j = 0; s != nullptr && s->qsa_states != nullptr && j < s->qsa_alloc; ++j)
+            if (s->qsa_states[s->qsa_ord0 + j].kv_sink_ring) return true;
+        return false;
+    };
+    if (ringed(view)) {
+        if (b0 - a0 > rt_.read_cap()) decline("the LastKV consumer ring cannot copy its KV to a prompt-split stage");
+        return plan;
+    }
     const engine_local::SplitPart pr = rt_.split_part(a0, b0, last);
     if (!pr.why.empty()) decline(pr.why);
     if (pr.chunk <= 0) return plan;   // (no reason: the part is one chunk, not longer than one)

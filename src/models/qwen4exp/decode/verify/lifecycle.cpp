@@ -272,6 +272,8 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     sel_ = b.take<int32_t>(T * (uint64_t) cap_);
     attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
     attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
+    q_hi0_ = b.take<float>(T * NH * HD); q_hi1_ = b.take<float>(T * NH * HD);
+    out_own_ = b.take<float>(T * NH * HD); out_h0_ = b.take<float>(T * NH * HD); out_h1_ = b.take<float>(T * NH * HD);
     tail_snap_ = b.take<float>(nQ * TS);
     logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
     shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);

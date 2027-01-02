@@ -3,6 +3,7 @@
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/decode/lastkv.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "pool_floor_room.hpp"
@@ -32,11 +33,55 @@ basalt::core::SessionState& Engine::tp_slot_state(int b) {
     return *tp.bslot_ss[(size_t) b];
 }
 
+namespace {
+bool state_ringed(const basalt::core::SessionState& s) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (s.qsa_states[s.qsa_ord0 + j].kv_sink_ring) return true;
+    return false;
+}
+}  // namespace
+
+bool Engine::slot_ringed(int b) const {
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        const basalt::core::SessionState& u = bslot_ss.empty() ? (k == 0 ? ss : stages[k - 1]->ss) : *bslot_ss[k][(size_t) b];
+        if (state_ringed(u)) return true;
+    }
+    if (tp.active) {
+        const basalt::core::SessionState& u = tp.bslot_ss.empty() ? tp.ss : *tp.bslot_ss[(size_t) b];
+        if (state_ringed(u)) return true;
+    }
+    return false;
+}
+
+void Engine::bind_lastkv_state(basalt::core::SessionState& s) const {
+    // The weights are bound on the main session at startup; a PromptStage's carved session has to be bound again.
+    s.qsa_bufs.lastkv = ss.qsa_bufs.lastkv;
+    s.qsa_bufs.lastkv_donor = nullptr;
+    if (s.qsa_bufs.lastkv == nullptr || s.qsa_states == nullptr) return;
+    const basalt::core::LastkvConfig& cfg = s.qsa_bufs.lastkv->config();
+    if (!basalt::core::is_qsa_layer(g, cfg.donor_layer)) return;
+    const int64_t ord = cfg.donor_qsa_ordinal(g.qsa_interval);
+    if (ord >= s.qsa_ord0 && ord < s.qsa_ord0 + s.qsa_alloc)
+        s.qsa_bufs.lastkv_donor = &s.qsa_states[ord];
+}
+
+void Engine::bind_view_lastkv(basalt::core::SessionState& v, const basalt::core::SessionState& t) const {
+    v.qsa_bufs.lastkv = t.qsa_bufs.lastkv;
+    v.qsa_bufs.lastkv_donor = nullptr;
+    if (t.qsa_bufs.lastkv == nullptr || v.qsa_states == nullptr) return;
+    const basalt::core::LastkvConfig& cfg = t.qsa_bufs.lastkv->config();
+    if (!basalt::core::is_qsa_layer(g, cfg.donor_layer)) return;
+    const int64_t ord = cfg.donor_qsa_ordinal(g.qsa_interval);
+    if (ord >= t.qsa_ord0 && ord < t.qsa_ord0 + t.qsa_alloc)
+        v.qsa_bufs.lastkv_donor = &v.qsa_states[ord];
+}
+
 void Engine::make_tp_view(basalt::core::SessionState& v, int b) {
     const basalt::core::SessionState& t = tp_slot_state(b);
     v = tp.ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    bind_view_lastkv(v, t);
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
     v.ple_prev[0] = t.ple_prev[0];
@@ -71,6 +116,7 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    bind_view_lastkv(v, t);
     if (stage > 0) return;   // the PLE block runs on the stage that holds layer 1
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
@@ -106,7 +152,10 @@ int64_t Engine::slot_backed_cells(int b) {
 Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
     if (std::string e; !slot_kv_usable_all(b, e)) return {Status::Error, e};
     if (kv_floor <= 0 || end_pos <= 0) return {};
+    note_slot_live(b, end_pos);
     bool short_cells = false;
+    // session_kv_cells caps a partially backed LastKV ring arena at its mapped cells, so each ring arena's own backing
+    // is audited here and in read_back's check, not only the group/donor arenas.
     for (size_t k = 0; k <= stages.size(); ++k) {
         const int64_t have = basalt::core::session_kv_cells(stage_state(k, b));
         if (have >= 0 && have < end_pos) { short_cells = true; break; }
@@ -124,6 +173,8 @@ Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
 Result Engine::privatize_slot(int b, int64_t pos, bool trim_tail) {
     std::string e;
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
+    // a last window with no drafts leaves its commit open: it lands before the prompt read or the window touches the state
+    if (!commit_settle(e)) return {Status::Error, e};
     bool needed = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_needs_privatize(stage_state(k, b), pos)) { needed = true; break; }
@@ -198,6 +249,8 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
     std::string e;
     kv_short = false;
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
+    // a last window with no drafts leaves its commit open: it lands before the slot's state is erased
+    if (!commit_settle(e)) return {Status::Error, e};
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return {Status::Error, e};
     if (ver.fold_on()) {   // the fold's stash lands, and every stream stops writing the slot (a window that failed after its launch)
@@ -207,6 +260,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
         }
         if (!ver.fold_zero_check(b, e)) return {Status::Error, e};   // check mode: the outgoing state compared before it is erased
     }
+    release_slot_live(b);   // the slot's state is erased: no live span until the next backing call states one
     bool had_shared = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { had_shared = true; break; }
@@ -294,7 +348,10 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
     if (std::string ue; !slot_kv_usable_all(b, ue)) return {Status::Error, ue};
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
-    if (kv_floor <= 0) return {};
+    if (kv_floor <= 0) {
+        if (positions > 0) note_slot_live(b, positions);
+        return {};
+    }
     const auto need_for = [&](const basalt::core::SessionState& u) {
         const int64_t pos_need = positions >= 0 ? cells_needed(u, positions) : 0;
         return std::min<int64_t>(std::max<int64_t>(pos_need, min_backed_cells), u.max_cells);
@@ -302,7 +359,10 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
     const int n_sides = (int) stages.size() + 1;   // side 0 is CUDA0, k >= 1 the stages
     if (stages.empty()) {   // one card: no side to agree with, so no vectors unless a grow is due
         basalt::core::SessionState& u = stage_state((size_t) 0, b);
-        if (need_for(u) <= basalt::core::session_kv_cells(u)) return {};
+        if (need_for(u) <= basalt::core::session_kv_cells(u)) {
+            if (positions > 0) note_slot_live(b, positions);
+            return {};
+        }
     }
     std::vector<SlotBacking> before((size_t) n_sides);
     // A fit can fail after mapping some arenas on its own card. A failed reset must also leave
@@ -313,6 +373,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
             if (!side.state) continue;
             const bool poisoned = !basalt::core::session_kv_usable(*side.state);
             const int64_t back_to = poisoned ? 0 : side.cells;
+            if (back_to == 0) release_slot_live(b);   // rollback to an empty side releases its live span too
             std::string re;
             if (!kv_release_side(kv_side(j), *side.state, back_to, re, false, back_to == 0 && (poisoned || b > 0)) && !poisoned) {
                 refused = false;
@@ -333,6 +394,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
         std::string ke;
         if (!kv_fit_side(kv_side(k), u, target, ke, true, need)) return rollback(ke, kv_short);
     }
+    if (positions > 0) note_slot_live(b, positions);
     // kv_fit_side may trim a side to min_cells, so the sides can hold different cells: give the extra back on the larger
     // ones so every side holds the least one granted (no regrow here: room_take maps the freed room later)
     int64_t agreed = -1;
@@ -356,6 +418,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
 
 void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
+    if (positions <= 0) release_slot_live(b);   // full release/reset: the slot holds no live span once this trim lands
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     // a conversation that leaves its slot leaves its state too (a lazily backed slot's memory goes back with its cells):
     // the fold lets go of the slot first, and nothing replays its pending rows into memory that is gone
@@ -369,9 +432,10 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     }
     if (kv_floor <= 0) return;
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
-    // it): the KV cannot move until the loan is back. The trim waits for it (trims_due_apply), so a parked conversation's
-    // cells go back to the expert cache then instead of staying backed for a conversation the slot no longer holds.
-    bool lent = false;
+    // it), or a beside prompt read's own layers are on its KV: the KV cannot move until it ends. The trim waits for it
+    // (trims_due_apply), so a parked conversation's cells go back to the expert cache then instead of staying backed
+    // for a conversation the slot no longer holds.
+    bool lent = mail_.on();
     for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
     if (b >= 0 && lent) {
         if (trim_due_.size() <= (size_t) b) trim_due_.resize((size_t) b + 1, -1);
@@ -403,6 +467,7 @@ bool Engine::trims_due() const {
 // the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
 // the trims a loan held back, once it is back (between rounds and before a slot backs cells)
 void Engine::trims_due_apply() {
+    if (mail_.on()) return;   // a beside prompt read's own layers may be reading its KV: its trims wait for it to end
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) return;
     for (size_t b = 0; b < trim_due_.size(); ++b) {
@@ -591,6 +656,12 @@ bool Engine::cards_idle(const char* what, std::string& e) {
 
 // the head holds the PLE hash's last two tokens; the regions: the main card's part, then each later stage's on its card
 bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
+    // A LastKV consumer ring's KV tail is not part of the running state and cannot be rewound: without the tail in a
+    // checkpoint, resuming from it reads overwritten ring pages.  Ring sessions therefore take no prompt checkpoints.
+    if (save && slot_ringed(b)) {
+        e = "LastKV consumer ring: prompt checkpoints are off (its KV tail cannot be rewound)";
+        return false;
+    }
     solo_leave(e);
     if (!slot_kv_usable_all(b, e)) return false;
     if (!save && kv_floor > 0) {
@@ -647,6 +718,8 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
 }
 
 Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
+    if (slot_ringed(b))
+        return {Status::NotImplemented, "LastKV consumer ring: a checkpoint cannot restore this session's KV; reading the prompt from the start"};
     std::string e;
     solo_leave(e);
     if (const Result pr = privatize_slot(b, pos, true); !pr.ok()) return pr;
@@ -703,6 +776,10 @@ bool Engine::gdn_current(int b, const char* why, bool writes, std::string& e) {
 
 // a restore writes the slot's state: every stream idle first, then the fold holds the slot until slot_running_restored
 bool Engine::slot_restore_begin(int b, std::string& e) {
+    if (slot_ringed(b)) {
+        e = "LastKV consumer ring: a checkpoint cannot restore this session's KV; reading the prompt from the start";
+        return false;
+    }
     if (!ver.fold_on()) return true;
     solo_leave(e);
     return commit_settle(e) && ver.wait_commit(e) && cards_idle("running state", e) && ver.fold_restore_begin(b, e);

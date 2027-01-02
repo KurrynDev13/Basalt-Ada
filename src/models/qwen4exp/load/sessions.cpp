@@ -16,8 +16,10 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_lastkv.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -76,6 +78,74 @@ int sessions(Context& context) {
     auto& sbuf = *context.sbuf;
     auto& main_cs = *context.main_cs;
     auto& ple_table = *context.ple_table;
+
+    // LastKV adapter weights: load and validate BEFORE deciding the consumer ring, so a malformed/unsupported section
+    // (or allocation failure) never leaves the ring on while attention runs the plain QSA path.  LastKV is
+    // single-device only: multi-GPU, TP=2, peer prompt split and any debug dump that bypasses the LastKV attention
+    // branch leave it off (and the ring off with it) with a clear warning.
+    const bool tp_on = context.tp != nullptr && context.tp->active;
+    const bool lastkv_multi_device = multi_gpu || tp_on || o.peer_device >= 1 || !o.peer_devices.empty();
+    const bool lastkv_debug_dump = !o.dump_residual.empty() || !o.dump_mixed.empty() || !o.dump_routing.empty() ||
+                                   !o.dump_final_r.empty();
+    context.lastkv_owned = std::make_unique<basalt::core::LastkvWeights>();
+    auto& lastkv = *context.lastkv_owned;
+    if (!srcs.lastkv.empty() && !g.dense() && !lastkv_multi_device && !lastkv_debug_dump) {
+        const basalt::core::OnDevice on0(0);
+        std::string lerr;
+        if (!lastkv.load(srcs.lastkv, model_file.meta(), g, lerr))
+            basalt::log::warn("basalt generate", "%s; running without LastKV", lerr.c_str());
+    } else if (!srcs.lastkv.empty() && lastkv_multi_device) {
+        basalt::log::warn("basalt generate", "LastKV disabled: single-device only (multi-GPU, TP=2 and peer modes run "
+                          "plain QSA)");
+    } else if (!srcs.lastkv.empty() && lastkv_debug_dump) {
+        basalt::log::warn("basalt generate", "LastKV disabled: a debug dump option is active (plain QSA path)");
+    }
+    context.lastkv = lastkv.on() ? &lastkv : nullptr;
+
+    // LastKV consumer ring: configure before session sizing/initialization (qsa_state_bytes/init size consumer pools).
+    // The ring needs the validated adapter weights and the LastKV verify/window kernels whenever a decode runs through
+    // verify windows (serve, batch slots, spec/draft rounds) and rejects conversation snapshot/prefix sharing (those
+    // states fall back to full pools when the conversation cache is enabled).  Every layer is sized by the predicate.
+    {
+        bool ring_on = false;
+        const bool kv_fp16 = !basalt::core::qsa_kv_int8() && !basalt::core::qsa_kv_fp4() &&
+                             !basalt::core::qsa_kv_hybrid() && !basalt::core::qsa_kv_k8v5();
+        const bool conv_cache = o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0 ||
+                                !o.conversation_cache_dir.empty();
+        if (context.lastkv != nullptr && !multi_gpu && !tp_on && o.peer_device < 1 && o.peer_devices.empty() &&
+            o.kv_resident == 0 && o.kv_disk.empty() && kv_fp16 && !conv_cache &&
+            basalt::kernels::lastkv_window_supported()) {
+            const basalt::core::LastkvConfig& lk = context.lastkv->config();
+            const bool auto_chunk = o.prefill_auto;
+            int64_t chunk = 0;
+            if (auto_chunk) {
+                // Auto chunks are not known until the serve prompt buffers are laid out: pin a deterministic bound.
+                // Serve keeps the 8K auto ceiling; generate keeps C (as the previous generate-only ring did).
+                chunk = o.serve ? std::min<int64_t>(8192, std::max<int64_t>(256, (o.max_context + 255) / 256 * 256))
+                                : lk.chunk_size;
+            } else {
+                chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 1;
+            }
+            // A verify window writes its whole T rows per consumer before reading: core C plus max chunk/window rows.
+            const int64_t rows = std::max<int64_t>(basalt::kernels::verify_window_rows(o.batch, o.spec),
+                                                   basalt::kernels::solo_window_rows(o.batch, o.spec));
+            if (rows > chunk) chunk = rows;
+            if (chunk >= 1) {
+                if (auto_chunk) {
+                    o.prefill_auto = false;
+                    o.prefill_auto_fit = false;
+                    o.prefill_chunk = chunk;
+                }
+                basalt::core::qsa_set_lastkv_ring(lk.consumer_layers, lk.donor_layer, lk.chunk_size,
+                                                  lk.sink_tokens, chunk);
+                basalt::log::info("basalt", "LastKV ring: consumer pools keep sink %d + chunk %lld (bound %lld cells), "
+                                  "donor layer %d keeps the full context", lk.sink_tokens, (long long) lk.chunk_size,
+                                  (long long) chunk, lk.donor_layer);
+                ring_on = true;
+            }
+        }
+        if (!ring_on) basalt::core::qsa_clear_lastkv_ring();
+    }
 
     // ---- layer split across GPUs: each later stage's own copy of the dense weights, its session and (the last) the
     // head, made on its device before the host arena is mapped (as the drafter below, for the same reason)
@@ -273,7 +343,6 @@ int sessions(Context& context) {
     // so a short request decodes with the larger cache.  Off under --vram-elastic (that resizes the same tail).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
-    const bool tp_on = context.tp != nullptr && context.tp->active;
     const int64_t kv_floor = elastic_kv_floor(context);
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
@@ -760,6 +829,30 @@ int sessions(Context& context) {
         }
     }
     const bool df_on = dflash2.on();
+    // point every session's QSA scratch at the adapter weights and at its own donor-layer state, when the range
+    // carves that layer (a layer split across cards keeps the plain QSA path on stages without the donor)
+    auto bind_lastkv = [&](basalt::core::SessionState& s) {
+        s.qsa_bufs.lastkv = context.lastkv;
+        s.qsa_bufs.lastkv_donor = nullptr;
+        if (context.lastkv == nullptr || s.qsa_states == nullptr) return;
+        const int64_t dl = context.lastkv->config().donor_layer;
+        if (!basalt::core::is_qsa_layer(g, dl)) return;
+        const int64_t ord = context.lastkv->config().donor_qsa_ordinal(g.qsa_interval);
+        if (ord >= s.qsa_ord0 && ord < s.qsa_ord0 + s.qsa_alloc)
+            s.qsa_bufs.lastkv_donor = &s.qsa_states[ord];
+    };
+    bind_lastkv(ss);
+    if (tp_on) bind_lastkv(context.tp->ss);
+    for (auto& st : stages) bind_lastkv(st->ss);
+    for (auto& v : bslot_ss)
+        for (auto& slot : v) bind_lastkv(*slot);
+    if (tp_on)
+        for (auto& slot : context.tp->bslot_ss) bind_lastkv(*slot);
+    if (context.lastkv != nullptr)
+        basalt::log::info("basalt generate", "LastKV: %d consumer layers, donor layer %d, chunk %d, sink %d",
+                          (int) context.lastkv->config().consumer_layers.size(),
+                          context.lastkv->config().donor_layer, context.lastkv->config().chunk_size,
+                          context.lastkv->config().sink_tokens);
     // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
     basalt::core::DmtpDrafter dmtp;
     const bool dm_on = !o.dmtp.empty() && o.spec >= 2;

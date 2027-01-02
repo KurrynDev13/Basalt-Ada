@@ -31,6 +31,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_lastkv.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
@@ -225,9 +226,34 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
     if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
+    const LastkvLayerWeights* lkw = nullptr;
+    if (dump == nullptr && b.lastkv != nullptr && b.lastkv->on() && b.lastkv_donor != nullptr &&
+        lastkv_supported(s) && st.kv_mode == 0 && b.lastkv_donor->kv_mode == 0 &&
+        !st.kv_int8 && !st.kv_q4 && !st.kv_fp4 && !st.kv_hybrid && !st.kv_k8v5 && !st.kv_rot &&
+        !b.lastkv_donor->kv_int8 && !b.lastkv_donor->kv_q4 && !b.lastkv_donor->kv_fp4 &&
+        !b.lastkv_donor->kv_hybrid && !b.lastkv_donor->kv_k8v5 && !b.lastkv_donor->kv_rot &&
+        st.k_pool != nullptr && st.v_pool != nullptr && st.page_table != nullptr &&
+        b.lastkv_donor->k_pool != nullptr && b.lastkv_donor->v_pool != nullptr &&
+        b.lastkv_donor->page_table != nullptr)
+        lkw = b.lastkv->layer(layer);
+    if (st.kv_sink_ring && (dump != nullptr || lkw == nullptr)) {
+        err = "qsa_layer: layer " + std::to_string(layer) +
+              " has a LastKV consumer ring pool but the LastKV attention path is not available";
+        basalt::log::error("basalt", "%s", err.c_str());
+        return false;
+    }
     if (dump == nullptr) {
-        const basalt::kernels::QsaAttnPools pools = qsa_attn_pools(st);
-        basalt::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
+        if (lkw != nullptr) {
+            const LastkvConfig& cfg = b.lastkv->config();
+            lastkv_project_q(b.qcur, *lkw, b.q_hi0, b.q_hi1, stream);
+            lastkv_attn_step(b.qcur, b.q_hi0, b.q_hi1, qsa_attn_pools(st), qsa_attn_pools(*b.lastkv_donor),
+                             b.ids, st.step, cap, (int32_t) (pos_base + pos), cfg.chunk_size, cfg.sink_tokens, s,
+                             b.out_own, b.out_h0, b.out_h1, stream);
+            lastkv_combine(b.out_own, b.out_h0, b.out_h1, b.qcur, *lkw, b.attn, stream);
+        } else {
+            const basalt::kernels::QsaAttnPools pools = qsa_attn_pools(st);
+            basalt::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
+        }
     } else {
     if (st.kv_hybrid) {
         kv_gather_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, b.ids, st.step, cap, s,

@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_lastkv.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
@@ -131,6 +132,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    const int64_t ring_chunk = core::qsa_lastkv_ring_max_chunk();
+    if (ring_chunk > 0 && T > ring_chunk &&
+        core::qsa_state_ring_active(g, st.max_cells, (int64_t) v.layer())) {
+        err = "prefill: " + v.name("lastkv_ring") + ": chunk of " + std::to_string((long long) T) +
+              " rows exceeds the LastKV ring bound " + std::to_string((long long) ring_chunk);
+        basalt::log::error("basalt prefill", "%s", err.c_str());
+        return false;
+    }
     using basalt::models::qwen4exp::Proj;
     const int64_t KVW = s.n_head_kv * s.head_dim;
     // the indexer's products read the int8 copies the first product's plane holds, or are BF16 matrices of their own
@@ -515,21 +524,51 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // under TP the plane is filled after the attention, each row scaled by the full row's amax (both ranks' heads)
     const bool tp_rows = m.tp_sync != nullptr && !g.native_dense;
     void* plane = !g.native_dense && !tp_rows ? m.gemm.i8_plane() : nullptr;
-    if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
+    // LastKV consumer layer: the own/donor two-zone attention (prompt form), when the adapter weights, the donor
+    // state (its layer in this stage) and fp16 pools are all present.
+    const core::LastkvWeights* lkw_all = ss.qsa_bufs.lastkv;
+    const core::QsaState* lk_donor = ss.qsa_bufs.lastkv_donor;
+    const core::LastkvLayerWeights* lkw = nullptr;
+    if (lkw_all != nullptr && lk_donor != nullptr && basalt::kernels::lastkv_supported(s) && st.kv_mode == 0 &&
+        lk_donor->kv_mode == 0 && !st.kv_int8 && !st.kv_q4 && !st.kv_fp4 && !st.kv_hybrid && !st.kv_k8v5 &&
+        !st.kv_rot && !lk_donor->kv_int8 && !lk_donor->kv_q4 && !lk_donor->kv_fp4 && !lk_donor->kv_hybrid &&
+        !lk_donor->kv_k8v5 && !lk_donor->kv_rot && st.k_pool != nullptr && st.v_pool != nullptr &&
+        st.page_table != nullptr && lk_donor->k_pool != nullptr && lk_donor->v_pool != nullptr &&
+        lk_donor->page_table != nullptr)
+        lkw = lkw_all->layer((int64_t) v.layer());
+    const bool lastkv_gate = lkw != nullptr;
+    if (!lastkv_gate && st.kv_sink_ring) {
+        err = "prefill: " + v.name("lastkv_prompt_attn") +
+              ": a LastKV consumer ring pool is active but the LastKV prompt attention is not available";
+        basalt::log::error("basalt prefill", "%s", err.c_str());
+        return false;
+    }
+    if (lastkv_gate) {
+        const core::LastkvConfig& cfg = lkw_all->config();
+        const bool donor_after = v.layer() < cfg.donor_layer;
+        if (!basalt::kernels::lastkv_attn_batch_gated(
+                m.qsa_bf16 ? (const void*) m.qb : (const void*) m.q, m.qsa_bf16 ? (const void*) m.Qfb : (const void*) m.Qf,
+                m.qsa_bf16, *lkw, pools, core::qsa_attn_pools(*lk_donor), m.sel_ids, m.steps_dev, m.cap, T, p0,
+                cfg.chunk_size, cfg.sink_tokens, donor_after, s, m.attn_h, m.cs)) {
+            err = "prefill: " + v.name("lastkv_prompt_attn") + ": the LastKV prompt attention did not run";
+            return false;
+        }
+    }
+    if (!lastkv_gate && m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
                                                m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
                                                tp_bytes, m.cs, (int8_t*) plane,
                                                plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr))) {
         err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
         return false;
     }
-    const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
+    const bool rows_i8 = !lastkv_gate && ((m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
                          basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
-                                                                (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
-    const bool gated = m.qsa_bf16 || rows_i8 ||
-                       (fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                (int8_t*) plane, i8::plane_scales(plane, T, ZV))));
+    const bool gated = lastkv_gate || m.qsa_bf16 || rows_i8 ||
+                       (!lastkv_gate && fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                         m.Qf, m.attn_h, T, m.cs)) ||
-                       (!st.kv_rot && !st.kv_hybrid &&
+                       (!lastkv_gate && !st.kv_rot && !st.kv_hybrid &&
                         (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
                          basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,

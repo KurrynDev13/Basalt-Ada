@@ -53,6 +53,7 @@ class KvDiskBacking;
 namespace basalt::core {
 
 class KvArena;
+class LastkvWeights;
 
 /// Every buffer one GDN layer needs, carved from an arena ONCE.  Sizes are functions of `ModelGeometry`, and
 /// `gdn_buffers_bytes` returns the total so a caller can size the arena before committing.
@@ -235,8 +236,14 @@ struct QsaState {
     /// owned). `page_mul` 1: the arrays are this state's own, contiguous.
     KvArena* kv_group = nullptr;
     int64_t page_mul = 1;
-    int64_t n_pages = 0;
+    int64_t n_pages = 0;            ///< logical pages (ceil(max_cells / page_size)); page_table has this many entries
     int64_t max_cells = 0;
+    /// LastKV consumer own-KV ring: pages [0, ring_first_page) are sink pages kept forever, pages >= ring_first_page
+    /// live modulo ring_pages at physical pages [ring_first_page, n_slots). page_table maps every logical page to its
+    /// physical slot statically; ring_pages == 0 means off (identity layout, n_slots == n_pages for kv_mode 0).
+    bool kv_sink_ring = false;
+    int64_t ring_first_page = 0;
+    int64_t ring_pages = 0;
 
     /// KV STREAMING (`kv_stream.hpp`). `kv_mode` 0: every page in VRAM, identity
     /// table (n_slots == n_pages, no host copy). 1: streamed - the authoritative K/V in `host`, `n_slots` pages
@@ -292,10 +299,14 @@ inline int qsa_kv_mode_code(const QsaState& st) {
 
 /// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats) is identical in every QSA layer.  `with_rope = false` sizes a
 /// state that borrows it; `share_rope` points `st` at another state's table instead of building a copy (the session
-/// builds it once, in the first QSA layer).
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
+/// builds it once, in the first QSA layer).  A non-elastic LastKV consumer ring carves its kept-page fp16 pools in
+/// this state arena; an elastic ring's kept pages are a separate KvArena priced by qsa_ring_pool_bytes and the
+/// session's elastic KV floor (session_kv_floor_bytes).
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
+                         int64_t layer = -1);
 /// The same with the elastic KV on (`elastic_kv`, where the state's layout allows it) or off, whatever is set now.
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool elastic_kv);
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool elastic_kv,
+                         int64_t layer = -1);
 /// The page-locked host memory such a state takes, in the format set now: every cell's K/V when the state streams it or
 /// keeps a ring, else 0.
 uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells = 0);
@@ -326,7 +337,12 @@ uint64_t qsa_kv_host_bytes();
 /// state's K/V pools are not elastic (a streamed state's are not, and no KV floor is held for it). `draft`: the
 /// MTP drafter's one state (its format, its own ranges); `ring_cells` as in qsa_state_bytes.
 uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
-                            bool draft = false, int64_t ring_cells = 0);
+                            bool draft = false, int64_t ring_cells = 0, int64_t ring_states = 0);
+/// VRAM a LastKV consumer ring state's kept-page arena maps to back `cells` cells (0: not a ring consumer): the
+/// ring holds the sink pages plus a window of `chunk_size + max_chunk` cells, in whole `gran` pages.
+uint64_t qsa_ring_pool_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer, uint64_t gran, int64_t cells);
+/// The largest prefill/decode chunk the active LastKV ring was sized for (0: ring off).
+int64_t qsa_lastkv_ring_max_chunk();
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the
 /// session; default off.
 void qsa_set_kv_int8(bool enabled);
@@ -359,6 +375,11 @@ struct QsaKvGroup {
     /// when a page holds one pooled row; -1: each state keeps its pooled keys in its own range.
     int pooled = -1;
     int64_t pooled_taken = 0;           ///< pooled tenants taken so far
+    /// The states that take K/V tenants from the range (non-ring states); 0: `layers`.  LastKV consumer ring states
+    /// keep their K/V in their own kept-page arenas and only take a pooled tenant (and the rope table when owner).
+    int64_t kv_layers = 0;
+    /// The range's array holding the rope cos table (sin follows), when a ring consumer owns the session's rope; -1: none.
+    int rope_at = -1;
 };
 void qsa_set_kv_group(QsaKvGroup* group);
 int64_t qsa_kv_elastic();
@@ -374,6 +395,18 @@ bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
+/// LastKV consumer ring (`qsa_set_lastkv_ring`): consumer QSA layers keep only sink pages plus a ring of
+/// chunk_size + max_chunk cells of their own fp16 resident K/V pools, with page_table mapping logical pages to the
+/// kept physical pages. `layer` (the global layer index) selects consumer vs donor/non-lastkv states; -1 disables.
+/// Ring is off for any other format, streaming, elastic KV (g_kv_elastic > 0) or an explicit `ring_cells`.
+void qsa_set_lastkv_ring(const std::vector<int>& consumers, int donor_layer, int64_t chunk_size, int64_t sink_tokens,
+                         int64_t max_chunk);
+void qsa_clear_lastkv_ring();
+/// True when this global QSA layer's state gets the LastKV consumer ring under the current configuration.
+bool qsa_state_ring_active(const ModelGeometry& g, int64_t max_cells, int64_t layer);
+/// Whether a LastKV ring page table is safe: every logical page maps to a physical page no higher than itself and below
+/// `phys_pages`, and the sink + ring span fits the kept pages (`phys_pages`).
+bool qsa_ring_table_safe(int64_t n_pages, int64_t first_page, int64_t ring_pages, int64_t phys_pages);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5 / kKvHybrid).
 inline int qsa_kv_format(const QsaState& st) {
     if (st.kv_hybrid) return basalt::kernels::kKvHybrid;
@@ -384,7 +417,8 @@ inline int qsa_kv_format(const QsaState& st) {
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
-                        basalt::kernels::KvDiskBacking* kv_disk = nullptr, int kv_disk_layer = -1);
+                        basalt::kernels::KvDiskBacking* kv_disk = nullptr, int kv_disk_layer = -1,
+                        int64_t layer = -1);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
@@ -444,6 +478,14 @@ struct QsaBuffers {
     float* attn32 = nullptr;
     uint8_t* attn_q8k = nullptr;
     float* attn_scratch = nullptr;   // split-K decode attention partials
+    float* q_hi0 = nullptr;          // LastKV xhdual projected query, [n_head, head_dim]
+    float* q_hi1 = nullptr;          // LastKV xhdual projected query, [n_head, head_dim]
+    float* out_own = nullptr;        // LastKV own-zone output, [n_head, head_dim]
+    float* out_h0 = nullptr;         // LastKV donor-head-0 output, [n_head, head_dim]
+    float* out_h1 = nullptr;         // LastKV donor-head-1 output, [n_head, head_dim]
+    /// LastKV adapter weights and the donor QSA state (donor layer's pools), null: plain QSA attention.
+    const LastkvWeights* lastkv = nullptr;
+    const QsaState* lastkv_donor = nullptr;
 };
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells);
