@@ -1,0 +1,39 @@
+{
+  "submitter": "xiaomiao",
+  "date": "2027-01-03",
+  "commit": "ae4b8b5964",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 4070 Laptop GPU",
+      "vram_gib": 8,
+      "power_w": 115,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 6.6,
+      "sm_mhz": 1035,
+      "mem_mhz": 6001
+    }
+  ],
+  "ram_gib": 32,
+  "cpu": "12th Gen Intel Core i7-12800HX, 16 cores",
+  "ram_gbps": 43.2,
+  "os": "Windows",
+  "quant": "STQ_P1_N50",
+  "kv": "int8",
+  "prefill_16k_tps": 1401.5,
+  "prefill_64k_tps": 1502.0,
+  "decode_tps": 56.2,
+  "decode_conv_tps": 51.4,
+  "decode_struct_tps": 73.5,
+  "decode_prose_tps": 24.1,
+  "accept_conv_pct": 58.7,
+  "accept_struct_pct": 92.6,
+  "accept_prose_pct": 50.8,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Mechrevo Aurora X GM6AQ7C, RTX 4070 Laptop 8GB 115W, Windows 11"
+}
