@@ -55,7 +55,7 @@ GLOBAL_BF16 = {
 class DrafterGeometry:
     """The drafter's shape from its config.json, checked against the model's and against what the engine runs."""
 
-    def __init__(self, dck, ck):
+    def __init__(self, dck, ck, exl3=False):
         c = dck.config
         if c.get("architectures") != ["DFlash2DraftModel"]:
             raise S.ConvertError(f"{dck.dir}: not a DFlash2DraftModel")
@@ -92,6 +92,8 @@ class DrafterGeometry:
             raise S.ConvertError(f"{dck.dir}: mask token {self.mask} or block {self.block} out of range")
         if not 1 <= self.top_k <= 64 or self.rank % 32 or not 0 < self.rank <= 1024:
             raise S.ConvertError(f"{dck.dir}: selector rank {self.rank} / top-k {self.top_k}")
+        if exl3:   # checkpoint_museglimmer_exl3.py reads the matrices itself
+            return
         q = c.get("quantization_config") or {}
         if q.get("quant_method") != "modelopt" or q.get("quant_algo") != "W4A16_NVFP4" or int(q.get("group_size", 0)) != 16:
             raise S.ConvertError(f"{dck.dir}: not Model Optimizer's W4A16_NVFP4 export")

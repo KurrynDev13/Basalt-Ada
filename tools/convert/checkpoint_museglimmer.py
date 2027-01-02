@@ -111,7 +111,7 @@ class Checkpoint(C.Checkpoint):
 class Geometry:
     """The text model's shape from config.json, checked against what the engine runs."""
 
-    def __init__(self, ck: Checkpoint):
+    def __init__(self, ck: Checkpoint, exl3=False):
         c, tc = ck.config, ck.text
         if c.get("model_type") != "muse_glimmer" or tc.get("model_type") != "muse_glimmer_text":
             raise S.ConvertError(f"config.json: model_type {c.get('model_type')} / {tc.get('model_type')}, expected "
@@ -152,7 +152,8 @@ class Geometry:
         self.context = int(tc["max_position_embeddings"])
         q = c.get("quantization_config") or {}
         self.mx8 = not q                 # BF16 weights: the text matrices are rounded to MXFP8 here
-        if self.mx8:
+        self.exl3 = exl3                 # checkpoint_museglimmer_exl3.py, which reads the matrices itself
+        if self.mx8 or exl3:
             return
         if q.get("quant_method") != "modelopt" or q.get("quant_algo") != "MIXED_PRECISION":
             raise S.ConvertError("config.json: not Model Optimizer's MIXED_PRECISION export (the NVFP4 release)")
@@ -333,7 +334,9 @@ class Plan:
 def tower(ck: Checkpoint, g: Geometry, vck: Checkpoint | None) -> Checkpoint | None:
     """The checkpoint the pack's vision tower is taken from: the NVFP4 release's own; for a BF16 checkpoint the release
     given with --vision-from (checked to be the same tower for the same text width), else none: a BF16 tower is not
-    rounded here."""
+    rounded here. None for an EXL3 checkpoint."""
+    if g.exl3:
+        return None
     if not g.mx8:
         if vck is not None:
             raise S.ConvertError("--vision-from goes with a BF16 checkpoint; the NVFP4 release carries its own tower")
@@ -392,7 +395,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | 
         A + "final_logit_softcapping": C.f32(g.softcap),
         A + "image_token_id": int(c["image_token_id"]),
         A + "video_token_id": int(c["video_token_id"]),
-        "general.file_type": TYPE_ID["MXFP8" if g.mx8 else "NVFP4_PLANES"],
+        **({} if g.exl3 else {"general.file_type": TYPE_ID["MXFP8" if g.mx8 else "NVFP4_PLANES"]}),
         "general.quantization_version": 2,
     })
     if dg is not None:
@@ -424,27 +427,39 @@ def build(a, Job, fingerprint, die) -> None:
                lambda tens: meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck))
 
 
+def write_tensors(w, items):
+    """Lay out the gguf section and return its tensor table without reading any tensors for a dry writer."""
+    from convert_job import DryWriter
+    dry = isinstance(w, DryWriter)
+    parts = [Stream(size, ()) if dry else fn() for _, _, _, _, size, fn, _ in items]
+    offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
+    tens = {}
+    for (name, type_name, tid, ne, size, _, how), off in zip(items, offs):
+        tens[name] = {"type": type_name, "type_id": tid, "shape": [int(x) for x in ne],
+                      "bytes": size, "offset": off, "how": how}
+    return tens
+
+
 def write_pack(a, Job, die, kv, items, metadata) -> None:
     """Write a pack of `items` (name, type name, type id, shape, bytes, a function giving the data, how it was made);
-    `metadata` makes the pack's meta from the tensor table.  museglimmer_gguf.py writes through this too."""
+    `metadata` makes the pack's meta from the tensor table.  museglimmer_gguf.py and checkpoint_museglimmer_exl3.py write
+    through this too; with a.dry_run only the sections' sizes are printed."""
     import tokenizer
+    from convert_job import DryWriter
     out = pathlib.Path(a.out)
-    partial, w = S.stage_pack(out)
+    dry = getattr(a, "dry_run", False)
+    partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     ok = False
     try:
         with tempfile.TemporaryDirectory() as tmp:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
-            print("writing sections:", flush=True)
+            print("planning sections:" if dry else "writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
                 job.file(f"tokenizer/{p.name}", p)
             t = time.time()
-            offs = w.add_parts("gguf", [fn() for _, _, _, _, _, fn, _ in items], TENSOR_ALIGN)
+            tens = write_tensors(w, items)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            tens = {}
-            for (name_, type_name, tid, ne, size, _, how), off in zip(items, offs):
-                tens[name_] = {"type": type_name, "type_id": tid, "shape": [int(x) for x in ne],
-                               "bytes": size, "offset": off, "how": how}
             meta = metadata(tens)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
@@ -452,12 +467,15 @@ def write_pack(a, Job, die, kv, items, metadata) -> None:
     except S.ConvertError as e:
         die(str(e))
     finally:
-        if not ok:
+        if not ok and not dry:
             try:
                 w.f.close()
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
+    if dry:
+        w.report(out)
+        return
     S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 

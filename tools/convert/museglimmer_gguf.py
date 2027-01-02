@@ -1,6 +1,6 @@
 """Pack Muse Glimmer 1.5 GGUFs. Keep the text and draft projections in their source block formats."""
-import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -217,28 +217,34 @@ class Plan:
                 self.small(src, b+n+".bias", b+n+".bias", rows)
 
 
-def verify(path, plan):
-    """Regenerate every planned tensor from its sources, including optional companions."""
+def verify(path, items, expected):
+    """Regenerate the metadata, tokenizer and every tensor from the sources, including optional companions."""
+    import tokenizer
+    from convert_job import DryWriter
     m = ModelFile(path)
     for section in m.names():
         check(m.verify(section), f"{section}: section checksum mismatch")
     meta = json.loads(m.read("meta"))
-    kv = meta["gguf_kv"]
-    check(meta["arch"] == "museglimmer" and dict(kv, **{"general.name": plan.kv["general.name"]}) == plan.kv,
-          "metadata differs from source GGUF")
-    tensors = meta["tensors"]
-    check(set(tensors) == {item[0] for item in plan.items}, "tensor set differs from source GGUF")
+    # The display name can be chosen at conversion time with --name.
+    kv = {**expected["gguf_kv"], "general.name": meta["name"]}
+    with tempfile.TemporaryDirectory() as tmp:
+        tokenizer.extract_metadata(kv, Path(tmp))
+        files = {f"tokenizer/{p.name}": p for p in (Path(tmp) / "tokenizer").iterdir() if p.is_file()}
+        check(set(m.names()) == {"meta", "gguf", *files}, "section set differs from the source")
+        for section, p in files.items():
+            check(m.read(section) == p.read_bytes(), f"{section}: differs from the source")
+    layout = DryWriter()
+    tensors = MG.write_tensors(layout, items)
+    check(meta == dict(expected, name=meta["name"], gguf_kv=kv, tensors=tensors), "metadata differs from the source")
     file, base, length = m.at("gguf")
+    check(length == layout.entries[-1][2], "gguf size differs from the source")
     with open(file, "rb") as f:
-        for name, ty, tid, shape, size, fn, _ in plan.items:
-            t = tensors[name]
-            check((t["type"], t["type_id"], t["shape"], t["bytes"]) == (ty, tid, shape, size)
-                  and 0 <= t["offset"] <= length - size, f"{name}: invalid tensor descriptor")
-            f.seek(base+t["offset"])
-            h = hashlib.sha256()
+        for name, _, _, _, size, fn, _ in items:
+            f.seek(base + tensors[name]["offset"])
+            end = f.tell() + size
             for chunk in fn().chunks:
-                h.update(chunk)
-            check(hashlib.sha256(f.read(size)).digest() == h.digest(), f"{name}: differs from source GGUF")
+                check(f.read(len(chunk)) == chunk, f"{name}: differs from the source")
+            check(f.tell() == end, f"{name}: size differs from the source")
     print(f"verified {len(tensors)} tensors and {len(m.names())} section checksums")
 
 
@@ -258,7 +264,7 @@ def build(a, Job, fingerprint, die):
         meta = {"format": "basalt", "version": 2, "name": name, "arch": "museglimmer",
                 "converter": {"tool": "tools/convert/convert.py"}, "sources": sources, "gguf_kv": plan.kv}
         if a.verify:
-            verify(a.verify, plan)
+            verify(a.verify, plan.items, meta)
         else:
             MG.write_pack(a, Job, die, plan.kv, plan.items, lambda tens: dict(meta, tensors=tens))
     except (S.ConvertError, OSError, ValueError, KeyError) as e:
