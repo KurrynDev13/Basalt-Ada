@@ -40,10 +40,11 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   synthetic rows the copy put one 9.3 further below the best than it is, its own error and the best row's together. Five seeded requests of 600
   tokens gave the whole head's tokens.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
-  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. The fused
-  squared-ReLU MXFP8 epilogue uses `tanh.approx.f32` (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp of FP32
-  `tanhf` followed by `quantize_tokens`). In a routed
-  read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
+  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. Tensor cores without
+  block scaling sum an expert's 32 inputs in FP16, in one FP8 product against halved weights: within 1.5e-4 of the terms'
+  magnitude, mean KLD 0.0101 ± 0.0006 against decode windows over 2,304 rows of six greedy replies. The fused squared-ReLU
+  MXFP8 epilogue uses `tanh.approx.f32` (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp of FP32 `tanhf` followed by
+  `quantize_tokens`). In a routed read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
   FP32 latent rows as in decode, so their pairs round as decoded rows do. Which reads are routed ones depends on measured
   times, as the split of the experts does. Where the card has room only for staging halves of 64 experts, more of a routed
   read's experts are the CPU's: on an 8 GB card, prompts of 2,450 to 3,000 tokens read that way against the same prompts read as
