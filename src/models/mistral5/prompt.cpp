@@ -408,7 +408,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
         if (rows <= kPromptChunkFrom) short_room_ = false;   // short reads stay windows until a read finds room
-        else if (!brief || !can_slice()) room_rows_ = kMaxChunk;   // (a short read kept out of slices says nothing of a long one's room)
+        else if (!brief || !prompt_tight_staging() || !can_slice())
+            room_rows_ = kMaxChunk;   // (a short read kept out of slices says nothing of a long one's room)
         return true;
     };
     const auto most_off = [&] {
@@ -631,7 +632,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             continue;
         }
         // a layer in slices: the staging no longer grows with the experts
-        if (!lent && !sliced_ && !brief && tier->most_off_without_ext(NL) > kSlice && can_slice()) {
+        if (!lent && !sliced_ && !brief && prompt_tight_staging() && tier->most_off_without_ext(NL) > kSlice && can_slice()) {
             sliced_ = true, staged_layers = 0;   // (the riding piece's stream is given up by here: a sliced pass has none)
             rows_ = want, fit_ = kMaxChunk;   // the widest sliced chunk is still to be found
             own = own_bytes(), extra = 0;
